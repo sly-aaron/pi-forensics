@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "xwf-mcp": {
+      "command": "python",
+      "args": ["run_xwf_mcp.py"],
+      "cwd": "D:\\Programs\\XWF-mcp",
+      "env": {
+        "XWF_PROJECT_ROOT": "D:\\Programs\\XWF-mcp",
+        "XWF_XWAYS_EXE": "D:\\Tools\\digital-forensics\\X-Ways Forensics\\xwforensics64.exe",
+        "XWF_CASES_ROOT": "E:\\取证智能体\\cases\\xways",
+        "XWF_EXPORTS_DIR": "E:\\取证智能体\\cases\\xways\\exports"
+      }
+    }
+  }
+}

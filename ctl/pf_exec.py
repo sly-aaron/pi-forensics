@@ -1,0 +1,415 @@
+"""Unrestricted method execution with auditable receipts (no OS sandbox).
+
+The model may write arbitrary Python or commands. Program ownership of state,
+evidence and final submission remains unchanged: code runs in an isolated work
+directory, authorized content is staged under inputs/, output is bounded and
+recorded, and replay checks the code/input/result digest.
+"""
+from __future__ import annotations
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+MAX_FILES = 64
+MAX_INPUT_BYTES = 512 * 1024 * 1024
+MAX_OUTPUT_FILES = 64
+MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+MAX_STREAM = 1024 * 1024
+MAX_RESULT = 256 * 1024
+DEFAULT_TIMEOUT = 30
+MAX_TIMEOUT = 240
+
+
+class ExecError(ValueError):
+    pass
+
+
+def _canon(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                      separators=(',', ':'))
+
+
+def _safe_part(value, fallback='source'):
+    text = re.sub(r'[^A-Za-z0-9_.\-$\u4e00-\u9fff]+', '_', str(value or '')).strip('._ ')
+    return (text or fallback)[:80]
+
+
+def _snapshot_dir(root: Path | None, limit_files: int = 128, max_bytes: int = 32 * 1024 * 1024):
+    """Hash bounded files in a persistent scratch directory for replay auditing."""
+    if root is None or not root.is_dir():
+        return []
+    items = []
+    total = 0
+    for path in sorted(root.rglob('*')):
+        if len(items) >= limit_files:
+            break
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            rel = path.relative_to(root).as_posix()
+            sz = path.stat().st_size
+            if sz > max_bytes or total + sz > max_bytes * 4:
+                items.append({'path': rel, 'size': sz, 'sha256': ''})
+                continue
+            data = path.read_bytes()
+            total += len(data)
+            items.append({'path': rel, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+        except OSError:
+            continue
+    return items
+
+
+def _attach_dir_link(link_path: Path, target_dir: Path) -> bool:
+    """Expose target_dir at link_path using a Windows junction or POSIX symlink."""
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if link_path.exists() or link_path.is_symlink():
+            return True
+        if os.name == 'nt':
+            # NTFS directory junction works without admin privileges.
+            res = subprocess.run(
+                [os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/c', 'mklink', '/J',
+                 str(link_path), str(target_dir.resolve())],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
+            )
+            return res.returncode == 0 and link_path.exists()
+        os.symlink(str(target_dir.resolve()), str(link_path), target_is_directory=True)
+        return True
+    except Exception:
+        return False
+
+
+def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=True,
+                 scratch_dir=None, mounted_roots=None, meta_dir=None):
+    """Copy authorized extracted materials into work/inputs and write manifest.
+
+    lc_inputs are image paths read through the Artifact Access Layer (LovelyCarve)
+    and staged as ordinary files so arbitrary code can analyze them.
+    """
+    work = Path(work)
+    inputs = work / 'inputs'
+    inputs.mkdir(parents=True, exist_ok=True)
+    manifest = []
+    seen = set()
+    total = 0
+    if len(ids) > MAX_FILES:
+        raise ExecError('授权输入文件过多')
+    if lc_inputs and len(lc_inputs) + len(ids) > MAX_FILES:
+        raise ExecError('授权输入文件过多')
+    for mid in ids:
+        if not isinstance(mid, str) or mid in seen:
+            continue
+        seen.add(mid)
+        entry = bridge.extract(mid, fresh=fresh) if fresh else bridge.extract(mid)
+        src = Path(entry['dir']) / entry['material_name']
+        if not src.is_file():
+            raise ExecError('授权材料不存在')
+        data = src.read_bytes()
+        if len(data) > MAX_INPUT_BYTES or total + len(data) > MAX_INPUT_BYTES:
+            raise ExecError('授权输入总大小超限')
+        total += len(data)
+        source = _safe_part(entry.get('source'), 'source')
+        original = entry.get('path') or entry.get('material_name') or 'file'
+        base = Path(str(original).replace(chr(92), '/')).name or 'file'
+        base = _safe_part(base, 'file')
+        target_dir = inputs / source
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / base
+        if target.exists():
+            target = target_dir / (Path(base).stem + '_' + mid[:8] + Path(base).suffix)
+        target.write_bytes(data)
+        manifest.append(dict(id=mid, source=entry.get('source'), path=entry.get('path'),
+                             staged='inputs/' + target.relative_to(inputs).as_posix(),
+                             source_hash=entry.get('source_hash'), sha256=hashlib.sha256(data).hexdigest(),
+                             size=len(data)))
+    for spec in lc_inputs or []:
+        if not isinstance(spec, dict):
+            raise ExecError('lc_files 项必须为对象')
+        mid = spec.get('file'); image_path = spec.get('path')
+        max_bytes = spec.get('max_bytes', MAX_INPUT_BYTES)
+        if not isinstance(mid, str) or not isinstance(image_path, str) or not image_path.startswith('/'):
+            raise ExecError('lc_files 需要 file 与 /image-path')
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_INPUT_BYTES:
+            raise ExecError('lc_files max_bytes 无效')
+        row = bridge.raw_item(mid)
+        if not row.get('lc'):
+            raise ExecError('lc_files 只能引用镜像内容源')
+        source = _safe_part(row.get('source'), 'source')
+        base = _safe_part(Path(image_path).name or 'file', 'file')
+        target_dir = inputs / source
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / base
+        if target.exists():
+            target = target_dir / (Path(base).stem + '_' + hashlib.sha256(image_path.encode()).hexdigest()[:8] + Path(base).suffix)
+        if 'max_bytes' not in spec and hasattr(bridge, 'lc_extract_cached'):
+            try:
+                cache_path, sz, sha = bridge.lc_extract_cached(mid, image_path, max_bytes=max_bytes)
+            except Exception as exc:
+                if 'lc_read_too_large' in str(exc):
+                    raise ExecError(
+                        f'lc_file {image_path} 超过 lc_files 暂存上限({max_bytes // 1048576}MiB)，'
+                        '请改用 run_adapter 或 lc_analyze 分析')
+                raise
+            if sz > MAX_INPUT_BYTES or total + sz > MAX_INPUT_BYTES:
+                raise ExecError('授权输入总大小超限')
+            total += sz
+            try:
+                os.link(cache_path, target)
+            except OSError:
+                shutil.copy2(cache_path, target)
+            manifest.append(dict(id='lc:' + mid + ':' + image_path, source=row.get('source'),
+                                 path=image_path, lc_path=image_path,
+                                 staged='inputs/' + target.relative_to(inputs).as_posix(),
+                                 source_hash=hashlib.sha256((mid + ':' + image_path).encode()).hexdigest(),
+                                 sha256=sha, size=sz, lc=True))
+            continue
+        data = bridge.lc_read(mid, image_path, max_bytes=max_bytes)
+        if 'max_bytes' not in spec and len(data) >= max_bytes:
+            raise ExecError(
+                f'lc_file {image_path} 达到 lc_files 暂存上限({max_bytes // 1048576}MiB)，可能已被截断；'
+                '请改用 run_adapter(..., lc_file=...) 或 lc_analyze 调用插件')
+        if len(data) > MAX_INPUT_BYTES or total + len(data) > MAX_INPUT_BYTES:
+            raise ExecError('授权输入总大小超限')
+        total += len(data)
+        target.write_bytes(data)
+        manifest.append(dict(id='lc:' + mid + ':' + image_path, source=row.get('source'),
+                             path=image_path, lc_path=image_path,
+                             staged='inputs/' + target.relative_to(inputs).as_posix(),
+                             source_hash=hashlib.sha256((mid + ':' + image_path).encode()).hexdigest(),
+                             sha256=hashlib.sha256(data).hexdigest(), size=len(data), lc=True))
+    if alias_flat:
+        src_counts = {}
+        for item in manifest:
+            s = item.get('source') or ''
+            src_counts[s] = src_counts.get(s, 0) + 1
+        for item in manifest:
+            # Always alias explicit lc_files and single-file sources; skip multi-file
+            # directory sources so os.walk('inputs') never double-counts directory trees.
+            if not item.get('lc') and src_counts.get(item.get('source') or '', 0) > 1:
+                continue
+            staged_rel = item.get('staged') or ''
+            if not staged_rel.startswith('inputs/'):
+                continue
+            src_path = work / staged_rel
+            flat_name = src_path.name
+            if not flat_name or flat_name == 'manifest.json':
+                continue
+            flat_path = inputs / flat_name
+            if not flat_path.exists() and src_path.is_file():
+                try:
+                    os.link(src_path, flat_path)
+                except OSError:
+                    try:
+                        shutil.copy2(src_path, flat_path)
+                    except OSError:
+                        pass
+    doc = dict(files=manifest, total_bytes=total)
+    if scratch_dir is not None:
+        sdir = Path(scratch_dir)
+        sdir.mkdir(parents=True, exist_ok=True)
+        linked = _attach_dir_link(work / 'scratch', sdir)
+        doc['scratch'] = 'scratch' if linked else str(sdir)
+    if mounted_roots:
+        doc['mounted_roots'] = mounted_roots
+    if meta_dir is not None and Path(meta_dir).is_dir():
+        doc['meta_dir'] = str(Path(meta_dir))
+    (inputs / 'manifest.json').write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding='utf-8')
+    return manifest
+
+
+def _env(extra=None):
+    keep = ('PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'HOME',
+            'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'PATHEXT', 'COMSPEC')
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.update(PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
+    if extra:
+        for k, v in extra.items():
+            if v is not None:
+                env[str(k)] = str(v)
+    return env
+
+
+def _kill(proc):
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000))
+        else:
+            os.killpg(proc.pid, 9)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def _read_cap(path, limit=MAX_STREAM):
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return '', False
+    chunk = data[:limit]
+    try:
+        text = chunk.decode('utf-8')
+    except UnicodeDecodeError:
+        try:
+            text = chunk.decode('gbk')
+        except UnicodeDecodeError:
+            text = chunk.decode('utf-8', 'replace')
+    return text, len(data) > limit
+
+
+def _parse_result(work, stdout):
+    rp = work / 'result.json'
+    if not rp.is_file() and (work / 'work' / 'result.json').is_file():
+        rp = work / 'work' / 'result.json'
+    if rp.is_file():
+        try:
+            raw = rp.read_bytes()
+            if len(raw) <= MAX_RESULT:
+                return json.loads(raw.decode('utf-8-sig')), 'result.json'
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
+    text = stdout.strip()
+    if text:
+        try:
+            return json.loads(text), 'stdout-json'
+        except (ValueError, RecursionError):
+            pass
+        # Tolerant fallback for scripts that print diagnostics before the final
+        # answer object: only accept a standalone JSON object that explicitly
+        # carries an answer field.
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not (line.startswith('{') and line.endswith('}')):
+                continue
+            try:
+                obj = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(obj, dict) and any(k in obj for k in ('answer', 'final_answer')):
+                return obj, 'stdout-json'
+        return text[:MAX_RESULT], 'stdout-text'
+    return None, 'none'
+
+
+def _outputs(work):
+    result = []
+    total = 0
+    work = Path(work)
+    for path in sorted(work.rglob('*')):
+        try:
+            rel = path.relative_to(work).as_posix()
+        except ValueError:
+            continue
+        if rel in ('inputs', 'scratch', 'receipts') or rel.startswith(('inputs/', 'scratch/', 'receipts/')):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        info = path.stat()
+        if len(result) >= MAX_OUTPUT_FILES or total + info.st_size > MAX_OUTPUT_BYTES:
+            continue
+        data = path.read_bytes()
+        total += len(data)
+        result.append(dict(path=rel, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    return result
+
+
+def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='python', source='', extra_env=None):
+    """Run arbitrary Python/command in work; return bounded result metadata."""
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= MAX_TIMEOUT:
+        raise ExecError('timeout 必须为 1..120 秒')
+    check = check or (lambda: False)
+    stdout_path = work.parent / 'stdout.txt'
+    stderr_path = work.parent / 'stderr.txt'
+    if kind == 'python':
+        script = work.parent / 'runner.py'
+        script.write_text(source, encoding='utf-8')
+        argv = [sys.executable, '-B', '-X', 'utf8', str(script)]
+        cwd = work
+    else:
+        argv = ([os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/s', '/c', source]
+                if os.name == 'nt' else ['/bin/sh', '-c', source])
+        cwd = work
+    started = time.monotonic()
+    timed_out = False
+    cancelled = False
+    exit_code = None
+    with stdout_path.open('wb') as out, stderr_path.open('wb') as err:
+        kw = dict(creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)) if os.name == 'nt' else {}
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=_env(extra_env), stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=err, start_new_session=(os.name != 'nt'), **kw)
+        try:
+            while True:
+                code = proc.poll()
+                if code is not None:
+                    exit_code = code
+                    break
+                if check():
+                    cancelled = True
+                    _kill(proc)
+                    break
+                if time.monotonic() - started > timeout:
+                    timed_out = True
+                    _kill(proc)
+                    break
+                time.sleep(.025)
+        finally:
+            if proc.poll() is None:
+                _kill(proc)
+    stdout, out_cut = _read_cap(stdout_path)
+    stderr, err_cut = _read_cap(stderr_path)
+    if cancelled:
+        raise ExecError('cancelled')
+    result, origin = _parse_result(work, stdout)
+    if result is None and kind == 'command':
+        result = stdout[:MAX_RESULT]
+        origin = 'stdout-text'
+    try:
+        result_digest = hashlib.sha256(_canon(result).encode('utf-8')).hexdigest()
+    except (TypeError, ValueError):
+        result = str(result)[:MAX_RESULT]
+        result_digest = hashlib.sha256(_canon(result).encode('utf-8')).hexdigest()
+    return dict(stdout=stdout, stderr=stderr, stdout_truncated=out_cut, stderr_truncated=err_cut,
+                exit_code=exit_code, timed_out=timed_out, duration_s=round(time.monotonic()-started, 3),
+                result=result, result_origin=origin, result_sha256=result_digest,
+                outputs=_outputs(work), inputs=None, isolation='workdir')
+
+
+def execute(bridge, ids, work, *, kind='python', code='', timeout=DEFAULT_TIMEOUT,
+            check=None, fresh=False, lc_inputs=None, alias_flat=True,
+            scratch_dir=None, mounted_roots=None, meta_dir=None):
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    sdir = Path(scratch_dir) if scratch_dir else None
+    scratch_before = _snapshot_dir(sdir) if sdir is not None else None
+    manifest = stage_inputs(bridge, ids, work, fresh=fresh, lc_inputs=lc_inputs,
+                            alias_flat=alias_flat, scratch_dir=sdir,
+                            mounted_roots=mounted_roots, meta_dir=meta_dir)
+    extra_env = {}
+    if sdir is not None:
+        extra_env['PF_SCRATCH_DIR'] = str(sdir.resolve())
+    if meta_dir is not None:
+        extra_env['PF_META_DIR'] = str(Path(meta_dir).resolve())
+    result = run_process(code, work, timeout=timeout, check=check, kind=kind, source=code, extra_env=extra_env)
+    result['inputs'] = manifest
+    if sdir is not None:
+        result['scratch_dir'] = str(sdir)
+        result['scratch_before'] = scratch_before
+        result['scratch_after'] = _snapshot_dir(sdir)
+    return result

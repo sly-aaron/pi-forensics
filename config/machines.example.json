@@ -1,0 +1,28 @@
+{
+  "schema": "pi-forensics-machines-v1",
+  "note": "Multi-machine worker config template. Copy to config/machines.json and adjust paths/hosts. Passwords must come from env vars (e.g. PF_SSH_PASS).",
+  "machines": {
+    "local": {
+      "transport": "local",
+      "python": "python",
+      "project_root": ".",
+      "task_root": "./tasks",
+      "material_root": "",
+      "workers": 4
+    },
+    "worker-node-1": {
+      "transport": "ssh",
+      "auth": "password",
+      "password_env": "PF_SSH_PASS",
+      "host": "192.0.2.10",
+      "user": "forensics_worker",
+      "port": 22,
+      "shell": "cmd",
+      "python": "python",
+      "project_root": "/opt/pi-forensics",
+      "task_root": "/mnt/shared/pi-forensics/tasks",
+      "material_root": "/mnt/shared/evidence",
+      "workers": 4
+    }
+  }
+}

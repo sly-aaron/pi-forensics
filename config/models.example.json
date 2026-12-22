@@ -1,0 +1,13 @@
+{
+  "active": "online",
+  "online": {
+    "leader": "deepseek/deepseek-flash",
+    "worker": "deepseek/deepseek-flash",
+    "max_workers": 10
+  },
+  "local": {
+    "leader": "local-openai/your-local-model",
+    "worker": "local-openai/your-local-model",
+    "max_workers": 2
+  }
+}

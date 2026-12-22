@@ -1,0 +1,23 @@
+{
+  "schema": "pi-forensics-tool-paths-v1",
+  "note": "Copy to config/tool_paths.json and fill local forensic CLI paths (or leave bare names to resolve via PATH).",
+  "paths": {
+    "tshark": "tshark",
+    "exiftool": "exiftool",
+    "binwalk": "binwalk",
+    "vol": "vol",
+    "regipy": "regipy",
+    "hayabusa": "hayabusa",
+    "chainsaw": "chainsaw",
+    "jadx": "jadx",
+    "apktool": "apktool",
+    "sevenzip": "7z",
+    "sqlite3": "sqlite3",
+    "mysql": "mysql",
+    "fls": "fls",
+    "icat": "icat",
+    "ileapp": "ileapp",
+    "aleapp": "aleapp",
+    "lovelycarve_cli": "lovelycarve-cli"
+  }
+}

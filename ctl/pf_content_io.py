@@ -1,0 +1,1205 @@
+"""Authorized, versioned content tools. Receipts are not model-authored evidence."""
+from __future__ import annotations
+import hashlib
+import json
+import os
+from pathlib import Path
+import re,shutil,uuid
+from pf_store import atomic, encode
+from pf_workbench import AnalysisWorkspace, WorkbenchError, _validate_plan
+import pf_script
+import pf_exec
+import pf_formats
+import pf_derive
+
+TOOLS=('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref')
+CONTENT_TOOL_SPECS={
+ 'describe_content':{'description':'查看授权文件类型、格式和 SQLite 普通表及列，file为文件ID；结果仅为模式说明。','parameters':{'type':'object','additionalProperties':False}},
+ 'read_content':{'description':'从授权文件读有界文本/记录，file为文件ID。','parameters':{'type':'object','additionalProperties':False}},
+ 'read_table':{'description':'读 SQLite 表的列和若干行，file为文件ID、table为表名。','parameters':{'type':'object','additionalProperties':False}},
+ 'query_table':{'description':'用受限步骤计划分析指定普通表，不执行代码或SQL。','parameters':{'type':'object','additionalProperties':False}},
+ 'analyze_script':{'description':'用受限表达式分析 SQLite 普通表；只读 rows/columns，支持白名单函数和推导式。','parameters':{'type':'object','additionalProperties':False}},
+ 'run_python':{'description':'执行任意 Python 代码。args: code(必填), files(可选内容ID列表), lc_files(可选镜像内路径列表，如 [{"file":"镜像ID","path":"/part:1/etc/os-release"}]), timeout(1..240)。授权内容在 inputs/<源名>/<文件名> 与 inputs/<文件名>（清单见 inputs/manifest.json，含只读挂载点 mounted_roots）；持久跨步工作区在 scratch/（同会话可复用中间产物）；最终答案写入 result.json。','parameters':{'type':'object','additionalProperties':False}},
+ 'run_command':{'description':'执行任意本地命令（Python/CLI 工具等）。args: command(必填), files(可选), lc_files(可选), timeout(1..240)。授权内容在 inputs/，持久跨步工作区在 scratch/；输出与命令存回执，可重放。','parameters':{'type':'object','additionalProperties':False}},
+ 'lc_path':{'description':'从 LovelyCarve 大镜像内容源读取指定路径；args: file(内容ID), path(镜像内路径), max_bytes(可选)。','parameters':{'type':'object','additionalProperties':False}},
+ 'lc_list':{'description':'列出 LovelyCarve 大镜像内某目录的文件；args: file(内容ID), path(镜像内路径，默认/)。','parameters':{'type':'object','additionalProperties':False}},
+ 'lc_analyze':{'description':'运行 LovelyCarve 1.7 插件分析器（支持 Linux信息/Linux运维/Windows浏览器/Windows痕迹/iOS备份/鸿蒙/Git仓库等）；args: file(镜像ID), action(list|run|rows，默认list), plugin(action=run时必填，如 org.lovelycarve.linuxinfo 或 org.piforensics.winbrowser/chrome_history), target(可选，由action=list返回), record_type(action=rows时必填), keyword(可选), limit(1..200，默认30)。结果为分析辅助并落地回执，最终结论仍需用 run_python/run_command 生成可复算 result.json。','parameters':{'type':'object','additionalProperties':False}},
+ 'probe_format':{'description':'用魔数/文件头十六进制探测授权文件或镜像内路径的真实格式、artifact_kind、是否已适配，以及未适配时需要的 L3 能力；args: file(内容ID), path(可选，仅镜像内路径)。不修改文件，不产生证据。','parameters':{'type':'object','additionalProperties':False}},
+ 'run_adapter':{'description':'运行已登记的 L3 只读适配器分析授权文件（不是白名单限制，PATH 外工具也可试）。args: adapter(适配器ID或能力组), file(内容ID，与 lc_file 二选一), lc_file(可选 {"file":镜像ID,"path":"/镜像内路径"}), key(可选，regipy 注册表键), timeout(1..240)。结果为分析辅助并落地回执，可重放；最终结论仍需用 run_python/run_command 生成可复算 result.json。','parameters':{'type':'object','additionalProperties':False}},
+ 'read_ref':{'description':'只读分页翻看或关键词检索本会话历史回执落盘的完整 raw.json（当 summary 被截断时使用）；args: call_id(必填), offset(可选，默认0), limit(可选，1..6000，默认2400), query(可选，按关键词过滤行)。仅作只读翻阅，不产生答案证据。','parameters':{'type':'object','additionalProperties':False}},
+}
+
+
+def _format_feedback(probe):
+    if not isinstance(probe,dict):return ''
+    if probe.get('adapted'):return ''
+    kind=probe.get('artifact_kind') or 'unknown_binary'
+    fmt=probe.get('format') or kind
+    missing=list(probe.get('missing_capabilities') or [])
+    caps=list(probe.get('l3_capabilities') or [])
+    head=(probe.get('head_hex') or '')[:64]
+    reason=probe.get('reason') or ('unknown_format' if kind=='unknown_binary' else 'capability_missing' if missing else 'ok')
+    text=f"格式未适配: artifact_kind={kind}, format={fmt}, reason={reason}, head_hex={head or 'n/a'}"
+    if caps:text+='; 需要能力='+','.join(caps[:6])
+    if missing:text+='; 本机缺失适配器='+','.join(missing[:6])
+    text+='; 可调用 request_capability(name=能力组) 或 run_python/run_command 自行解析'
+    return text
+
+
+def _compact_derivation(derivation):
+    if not isinstance(derivation,dict):return derivation
+    out=dict(derivation)
+    probe=out.get('format_probe')
+    if isinstance(probe,dict):out['format_probe']=pf_derive.compact_probe(probe)
+    facts=out.get('facts')
+    if isinstance(facts,dict) and isinstance(facts.get('members'),list):
+        members=facts['members']
+        out['facts']=dict(facts,members=members[:12],members_truncated=len(members)>12)
+    return out
+
+
+def _fresh_probe(engine,receipt):
+    args=receipt.get('args') or {};mid=args['file'];row=engine.bridge.raw_item(mid)
+    if engine.bridge.is_image(mid):
+        data=engine.bridge.lc_read(mid,args['path'],max_bytes=pf_formats.PROBE_BYTES)
+        probe=pf_formats.probe_bytes(data,args['path'],size=None)
+    else:
+        head=None
+        try:
+            sel=engine.bridge._selector(row)
+            head=engine.bridge.studies.peek_head(sel,max_bytes=pf_formats.PROBE_BYTES)
+        except Exception:
+            head=None
+        if head is not None:
+            probe=pf_formats.probe_bytes(head,row.get('path') or '',size=row.get('size'))
+        else:
+            entry=engine.bridge.extract(mid,fresh=True)
+            probe=dict(entry.get('format_probe') or {})
+    reg=getattr(engine.bridge,'adapters',None)
+    if reg is not None:
+        try:probe=pf_formats.annotate_registry(probe,reg)
+        except Exception:pass
+    return {'probe':pf_derive.compact_probe(probe)}
+
+
+class ContentIO:
+    def __init__(self, runtime, bridge, root, role):
+        self.runtime=runtime;self.bridge=bridge;self.role=role
+        self.base=Path(root)/'content-io'/role;self.base.mkdir(parents=True,exist_ok=True)
+
+    def authorize(self,tool,args,allowed):
+        if tool not in TOOLS or type(args) is not dict:raise ValueError('unknown content operation')
+        if tool=='read_ref':
+            opts={'call_id','offset','limit','query'}
+            if set(args)-opts or not isinstance(args.get('call_id'),str) or not args['call_id'].strip():
+                raise ValueError('read_ref 需要 call_id 及可选 offset/limit/query')
+            off=args.get('offset',0)
+            lim=args.get('limit',2400)
+            if type(off) is not int or off<0:
+                raise ValueError('read_ref offset 须为非负整数')
+            if type(lim) is not int or not 1<=lim<=6000:
+                raise ValueError('read_ref limit 须在 1..6000 之间')
+            if 'query' in args and args['query'] is not None and (not isinstance(args['query'],str) or len(args['query'])>256):
+                raise ValueError('read_ref query 无效')
+            return True
+        if tool=='lc_analyze':
+            opts={'file','action','plugin','target','record_type','analyzer','keyword','limit'}
+            if set(args)-opts or not isinstance(args.get('file'),str):raise ValueError('lc_analyze args invalid')
+            mid=args['file']
+            if mid not in allowed or mid not in self.bridge._sources:raise ValueError('file not in authorized read scope')
+            if not self.bridge.is_image(mid):raise ValueError('lc_analyze requires image content')
+            action=args.get('action','list')
+            if action not in ('list','run','rows'):raise ValueError('lc_analyze action must be list|run|rows')
+            if action=='run' and (not isinstance(args.get('plugin'),str) or not args['plugin'].strip()):
+                raise ValueError('lc_analyze action=run requires plugin')
+            if action=='rows' and (not isinstance(args.get('record_type'),str) or not args['record_type'].strip()):
+                raise ValueError('lc_analyze action=rows requires record_type')
+            for k in ('plugin','target','record_type','analyzer','keyword'):
+                if k in args and args[k] is not None and (not isinstance(args[k],str) or len(args[k])>256):
+                    raise ValueError(f'lc_analyze {k} invalid')
+            lim=args.get('limit',30)
+            if type(lim) is not int or not 1<=lim<=200:raise ValueError('lc_analyze limit must be 1..200')
+            return True
+        if tool=='probe_format':
+            if set(args)-{'file','path'} or not isinstance(args.get('file'),str):raise ValueError('probe_format args use file and optional path only')
+            if args['file'] not in allowed or args['file'] not in self.bridge._sources:raise ValueError('file not in authorized read scope')
+            if 'path' in args:
+                if not isinstance(args['path'],str) or not args['path'].startswith('/'):raise ValueError('path must start with /')
+                if not self.bridge.is_image(args['file']):raise ValueError('path is only valid for image content')
+            elif self.bridge.is_image(args['file']):
+                raise ValueError('image probe_format requires an inner path')
+            return True
+        if tool=='run_adapter':
+            for extra in ('description','reason','comment','note','purpose','explanation','title'):
+                args.pop(extra,None)
+            if 'timeout' not in args:
+                for talias in ('timeout_s','timeout_sec','timeout_seconds'):
+                    if talias in args:
+                        args['timeout']=args.pop(talias)
+                        break
+            if isinstance(args.get('timeout'),float) and args['timeout'].is_integer():
+                args['timeout']=int(args['timeout'])
+            elif isinstance(args.get('timeout'),str) and args['timeout'].strip().isdigit():
+                args['timeout']=int(args['timeout'].strip())
+            opts={'adapter','file','lc_file','key','timeout'}
+            if set(args)-opts:raise ValueError('run_adapter args only allow adapter/file/lc_file/key/timeout')
+            adapter=args.get('adapter')
+            if not isinstance(adapter,str) or not adapter.strip():raise ValueError('adapter required')
+            reg=getattr(self.bridge,'adapters',None)
+            if reg is None:raise ValueError('adapter registry unavailable')
+            found,reason=reg.resolve(adapter)
+            if not found:raise ValueError('adapter unavailable: '+str(reason))
+            if found.get('invocable',True) is False:
+                raise ValueError('adapter is exposed through '+str(found.get('use') or 'L2 tools')+', use that tool instead of run_adapter')
+            accepts_original=bool(found.get('accepts_original'))
+            has_file='file' in args and args.get('file') is not None
+            has_lc='lc_file' in args and args.get('lc_file') is not None
+            if has_file==has_lc:raise ValueError('run_adapter requires exactly one of file or lc_file')
+            if has_file:
+                mid=args['file']
+                if not isinstance(mid,str) or mid not in allowed or mid not in self.bridge._sources:raise ValueError('file not in authorized read scope')
+                if self.bridge.is_image(mid) and not accepts_original:raise ValueError('image must be passed via lc_file or lc_path')
+                if not self.bridge.is_image(mid) and not self.bridge.stageable(mid) and not accepts_original:
+                    raise ValueError('file too large for adapter staging; use lc_file on an inner path or run_python')
+            else:
+                item=args['lc_file']
+                if not isinstance(item,dict) or set(item)-{'file','path'}:raise ValueError('lc_file allows file and path only')
+                mid=item.get('file');ip=item.get('path')
+                if not isinstance(mid,str) or mid not in allowed or mid not in self.bridge._sources:raise ValueError('lc_file not in authorized read scope')
+                if not self.bridge.is_image(mid):raise ValueError('lc_file requires image content')
+                if not isinstance(ip,str) or not ip.startswith('/'):raise ValueError('lc_file path must start with /')
+            if 'key' in args:
+                if 'key' not in (found.get('params') or {}):raise ValueError('adapter does not accept key')
+                if not isinstance(args['key'],str) or len(args['key'])>256:raise ValueError('invalid key')
+            if 'path' in args:
+                if 'path' not in (found.get('params') or {}):raise ValueError('adapter does not accept path')
+                if not isinstance(args['path'],str) or len(args['path'])>512:raise ValueError('invalid path')
+            t=args.get('timeout',60)
+            if type(t) is not int or not 1<=t<=240:raise ValueError('timeout must be 1..240')
+            return True
+        if tool in ('run_python','run_command'):
+            if tool=='run_python' and (not isinstance(args.get('code'),str) or not args['code'].strip()):
+                for alias in ('python_code','script','python','source','src','py','body','cmd','command'):
+                    if isinstance(args.get(alias),str) and args[alias].strip():
+                        args['code']=args.pop(alias)
+                        break
+            if tool=='run_command' and (not isinstance(args.get('command'),str) or not args['command'].strip()):
+                for alias in ('cmd','shell','bash','sh','script','code'):
+                    if isinstance(args.get(alias),str) and args[alias].strip():
+                        args['command']=args.pop(alias)
+                        break
+            for extra in ('description','reason','comment','note','purpose','explanation','title','thought'):
+                args.pop(extra,None)
+            if 'timeout' not in args:
+                for talias in ('timeout_s','timeout_sec','timeout_seconds'):
+                    if talias in args:
+                        args['timeout']=args.pop(talias)
+                        break
+            if isinstance(args.get('timeout'),float) and args['timeout'].is_integer():
+                args['timeout']=int(args['timeout'])
+            elif isinstance(args.get('timeout'),str) and args['timeout'].strip().isdigit():
+                args['timeout']=int(args['timeout'].strip())
+            if isinstance(args.get('files'),str) and args['files'].strip():
+                args['files']=[args['files'].strip()]
+            opts={'code','files','lc_files','timeout'} if tool=='run_python' else {'command','files','lc_files','timeout'}
+            if set(args)-opts:raise ValueError('执行参数仅允许 code/command、files、lc_files、timeout')
+            if tool=='run_python' and (not isinstance(args.get('code'),str) or not args['code'].strip()):
+                raise ValueError('code 不能为空')
+            if tool=='run_command' and (not isinstance(args.get('command'),str) or not args['command'].strip()):
+                raise ValueError('command 不能为空')
+            files=args.get('files')
+            if files is None:
+                files=[x for x in sorted(allowed) if self.bridge.stageable(x)]
+            if not isinstance(files,list) or any(not isinstance(x,str) for x in files):
+                raise ValueError('files 必须为内容 ID 列表')
+            if any(x not in allowed or x not in self.bridge._sources for x in files):
+                raise ValueError('files 超出本题授权内容范围')
+            bad=[x for x in files if self.bridge.is_image(x)]
+            if bad:
+                raise ValueError('E01/RAW 镜像必须用 lc_list/lc_path 读取，或用 lc_files 指定镜像内路径；不能直接打开镜像原始文件')
+            huge=[x for x in files if not self.bridge.stageable(x)]
+            if huge:
+                rows=[self.bridge.raw_item(x) for x in huge]
+                desc='; '.join(f"{r.get('source')}:{r.get('path')}({r.get('size')}B)" for r in rows)
+                raise ValueError('文件过大不能整体暂存到 inputs/，请用 read_content/lc_list 分段读取或筛选需要的小文件: '+desc)
+            lc_files=args.get('lc_files',[])
+            if lc_files is None:lc_files=[]
+            # Models sometimes copy the auto-filled image id into files even
+            # though lc_files already names the intended image path.  Keep the
+            # explicit lc_files request and drop image ids from code staging.
+            files=[x for x in files if not self.bridge.is_image(x)]
+            if not isinstance(lc_files,list) or len(lc_files)>8:raise ValueError('lc_files 必须为至多 8 项的列表')
+            for item in lc_files:
+                if not isinstance(item,dict) or set(item)-{'file','path','max_bytes'}:
+                    raise ValueError('lc_files 项仅允许 file、path、max_bytes')
+                mid=item.get('file');ip=item.get('path');mb=item.get('max_bytes',pf_exec.MAX_INPUT_BYTES)
+                if mid not in allowed or mid not in self.bridge._sources:raise ValueError('lc_files 超出本题授权内容范围')
+                if not self.bridge.is_image(mid):raise ValueError('lc_files 只能引用镜像内容源')
+                if not isinstance(ip,str) or not ip.startswith('/'):raise ValueError('lc_files 需要 /image-path')
+                if type(mb) is not int or not 1<=mb<=pf_exec.MAX_INPUT_BYTES:raise ValueError('lc_files max_bytes 无效')
+            t=args.get('timeout',pf_exec.DEFAULT_TIMEOUT)
+            if type(t) is not int or not 1<=t<=pf_exec.MAX_TIMEOUT:raise ValueError('timeout 必须为 1..240 秒')
+            return True
+        opts={'describe_content':{'file'},'read_content':{'file','start','limit'},'read_table':{'file','table','start','limit'},'query_table':{'file','table','plan'},'analyze_script':{'file','table','expression'},'lc_path':{'file','path','max_bytes'},'lc_list':{'file','path'}}[tool]
+        if set(args)-opts or not isinstance(args.get('file'),str):raise ValueError('content args must use file id and schema fields only')
+        if args['file'] not in allowed or args['file'] not in self.bridge._sources:raise ValueError('file not in authorized read scope')
+        for name,maximum in (('start',100000),('limit',100)):
+            n=args.get(name,1 if name=='start' else 20)
+            if type(n) is not int or not 1<=n<=maximum:raise ValueError('invalid paging')
+        if tool=='query_table':
+            if not isinstance(args.get('table'),str) or not args['table']:raise ValueError('ordinary table name required')
+            p=_validate_plan(args['plan'])
+            entry=self.bridge.raw_item(args['file'])
+            if p['source'] not in (args['file'],args['table'],entry['source']):raise ValueError('plan source mismatch')
+        if tool=='analyze_script':
+            if not isinstance(args.get('table'),str) or not args['table'].strip():raise ValueError('ordinary table name required')
+            pf_script.validate_expression(args.get('expression'))
+        return True
+
+    def _key(self,entry):
+        for k,v in self.bridge._sources.items():
+            if v['source']==entry['source'] and v['path']==entry['path']:return k
+        raise ValueError('extraction is not authorized')
+
+    def _run_plan(self,entry,table,plan,work):
+        p=_validate_plan(plan);snap=self.bridge.open_sqlite(self._key(entry),table)
+        if not snap['coverage']['complete']:raise ValueError('query requires complete table snapshot')
+        if snap['source_hash']!=entry['source_hash']:raise ValueError('source changed')
+        source=plan['source'];data=snap['rows'];cols=snap['schema']['columns']
+        normalized=[{c['name']:r.get(c['name']) for c in cols} for r in data]
+        aliases={self._key(entry):normalized,table:normalized,entry['source']:normalized}
+        source=p['source']
+        ws=AnalysisWorkspace(aliases,work=str(work),cancel=self.runtime.cancelled,version='pf-content-query-v1')
+        return ws,ws.call('analyze',{'media_id':source,'plan':dict(p,source=source)}),snap
+
+    def call(self,tool,args,directory,allowed=None,qid=None):
+        allowed=set(self.bridge._sources) if allowed is None else set(allowed)
+        self.authorize(tool,args,allowed)
+        folder=self.base/__import__('uuid').uuid4().hex;folder.mkdir(mode=0o700,parents=True,exist_ok=False)
+        receipt=dict(tool=tool,args=args,call_id=folder.name,status='error',source_sha256='',summary='',role=self.role)
+        if tool=='read_ref':
+            return self._call_read_ref(args,folder,receipt,qid)
+        if tool in ('run_python','run_command'):
+            return self._call_exec(tool,args,folder,receipt,allowed,qid=qid)
+        if tool=='lc_path':
+            return self._call_lc_path(args,folder,receipt)
+        if tool=='lc_list':
+            return self._call_lc_list(args,folder,receipt)
+        if tool=='lc_analyze':
+            return self._call_lc_analyze(args,folder,receipt)
+        if tool=='probe_format':
+            return self._call_probe_format(args,folder,receipt,allowed)
+        if tool=='run_adapter':
+            return self._call_adapter(args,folder,receipt,allowed)
+        try:
+            file=args['file'];entry=self.bridge.extract(file);source=entry['source_hash'];table=args.get('table')
+            receipt.update(media_id=file,content_source=entry['source'],source_sha256=source,locator=entry['path'],source_version=entry['source_locator'],source_snapshot_sha256=entry['sha256'],snapshot_hash=entry['sha256'],table=table,complete=True)
+            if tool=='describe_content':
+                derivation=entry.get('derivation') or {}
+                probe=entry.get('format_probe') or {}
+                body=dict(kind=entry.get('kind'),path=entry.get('path'),source=entry.get('source'),
+                          tables=entry.get('tables') or [],coverage=entry.get('coverage') or {},size=entry.get('length'),
+                          artifact_kind=entry.get('artifact_kind'),format_probe=probe,derivation=derivation,
+                          format_feedback=derivation.get('format_feedback') or '')
+                atomic(folder/'raw.json',body)
+                compact=dict(body,format_probe=pf_derive.compact_probe(probe),derivation=_compact_derivation(derivation))
+                receipt.update(status='ok',summary=encode(compact)[:1400],total=len(body['tables']),
+                               artifact_kind=entry.get('artifact_kind'),
+                               format_adapted=probe.get('adapted') if isinstance(probe,dict) else None,
+                               format_feedback=body['format_feedback'])
+                if body['format_feedback']:receipt['format_gap']='capability_missing'
+            elif tool=='analyze_script':
+                snap=self.bridge.open_sqlite(file,table)
+                cols=[c['name'] for c in snap['schema']['columns']]
+                rows=[{c:r.get(c) for c in cols} for r in snap['rows']]
+                result,stats=pf_script.execute(args['expression'],rows,cols,check=self.runtime.cancelled)
+                doc=dict(result=result,stats=stats)
+                raw=json.dumps(doc,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+                if len(raw)>pf_script.MAX_RESULT_BYTES:raise ValueError('script result exceeds limit')
+                atomic(folder/'raw.json',doc);atomic(folder/'code.txt',args['expression'])
+                receipt.update(status='ok',summary=encode(doc)[:1400],columns=cols,
+                               complete=bool(snap.get('coverage',{}).get('complete')),
+                               snapshot_hash=snap['source_hash'],input_sha256=snap['source_hash'],
+                               code_ref=str(folder/'code.txt'),output_ref=str(folder/'raw.json'),
+                               code_sha256=hashlib.sha256(args['expression'].encode()).hexdigest(),
+                               output_sha256=hashlib.sha256(encode(doc).encode()).hexdigest(),stats=stats)
+            elif tool=='query_table':
+                ws,actual,snap=self._run_plan(entry,table,args['plan'],folder/'analysis')
+                if actual['status'] not in ('ok','empty'):raise ValueError(actual['summary'])
+                doc=json.loads(Path(actual['raw_ref']).read_bytes())
+                stats_ref=actual.get('stats_ref')
+                if not stats_ref:raise ValueError('query result schema unavailable')
+                stats_bytes=Path(stats_ref).read_bytes()
+                if hashlib.sha256(stats_bytes).hexdigest()!=actual.get('stats_sha256'):raise ValueError('query stats digest mismatch')
+                stats=json.loads(stats_bytes);columns=stats.get('columns')
+                if (not isinstance(columns,list) or not columns or stats.get('truncated')):
+                    raise ValueError('query result schema incomplete or truncated')
+                if not isinstance(doc.get('items'),list) or len(doc['items'])!=stats.get('rows'):
+                    raise ValueError('query result rows mismatch')
+                atomic(folder/'stats.json',stats)
+                atomic(folder/'execution',dict(plan=args['plan'],source=args['plan']['source'],table=table))
+                atomic(folder/'raw.json',doc)
+                receipt.update(status=actual['status'],summary=actual['summary'],code_ref=actual['code_ref'],code_sha256=actual['code_sha256'],items_sha256=actual['items_sha256'],snapshot_hash=snap['source_hash'],columns=columns,stats_sha256=actual.get('stats_sha256'),execution=dict(plan=args['plan'],table=table,version=actual['version'],input_sha256=actual['input_sha256']))
+            elif tool=='read_table':
+                table=args['table'];snap=self.bridge.open_sqlite(file,table);rows=snap['rows'];start=args.get('start',1);limit=args.get('limit',20);selected=rows[start-1:start-1+limit];bi=bool(snap.get('coverage',{}).get('complete'))
+                atomic(folder/'raw.json',dict(items=[{'value':r} for r in selected],rows=selected))
+                receipt.update(status='ok' if selected else 'empty',summary=encode(selected)[:1400],complete=bi,total=len(rows) if bi else None,start=start)
+            else:
+                if entry['kind']=='sqlite':raise ValueError('read SQLite with read_table and table name')
+                rows=self.bridge.read_rows(file,None);start=args.get('start',1);limit=args.get('limit',20);selected=rows[start-1:start-1+limit];cols=list(dict.fromkeys(k for r in rows[:30] for k in r));text=selected if entry['path'].lower().endswith(('.csv','.json','.jsonl','.ndjson')) else [r.get('value','') for r in selected]
+                if len(cols)>256:raise ValueError('too many columns')
+                if all(isinstance(r,dict) for r in selected) and cols and len(cols)>=2: text=[{c:r.get(c) for c in cols} for r in selected]
+                else:text=[r.get('value','') if isinstance(r,dict) else r for r in selected] if not entry['path'].lower().endswith(('.csv','.json','.jsonl','.ndjson')) else selected
+                atomic(folder/'raw.json',dict(items=[{'value':r} for r in text],rows=text,columns=cols))
+                receipt.update(status='ok' if selected else 'empty',summary=encode(text)[:1400],complete=True,total=len(rows),start=start)
+            receipt['raw_ref']=str(folder/'raw.json');receipt['execution_sha256']=receipt.get('items_sha256') or receipt.get('code_sha256') or ''
+            atomic(folder/'contract.json',receipt)
+        except (ValueError,KeyError,OSError,WorkbenchError) as exc:
+            receipt['summary']='不可读取或参数不可用: '+str(exc)[:220]
+            atomic(folder/'raw.json',receipt)
+        receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    @staticmethod
+    def _lc_compact_listing(path, items, limit=6000):
+        """Compact directory listing for the receipt summary / prompt.
+
+        Full LC entries carry verbose timestamps; keeping only identity fields
+        lets the model actually see directory names within the context budget.
+        The full payload remains in raw.json for replay and audit.
+        """
+        total = len(items)
+        brief = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            row = {k: it[k] for k in ('id', 'name', 'kind', 'size', 'deleted', 'linkTarget') if k in it}
+            brief.append(row)
+        # Fit as many compact rows as possible while keeping valid JSON and
+        # leaving room for the path/total/truncated fields.
+        while brief:
+            doc = dict(path=path, total=total, items=brief, truncated=len(brief) < total)
+            text = encode(doc)
+            if len(text) <= limit:
+                return text
+            brief = brief[:max(0, int(len(brief) * 0.75))]
+        return encode(dict(path=path, total=total, items=[], truncated=total > 0))
+
+    @staticmethod
+    def _lc_listing_path(path):
+        if not isinstance(path,str):return False
+        p=path.rstrip('/')
+        if path=='/' or path.endswith('/'):return True
+        # Container/volume roots such as /part:1 or /tar: are directories.
+        return p.count('/')==1 and ':' in p
+
+    def _call_lc_list(self,args,folder,receipt):
+        file=args.get('file');path=args.get('path') or '/'
+        receipt['args']=dict(args)
+        try:
+            if not isinstance(path,str) or not path.startswith('/'):raise ValueError('lc_list requires /image-path')
+            items=self.bridge.lc_list(file,path)
+            shown='/' if path=='/' else path.rstrip('/')
+            doc={'path':shown,'items':items[:200],'total':len(items)}
+            raw=encode(doc)
+            atomic(folder/'raw.json',doc)
+            sha=hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()
+            summary=self._lc_compact_listing(shown,items[:200])
+            lc=self.bridge._lc_sources.get(self.bridge.raw_item(file).get('source'))
+            mount=(lc.mount_info() if lc is not None and hasattr(lc,'mount_info') else {})
+            receipt.update(status='ok',media_id=file,content_source=self.bridge.raw_item(file).get('source'),
+                           source_sha256=self.bridge.raw_item(file).get('source_hash') or sha,
+                           locator=shown,source_version=[],source_snapshot_sha256=sha,
+                           snapshot_hash=sha,complete=True,summary=summary,
+                           raw_ref=str(folder/'raw.json'),lc_path=path,lc_sha256=sha,
+                           execution_sha256=sha,code_sha256=sha,mount_mode=mount.get('mode','unknown'))
+        except Exception as exc:
+            receipt['summary']='lc_list failed: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((Path(receipt['raw_ref'])).read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _run_lc_analyze_doc(self,file,args):
+        action=args.get('action','list')
+        limit=args.get('limit',30)
+        if action=='list':
+            res=self.bridge.lc_analyze_ls(file)
+            return {'action':'list','targets':res.get('targets') or []}
+        if action=='run':
+            plugin=str(args['plugin']).strip();target=args.get('target')
+            if isinstance(target,str) and target.strip() in ('','ev','evidence','/'):
+                target=None
+            # Tolerate common model typos:
+            # 1) "org.lovelycarve.iosbackup:ios_apps" or "org.lovelycarve.iosbackup.ios_comm" -> ".../..."
+            if '/' not in plugin and ':' in plugin:
+                plugin=plugin.replace(':','/',1)
+            if '/' not in plugin:
+                parts=plugin.split('.')
+                if len(parts)==4 and parts[0] in ('org','com','io','net'):
+                    plugin='.'.join(parts[:3])+'/'+parts[3]
+            # 2) target accidentally carries "<plugin>/<analyzer>" or bare "<analyzer>"
+            if isinstance(target,str) and '@' not in target:
+                if '/' in target and (target.startswith(plugin+'/') or target.split('/')[0].count('.')>=2):
+                    plugin=target
+                    target=None
+                elif '/' not in plugin and '.' in plugin and target and '/' not in target:
+                    plugin=plugin+'/'+target
+                    target=None
+            # 3) bare analyzer name like "ios_whatsapp" -> resolve via analyze_ls()
+            if '/' not in plugin and '.' not in plugin:
+                try:
+                    ls_targets=(self.bridge.lc_analyze_ls(file) or {}).get('targets') or []
+                    for t in ls_targets:
+                        for a in (t.get('analyzers') or []):
+                            if str(a).endswith('/'+plugin):
+                                plugin=str(a)
+                                if target is None and t.get('id'):
+                                    target=t.get('id')
+                                break
+                        if '/' in plugin:
+                            break
+                except Exception:
+                    pass
+            run_res=self.bridge.lc_analyze_run(file,plugin,target=target)
+            tasks=run_res.get('tasks') or []
+            preview={}
+            remaining=limit
+            for t in tasks:
+                if remaining<=0 or t.get('status')!='success':continue
+                for rtype,cnt in sorted((t.get('recordTypes') or {}).items()):
+                    if remaining<=0 or not cnt or rtype in preview:continue
+                    try:
+                        r=self.bridge.lc_results_rows(file,rtype,target=target,analyzer=t.get('analyzer'),limit=min(remaining,20))
+                        preview[rtype]=r.get('rows') or []
+                        remaining-=len(preview[rtype])
+                    except Exception:
+                        pass
+            return {'action':'run','plugin':plugin,'target':target,'tasks':tasks,'preview':preview}
+        rtype=args['record_type']
+        res=self.bridge.lc_results_rows(file,rtype,target=args.get('target'),analyzer=args.get('analyzer'),
+                                        keyword=args.get('keyword'),limit=limit)
+        return {'action':'rows','recordType':rtype,'target':args.get('target'),'analyzer':args.get('analyzer'),
+                'keyword':args.get('keyword'),'total':res.get('total',0),'rows':res.get('rows') or []}
+
+    def _call_lc_analyze(self,args,folder,receipt):
+        file=args.get('file');action=args.get('action','list')
+        receipt['args']=dict(args)
+        try:
+            row=self.bridge.raw_item(file)
+            doc=self._run_lc_analyze_doc(file,args)
+            raw=encode(doc)
+            atomic(folder/'raw.json',doc)
+            sha=hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()
+            sum_doc=doc
+            if action=='list' and isinstance(doc.get('targets'),list):
+                compact_targets=[]
+                for t in doc['targets']:
+                    grouped={}
+                    for a in (t.get('analyzers') or []):
+                        pid,_,aid=str(a).partition('/')
+                        grouped.setdefault(pid,[]).append(aid or a)
+                    compact_targets.append({'id':t.get('id',''),'kind':t.get('kind',''),'label':t.get('label',''),'plugins':grouped})
+                sum_doc={'action':'list','targets':compact_targets}
+            summary=json.dumps(sum_doc,ensure_ascii=False,separators=(',',':'),allow_nan=False)[:2600]
+            receipt.update(status='ok',media_id=file,content_source=row.get('source'),
+                           source_sha256=row.get('source_hash') or sha,
+                           locator=f'lc_analyze:{action}',source_version=[file],
+                           source_snapshot_sha256=sha,snapshot_hash=sha,complete=True,
+                           summary=summary,raw_ref=str(folder/'raw.json'),lc_sha256=sha)
+        except Exception as exc:
+            receipt['summary']='lc_analyze failed: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((Path(receipt['raw_ref'])).read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _call_lc_path(self,args,folder,receipt):
+        file=args.get('file');path=args.get('path');max_bytes=args.get('max_bytes',1024*1024)
+        receipt['args']=dict(args)
+        try:
+            if not isinstance(path,str) or not path.startswith('/'):raise ValueError('lc_path requires /image-path')
+            if type(max_bytes) is not int or not 1<=max_bytes<=16*1024*1024:raise ValueError('max_bytes invalid')
+            if self._lc_listing_path(path):
+                # Directory/root listing request: return LC directory JSON so
+                # the model can discover partitions and paths inside the image.
+                row=self.bridge.raw_item(file)
+                if not row.get('lc'):raise ValueError('not an LC image source')
+                items=self.bridge.lc_list(file,path)
+                shown='/' if path=='/' else path.rstrip('/')
+                doc={'path':shown,'items':items[:200],'total':len(items)}
+                raw=encode(doc)
+                atomic(folder/'raw.json',doc)
+                sha=hashlib.sha256(raw).hexdigest() if isinstance(raw,bytes) else hashlib.sha256(raw.encode('utf-8')).hexdigest()
+                summary=self._lc_compact_listing(shown,items[:200])
+                receipt.update(status='ok',media_id=file,content_source=row.get('source'),
+                               source_sha256=row.get('source_hash') or sha,locator=shown,source_version=[],source_snapshot_sha256=sha,
+                               snapshot_hash=sha,complete=True,summary=summary,
+                               raw_ref=str(folder/'raw.json'),lc_path=path,lc_sha256=sha,lc_size=len(raw),
+                               execution_sha256=sha,code_sha256=sha)
+                receipt['sha256']=sha
+                atomic(folder/'receipt.json',receipt)
+                return receipt
+            data=self.bridge.lc_read(file,path,max_bytes=max_bytes)
+            sha=hashlib.sha256(data).hexdigest()
+            folder.joinpath('raw.bin').write_bytes(data)
+            preview=None
+            if b'\x00' not in data[:4096]:
+                try:
+                    preview=data[:4096].decode('utf-8-sig')
+                except UnicodeDecodeError:
+                    preview=None
+            probe=pf_formats.probe_bytes(data,path,size=len(data))
+            reg=getattr(self.bridge,'adapters',None)
+            if reg is not None:
+                try:probe=pf_formats.annotate_registry(probe,reg)
+                except Exception:pass
+            probe=pf_derive.compact_probe(probe)
+            doc={'path':path,'size':len(data),'sha256':sha,'artifact_kind':probe.get('artifact_kind'),
+                 'format_probe':probe,'format_feedback':_format_feedback(probe)}
+            if preview is not None:
+                doc['text']=preview
+                doc['text_truncated']=len(data)>len(preview.encode('utf-8'))
+            else:
+                doc['head_hex']=data[:256].hex()
+            atomic(folder/'raw.json',doc)
+            meta_sha=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+            fb=_format_feedback(probe)
+            receipt.update(status='ok',media_id=file,content_source=self.bridge.raw_item(file).get('source'),
+                           source_sha256=self.bridge.raw_item(file).get('source_hash') or sha,locator=path,
+                           source_version=[],source_snapshot_sha256=sha,snapshot_hash=sha,complete=True,
+                           summary=encode(doc)[:1400],raw_meta_sha256=meta_sha,
+                           raw_ref=str(folder/'raw.bin'),lc_path=path,lc_sha256=sha,lc_size=len(data),
+                           execution_sha256=sha,code_sha256=sha,artifact_kind=probe.get('artifact_kind'),
+                           format_probe=probe,format_feedback=fb)
+            if fb:receipt['format_gap']='capability_missing'
+        except Exception as exc:
+            receipt['summary']='lc_path failed: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((folder/'raw.bin').read_bytes()).hexdigest() if receipt.get('tool')=='lc_path' and receipt.get('status')=='ok' else hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _call_probe_format(self,args,folder,receipt,allowed):
+        file=args['file'];row=self.bridge.raw_item(file)
+        receipt['args']=dict(args);receipt['media_id']=file
+        try:
+            if self.bridge.is_image(file):
+                path=args['path']
+                data=self.bridge.lc_read(file,path,max_bytes=pf_formats.PROBE_BYTES)
+                probe=pf_formats.probe_bytes(data,path,size=None)
+                source_sha=row.get('source_hash') or __import__('pf_store').digest(['lc',file,path])
+                locator=path
+            else:
+                # Prefer a bounded header-only read; only fall back to full
+                # extraction when the registered source has no direct peek.
+                head=None
+                try:
+                    row0=self.bridge.raw_item(file)
+                    sel=self.bridge._selector(row0)
+                    head=self.bridge.studies.peek_head(sel,max_bytes=pf_formats.PROBE_BYTES)
+                except Exception:
+                    head=None
+                if head is not None:
+                    probe=pf_formats.probe_bytes(head,row.get('path') or '',size=row.get('size'))
+                    source_sha=row.get('source_hash') or ''
+                    locator=row.get('path')
+                else:
+                    entry=self.bridge.extract(file)
+                    probe=dict(entry.get('format_probe') or {})
+                    source_sha=entry.get('source_hash') or ''
+                    locator=entry.get('path')
+            reg=getattr(self.bridge,'adapters',None)
+            if reg is not None:
+                try:probe=pf_formats.annotate_registry(probe,reg)
+                except Exception:pass
+            probe=pf_derive.compact_probe(probe)
+            fb=_format_feedback(probe)
+            body={'probe':probe,'format_feedback':fb,'adapted':bool(probe.get('adapted',False))}
+            atomic(folder/'raw.json',body)
+            receipt.update(status='ok',content_source=row.get('source'),source_sha256=source_sha,
+                           locator=locator,source_snapshot_sha256=hashlib.sha256(encode(body).encode('utf-8')).hexdigest(),
+                           snapshot_hash=hashlib.sha256(encode(body).encode('utf-8')).hexdigest(),complete=True,
+                           raw_ref=str(folder/'raw.json'),artifact_kind=probe.get('artifact_kind'),
+                           format_probe=probe,format_adapted=bool(probe.get('adapted')),
+                           format_feedback=fb,summary=encode(body)[:1400])
+            if fb and not probe.get('adapted'):receipt['format_gap']='capability_missing'
+        except Exception as exc:
+            receipt['summary']='probe_format failed: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _call_adapter(self,args,folder,receipt,allowed):
+        reg=getattr(self.bridge,'adapters',None)
+        receipt['args']=dict(args)
+        work=folder/'work';work.mkdir(mode=0o700,parents=True,exist_ok=True)
+        try:
+            if reg is None:raise ValueError('adapter registry unavailable')
+            found,reason=reg.resolve(args['adapter'])
+            if not found:raise ValueError('adapter unavailable: '+str(reason))
+            adapter_id=found['capability_id']
+            if not adapter_id or adapter_id not in getattr(reg,'_entries',{}):
+                raise ValueError('adapter unavailable: unknown adapter id')
+            mid=args.get('file') or (args.get('lc_file') or {}).get('file')
+            row=self.bridge.raw_item(mid);receipt['media_id']=mid
+            accepts_original=bool(found.get('accepts_original'))
+            has_direct_file='file' in args and args.get('file') is not None
+            original_mode=bool(accepts_original and has_direct_file and (self.bridge.is_image(mid) or not self.bridge.stageable(mid)))
+            if original_mode:
+                # Large source (image/memory/pcap/large file): pass the original
+                # read-only path directly to a fixed read-only adapter; never
+                # copy it to work and never expose it to the model.
+                staged=self.bridge.original_path(mid)
+                locator=(args.get('lc_file') or {}).get('path') or row.get('path')
+                source_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
+                source_snapshot=source_sha;lc_inputs=[]
+                source_version=[mid]
+                receipt['original_input']=True
+            elif self.bridge.is_image(mid):
+                ip=args['lc_file']['path']
+                # chainsaw uses Rust memmap2 which fails CreateFileMapping on Dokan read-only mounts;
+                # give it a local staged copy (up to 64 MiB), while regipy/hayabusa/etc. run zero-copy.
+                use_mount=(adapter_id!='chainsaw' and hasattr(self.bridge,'lc_mounted_path'))
+                mounted=self.bridge.lc_mounted_path(mid,ip) if use_mount else None
+                if mounted is not None and mounted.is_file():
+                    # Zero-copy read-only access via LovelyCarve Dokan mount:
+                    # handles >64 MiB hives/evtx without truncation or staging copy.
+                    st=mounted.stat()
+                    staged=mounted
+                    locator=ip;source_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
+                    source_snapshot=__import__('pf_store').digest(['lc-mount',source_sha,ip,st.st_size])
+                    lc_inputs=[{'id':'lc:'+mid+':'+ip,'source':row.get('source'),'lc_path':ip,'sha256':source_snapshot,'size':st.st_size,'mounted':True}]
+                    source_version=['lc:'+mid+':'+ip]
+                    original_mode=True
+                    receipt['original_input']=True
+                elif hasattr(self.bridge,'lc_extract_cached'):
+                    lc_cap=512*1024*1024 if adapter_id in ('regipy','hayabusa','chainsaw','tshark','exiftool','sevenzip') else 64*1024*1024
+                    cache_path,sz,sha=self.bridge.lc_extract_cached(mid,ip,max_bytes=lc_cap)
+                    staged=work/'input'/Path(ip).name
+                    staged.parent.mkdir(parents=True,exist_ok=True)
+                    try:
+                        os.link(cache_path,staged)
+                    except OSError:
+                        shutil.copy2(cache_path,staged)
+                    locator=ip;source_sha=row.get('source_hash') or sha
+                    source_snapshot=sha;lc_inputs=[{'id':'lc:'+mid+':'+ip,'source':row.get('source'),'lc_path':ip,'sha256':sha,'size':sz}]
+                    source_version=['lc:'+mid+':'+ip]
+                else:
+                    lc_cap=64*1024*1024 if adapter_id in ('regipy','hayabusa','chainsaw','tshark','exiftool','sevenzip') else 16*1024*1024
+                    data=self.bridge.lc_read(mid,ip,max_bytes=lc_cap)
+                    if len(data)>=lc_cap:
+                        raise ValueError(f'lc_file 超过适配器只读提取上限({lc_cap//1048576}MiB)，可能被截断；请换轻量 hive/文件或用 run_python 处理')
+                    staged=work/'input'/Path(ip).name
+                    staged.parent.mkdir(parents=True,exist_ok=True)
+                    staged.write_bytes(data)
+                    locator=ip;source_sha=row.get('source_hash') or hashlib.sha256(data).hexdigest()
+                    source_snapshot=hashlib.sha256(data).hexdigest();lc_inputs=[{'id':'lc:'+mid+':'+ip,'source':row.get('source'),'lc_path':ip,'sha256':source_snapshot,'size':len(data)}]
+                    source_version=['lc:'+mid+':'+ip]
+            else:
+                entry=self.bridge.extract(mid)
+                src=Path(entry['dir'])/entry['material_name']
+                data=src.read_bytes()
+                staged=work/'input'/Path(str(entry.get('path') or entry['material_name'])).name
+                staged.parent.mkdir(parents=True,exist_ok=True)
+                staged.write_bytes(data)
+                locator=entry.get('path');source_sha=entry.get('source_hash') or entry.get('sha256')
+                source_snapshot=entry.get('sha256');lc_inputs=[]
+                source_version=[mid]
+            out_dir=(work/'out') if adapter_id in ('jadx','apktool') else None
+            if out_dir is not None:out_dir.mkdir(parents=True,exist_ok=True)
+            call_args=dict(args)
+            probe_args={'file_id':mid}
+            if 'key' in call_args:probe_args['key']=call_args['key']
+            if 'path' in call_args:probe_args['path']=call_args['path']
+            reg.validate_args(adapter_id,probe_args)
+            result=reg.invoke(adapter_id,staged,call_args,work_dir=work,timeout=args.get('timeout'),
+                              check=self.runtime.cancelled,out_dir=out_dir)
+            doc={k:result[k] for k in ('adapter_id','status','exit_code','timed_out','issues','stdout',
+                                       'stderr','stdout_sha256','stderr_sha256','duration_s','argv_sha256','out_files')}
+            doc.update(adapter=adapter_id,args={k:v for k,v in args.items() if k not in ('timeout',)},
+                       source=row.get('source'),locator=locator,sha256_input=source_snapshot,
+                       original_input=bool(original_mode))
+            if lc_inputs:doc['lc_inputs']=lc_inputs
+            atomic(folder/'raw.json',doc)
+            status='ok' if result['status']=='ok' and result.get('stdout','').strip() else result['status']
+            if result['status']=='ok' and not result.get('stdout','').strip() and result.get('stderr','').strip():
+                status='error'
+            unsupported=any(x in ('silent_fail_hint','unsupported','empty_output') for x in result.get('issues',[]))
+            ad_stdout=result.get('stdout','') or ''
+            if ad_stdout.lstrip().startswith(('{','[')):
+                try:
+                    ad_stdout=json.dumps(json.loads(ad_stdout),ensure_ascii=False,separators=(',',':'),allow_nan=False)
+                except ValueError:
+                    pass
+            receipt.update(status=status,content_source=row.get('source'),source_sha256=source_sha,
+                           locator=locator,source_version=source_version,
+                           source_snapshot_sha256=source_snapshot,snapshot_hash=source_snapshot,
+                           raw_ref=str(folder/'raw.json'),adapter_id=adapter_id,
+                           adapter_issues=result.get('issues',[]),exit_code=result.get('exit_code'),
+                           lc_inputs=lc_inputs,complete=True,original_input=bool(original_mode),
+                           adapter_gap=('unsupported_or_failed' if unsupported else ''),
+                           summary=json.dumps({'adapter':adapter_id,'status':status,'exit_code':result.get('exit_code'),
+                                               'issues':result.get('issues',[]),'stdout':ad_stdout[:3600],
+                                               'stderr':result.get('stderr','')[-450:]},
+                                              ensure_ascii=False,separators=(',',':'),allow_nan=False)[:4200])
+        except Exception as exc:
+            receipt['summary']='adapter failed: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _replay_adapter(self,receipt):
+        try:
+            saved=json.loads(Path(receipt['raw_ref']).read_bytes())
+            args=receipt.get('args') or {};reg=getattr(self.bridge,'adapters',None)
+            if reg is None:return False
+            saved_id=saved.get('adapter') or receipt.get('adapter_id')
+            found=reg.get(saved_id) if saved_id else None
+            if not found or not found.get('available'):
+                found,reason=reg.resolve(args['adapter'])
+            if not found:return False
+            adapter_id=found.get('capability_id');mid=args.get('file') or (args.get('lc_file') or {}).get('file')
+            fresh=work=Path(receipt['raw_ref']).parent/('replay-'+uuid.uuid4().hex[:8])
+            work.mkdir(parents=True,exist_ok=True)
+            accepts_original=bool(found.get('accepts_original'))
+            has_direct_file='file' in args and args.get('file') is not None
+            original_mode=bool(accepts_original and has_direct_file and (self.bridge.is_image(mid) or not self.bridge.stageable(mid)))
+            if original_mode:
+                row=self.bridge.raw_item(mid)
+                current=row.get('source_hash') or self.bridge.fingerprint(mid)
+                if current!=receipt.get('source_sha256'):return False
+                staged=self.bridge.original_path(mid)
+            elif self.bridge.is_image(mid):
+                ip=args['lc_file']['path']
+                was_mounted=any(isinstance(x,dict) and x.get('mounted') for x in (saved.get('lc_inputs') or []))
+                mounted=self.bridge.lc_mounted_path(mid,ip) if (was_mounted and hasattr(self.bridge,'lc_mounted_path')) else None
+                if was_mounted:
+                    if mounted is None or not mounted.is_file():return False
+                    row=self.bridge.raw_item(mid)
+                    source_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
+                    if source_sha!=receipt.get('source_sha256'):return False
+                    cur_snap=__import__('pf_store').digest(['lc-mount',source_sha,ip,mounted.stat().st_size])
+                    if cur_snap!=saved.get('sha256_input'):return False
+                    staged=mounted
+                elif hasattr(self.bridge,'lc_extract_cached'):
+                    lc_cap=512*1024*1024 if adapter_id in ('regipy','hayabusa','chainsaw','tshark','exiftool','sevenzip') else 64*1024*1024
+                    cache_path,sz,sha=self.bridge.lc_extract_cached(mid,ip,max_bytes=lc_cap)
+                    if sha!=saved.get('sha256_input'):return False
+                    staged=work/'input'/Path(ip).name
+                    staged.parent.mkdir(parents=True,exist_ok=True)
+                    try:
+                        os.link(cache_path,staged)
+                    except OSError:
+                        shutil.copy2(cache_path,staged)
+                else:
+                    lc_cap=64*1024*1024 if adapter_id in ('regipy','hayabusa','chainsaw','tshark','exiftool','sevenzip') else 16*1024*1024
+                    data=self.bridge.lc_read(mid,ip,max_bytes=lc_cap)
+                    if len(data)>=lc_cap:
+                        raise ValueError(f'lc_file 超过适配器只读提取上限({lc_cap//1048576}MiB)，可能被截断；请换轻量 hive/文件或用 run_python 处理')
+                    if hashlib.sha256(data).hexdigest()!=saved.get('sha256_input'):return False
+                    staged=work/'input'/Path(ip).name
+                    staged.parent.mkdir(parents=True,exist_ok=True);staged.write_bytes(data)
+            else:
+                entry=self.bridge.extract(mid,fresh=True)
+                if entry.get('source_hash')!=receipt.get('source_sha256'):return False
+                data=(Path(entry['dir'])/entry['material_name']).read_bytes()
+                if hashlib.sha256(data).hexdigest()!=saved.get('sha256_input'):return False
+                staged=work/'input'/Path(str(entry.get('path') or entry['material_name'])).name
+                staged.parent.mkdir(parents=True,exist_ok=True);staged.write_bytes(data)
+            out_dir=(work/'out') if adapter_id in ('jadx','apktool') else None
+            result=reg.invoke(adapter_id,staged,args or {},work_dir=work,timeout=args.get('timeout'),
+                              check=self.runtime.cancelled,out_dir=out_dir)
+            return (result.get('stdout_sha256')==saved.get('stdout_sha256')
+                    and result.get('stderr_sha256')==saved.get('stderr_sha256')
+                    and result.get('exit_code')==saved.get('exit_code')
+                    and result.get('timed_out')==saved.get('timed_out'))
+        except Exception:
+            return False
+
+    def _call_read_ref(self,args,folder,receipt,qid):
+        """Read or grep a paginated slice from an earlier receipt's raw.json in the same (qid, role)."""
+        target_cid=args['call_id'].strip()
+        offset=int(args.get('offset',0))
+        limit=int(args.get('limit',2400))
+        query=str(args.get('query') or '').strip()
+        try:
+            target_card=None
+            if qid and hasattr(self.runtime,'rows') and qid in self.runtime.rows:
+                for c in (self.runtime.rows[qid].get('receipts') or {}).get(self.role) or []:
+                    if c.get('call_id')==target_cid:
+                        target_card=c
+                        break
+            elif not qid:
+                # Standalone test fallback without qid: role-scoped folder lookup under self.base
+                cand=self.base/target_cid/'raw.json'
+                if cand.is_file():
+                    target_card={'call_id':target_cid,'raw_ref':str(cand),'source_sha256':'','media_id':'ref:'+target_cid[:16]}
+            if target_card is None or not target_card.get('raw_ref'):
+                raise ValueError('未找到本角色对应的历史回执 call_id')
+            raw_path=Path(target_card['raw_ref'])
+            if raw_path.name=='raw.bin' and raw_path.with_name('raw.json').is_file():
+                raw_path=raw_path.with_name('raw.json')
+            if not raw_path.is_file():
+                raise ValueError('回执原始文件不存在')
+            raw_bytes=raw_path.read_bytes()[:8*1024*1024]
+            text=raw_bytes.decode('utf-8','replace')
+            # Unpack compact single-line JSON receipts so stdout/stderr/text keep real lines
+            # for both pagination and keyword filtering.
+            if raw_path.suffix.lower()=='.json':
+                try:
+                    parsed=json.loads(text)
+                    if isinstance(parsed,dict):
+                        parts=[]
+                        for key in ('stdout','stderr','text'):
+                            val=parsed.get(key)
+                            if isinstance(val,str) and val:
+                                parts.append(f'[{key}]\n'+val)
+                        meta={k:v for k,v in parsed.items() if k not in ('stdout','stderr','text')}
+                        if meta:
+                            parts.append('[meta]\n'+json.dumps(meta,ensure_ascii=False,indent=2))
+                        if parts:
+                            text='\n'.join(parts)
+                    else:
+                        text=json.dumps(parsed,ensure_ascii=False,indent=2)
+                except ValueError:
+                    pass
+            if query:
+                qlow=query.casefold()
+                hits=[]
+                for ln in text.splitlines():
+                    if qlow in ln.casefold():
+                        if len(ln)>limit:
+                            idx=ln.casefold().find(qlow)
+                            lo=max(0,idx-120)
+                            hi=min(len(ln),idx+max(len(query)+240,min(limit,600)))
+                            hits.append(ln[lo:hi])
+                        else:
+                            hits.append(ln)
+                text='\n'.join(hits)
+            total_len=len(text)
+            chunk=text[offset:offset+limit]
+            body={'call_id':target_cid,'query':query,'offset':offset,'limit':limit,
+                  'total_chars':total_len,'has_more':offset+len(chunk)<total_len,'text':chunk}
+            atomic(folder/'raw.json',body)
+            receipt.update(status='ok',media_id=target_card.get('media_id') or 'ref:'+target_cid[:16],
+                           content_source=target_card.get('content_source') or '',
+                           source_sha256=target_card.get('source_sha256') or hashlib.sha256(raw_bytes).hexdigest(),
+                           locator='read_ref:'+target_cid,complete=True,
+                           raw_ref=str(folder/'raw.json'),
+                           summary=json.dumps(body,ensure_ascii=False,separators=(',',':'))[:6200])
+        except Exception as exc:
+            receipt['summary']='read_ref 失败: '+str(exc)[:240]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _call_exec(self,tool,args,folder,receipt,allowed,qid=None):
+        # Mirror authorize(): images are never staged as raw files; their
+        # contents travel through lc_files instead.
+        allowed_files=[x for x in sorted(allowed) if self.bridge.stageable(x)]
+        raw_files=args.get('files')
+        files=sorted(dict.fromkeys(x for x in (allowed_files if raw_files is None else raw_files)
+                                   if isinstance(x,str) and not self.bridge.is_image(x) and self.bridge.stageable(x)))
+        norm=dict(args,files=files);receipt['args']=norm
+        work=folder/'work';work.mkdir(mode=0o700,parents=True,exist_ok=True)
+        try:
+            source=args.get('code') if tool=='run_python' else args.get('command')
+            scratch_dir=self.runtime.session_scratch_dir(qid,self.role) if (qid and hasattr(self.runtime,'session_scratch_dir')) else None
+            allowed_srcs={self.bridge.raw_item(x).get('source') for x in allowed if x in self.bridge._sources}
+            mounted_roots=self.bridge.mounted_roots_view(allowed_srcs) if hasattr(self.bridge,'mounted_roots_view') else {}
+            meta_dir=getattr(self.runtime,'meta_dir',None)
+            result=pf_exec.execute(self.bridge,files,work,kind='python' if tool=='run_python' else 'command',
+                                   code=source,timeout=args.get('timeout',pf_exec.DEFAULT_TIMEOUT),
+                                   check=self.runtime.cancelled,lc_inputs=args.get('lc_files') or [],
+                                   alias_flat=True,scratch_dir=scratch_dir,
+                                   mounted_roots=mounted_roots,meta_dir=meta_dir)
+            doc=dict(stdout=result['stdout'],stderr=result['stderr'],exit_code=result['exit_code'],
+                     timed_out=result['timed_out'],duration_s=result['duration_s'],result=result['result'],
+                     result_origin=result['result_origin'],result_sha256=result['result_sha256'],
+                     outputs=result['outputs'],inputs=result['inputs'],isolation=result.get('isolation','workdir'),
+                     workdir=str(work),stdout_truncated=result['stdout_truncated'],stderr_truncated=result['stderr_truncated'])
+            if result.get('scratch_dir'):
+                doc['scratch_dir']=result['scratch_dir']
+                doc['scratch_before']=result.get('scratch_before') or []
+                doc['scratch_after']=result.get('scratch_after') or []
+            if mounted_roots:
+                doc['mounted_roots']=mounted_roots
+            if meta_dir is not None:
+                doc['meta_dir']=str(Path(meta_dir).resolve())
+            lc_inputs=[{'id':x['id'],'source':x.get('source'),'lc_path':x.get('lc_path'),'sha256':x.get('sha256'),'size':x.get('size')}
+                       for x in result['inputs'] if x.get('lc')]
+            if lc_inputs:doc['lc_inputs']=lc_inputs
+            atomic(folder/'raw.json',doc)
+            atomic(folder/('source.json' if tool=='run_python' else 'command.json'),
+                   {'code':source} if tool=='run_python' else {'command':source})
+            inputs=result['inputs']
+            digest=__import__('pf_store').digest(sorted((x['id'],x['source_hash']) for x in inputs))
+            snapshot=__import__('pf_store').digest(sorted((x['id'],x['sha256']) for x in inputs))
+            code_sha=hashlib.sha256(source.encode('utf-8')).hexdigest()
+            status='ok' if result['exit_code']==0 and not result['timed_out'] and result['result'] is not None else 'error'
+            # Preserve result/stdout/stderr first in summary order (never use
+            # sort_keys=True here, or a large inputs list crowds out result/stdout
+            # under prompt truncation). Keep stderr tail so Python tracebacks show
+            # the actual exception line.
+            res_preview=result['result']
+            try:
+                res_json=json.dumps(res_preview,ensure_ascii=False,separators=(',',':'),allow_nan=False)
+                if len(res_json)>1200:
+                    res_preview={'_truncated':True,'preview':res_json[:1100]}
+            except (TypeError,ValueError):
+                res_preview=str(res_preview)[:800]
+            stderr_text=result['stderr'] or ''
+            if len(stderr_text)>500:
+                stderr_text='...'+stderr_text[-497:]
+            stdout_text=result['stdout'] or ''
+            if len(stdout_text)>900:
+                stdout_text=stdout_text[:900]+'...'
+            summary_obj={'exit_code':result['exit_code'],'result':res_preview,
+                         'stdout':stdout_text,'stderr':stderr_text,
+                         'outputs':[{'path':o['path'],'size':o['size']} for o in result['outputs'][:8]],
+                         'inputs_total':len(inputs),
+                         'inputs':[x['staged'] for x in inputs[:10]]}
+            summary_str=json.dumps(summary_obj,ensure_ascii=False,separators=(',',':'),allow_nan=False)[:2400]
+            receipt.update(status=status,media_id='exec:'+digest[:20],
+                           content_source=','.join(sorted({str(x.get('source')) for x in inputs})),
+                           source_sha256=digest,locator='exec',source_version=[x.get('id') for x in inputs],
+                           source_snapshot_sha256=snapshot,snapshot_hash=snapshot,code_sha256=code_sha,
+                           result_sha256=result['result_sha256'],output_ref=str(folder/'raw.json'),complete=True,
+                           lc_inputs=lc_inputs,
+                           summary=summary_str)
+            if status=='error' and not receipt['summary']:
+                receipt['summary']='执行失败: '+str(result['stderr'])[:400]
+            receipt['raw_ref']=str(folder/'raw.json');receipt['execution_sha256']=code_sha
+        except Exception as exc:
+            receipt['summary']='执行不可用: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _receipt_folder(self,receipt):
+        raw_ref=receipt.get('raw_ref') if isinstance(receipt,dict) else None
+        if not isinstance(raw_ref,str):return None
+        raw=Path(raw_ref)
+        if not raw.is_absolute() or raw.name not in ('raw.json','raw.bin'):return None
+        folder=raw.parent;cid=receipt.get('call_id','')
+        if folder.name!=cid or folder.parent.name!=self.role or folder.parent.parent.name!='content-io':
+            return None
+        try:
+            folder.resolve().relative_to(Path(self.base).resolve())
+        except (OSError,ValueError):
+            # Legacy receipts may live in an older run directory; still allow
+            # if they are under the runtime root.
+            try:
+                folder.resolve().relative_to(Path(self.runtime.root).resolve())
+            except (OSError,ValueError):return None
+        return folder
+
+    def _replay_exec(self,receipt):
+        try:
+            saved=json.loads(Path(receipt['raw_ref']).read_bytes())
+            args=receipt.get('args') or {};files=sorted(args.get('files') or [])
+            saved_inputs=saved.get('inputs',[])
+            expected={x['id']:x.get('source_hash') for x in saved_inputs if not x.get('lc')}
+            if sorted(expected)!=files:return False
+            for mid in files:
+                e=self.bridge.extract(mid,fresh=True)
+                if e.get('source_hash')!=expected.get(mid):return False
+            lc_saved=[x for x in saved_inputs if x.get('lc')]
+            for x in lc_saved:
+                raw_id=str(x.get('id',''))
+                parts=raw_id.split(':',2)
+                if len(parts)!=3 or parts[0]!='lc':return False
+                mid=parts[1];path=parts[2]
+                if path!=x.get('lc_path'):return False
+                if hasattr(self.bridge,'lc_extract_cached'):
+                    _, _, sha=self.bridge.lc_extract_cached(mid,path,max_bytes=pf_exec.MAX_INPUT_BYTES)
+                    if sha!=x.get('sha256'):return False
+                else:
+                    data=self.bridge.lc_read(mid,path,max_bytes=max(1,int(x.get('size') or 0)))
+                    if hashlib.sha256(data).hexdigest()!=x.get('sha256'):return False
+            folder=self._receipt_folder(receipt)
+            if folder is None:return False
+            work=folder/('replay-'+uuid.uuid4().hex[:8])
+            source=args.get('code') if receipt['tool']=='run_python' else args.get('command')
+            scratch_dir=saved.get('scratch_dir') if isinstance(saved.get('scratch_dir'),str) and Path(saved['scratch_dir']).is_dir() else None
+            mounted_roots=None
+            if hasattr(self.bridge,'mounted_roots_view'):
+                saved_mr=saved.get('mounted_roots') if isinstance(saved.get('mounted_roots'),dict) else None
+                allowed_srcs=set(saved_mr.keys()) if saved_mr else None
+                mounted_roots=self.bridge.mounted_roots_view(allowed_srcs)
+            if not mounted_roots and isinstance(saved.get('mounted_roots'),dict):
+                mounted_roots={k:v for k,v in saved['mounted_roots'].items() if isinstance(v,dict)}
+            meta_dir=getattr(self.runtime,'meta_dir',None)
+            if meta_dir is None and isinstance(saved.get('meta_dir'),str) and Path(saved['meta_dir']).is_dir():
+                meta_dir=Path(saved['meta_dir'])
+            result=pf_exec.execute(self.bridge,files,work,kind='python' if receipt['tool']=='run_python' else 'command',
+                                   code=source,timeout=args.get('timeout',pf_exec.DEFAULT_TIMEOUT),
+                                   check=self.runtime.cancelled,fresh=True,lc_inputs=args.get('lc_files') or [],
+                                   alias_flat=True,scratch_dir=scratch_dir,
+                                   mounted_roots=mounted_roots,meta_dir=meta_dir)
+            return (result.get('exit_code')==saved.get('exit_code') and
+                    result.get('result_sha256')==saved.get('result_sha256') and
+                    result.get('timed_out')==saved.get('timed_out'))
+        except (OSError,ValueError,KeyError,TypeError,pf_exec.ExecError):return False
+
+    def replay(self,receipt):
+        if not self.valid(receipt) or receipt.get('status') not in ('ok','empty'):return False
+        try:
+            if receipt.get('tool')=='read_ref':
+                return True
+            if receipt.get('tool') in ('run_python','run_command'):
+                return self._replay_exec(receipt)
+            if receipt.get('tool')=='lc_list':
+                args=receipt.get('args') or {};path=args.get('path') or '/'
+                items=self.bridge.lc_list(receipt['media_id'],path)
+                doc={'path':path,'items':items[:200],'total':len(items)}
+                raw=encode(doc)
+                return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()==receipt.get('sha256')
+            if receipt.get('tool')=='lc_analyze':
+                args=receipt.get('args') or {}
+                doc=self._run_lc_analyze_doc(receipt['media_id'],args)
+                raw=encode(doc)
+                return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()==receipt.get('lc_sha256')
+            if receipt.get('tool')=='lc_path':
+                args=receipt.get('args') or {};path=args.get('path')
+                if self._lc_listing_path(path):
+                    items=self.bridge.lc_list(receipt['media_id'],path)
+                    shown='/' if path=='/' else path.rstrip('/')
+                    doc={'path':shown,'items':items[:200],'total':len(items)}
+                    raw=encode(doc)
+                    return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()==receipt.get('lc_sha256')
+                data=self.bridge.lc_read(receipt['media_id'],path,args.get('max_bytes',1024*1024))
+                return hashlib.sha256(data).hexdigest()==receipt.get('lc_sha256')
+            if receipt['tool']=='probe_format':
+                saved=json.loads(Path(receipt['raw_ref']).read_bytes())
+                return saved.get('probe')==_fresh_probe(self,receipt)['probe']
+            if receipt['tool']=='run_adapter':
+                return self._replay_adapter(receipt)
+            mid=receipt['media_id']; e=self.bridge.extract(mid,fresh=True)
+            if e.get('source_hash')!=receipt.get('source_sha256'):return False
+            self.bridge._items[mid]=e
+            if receipt['tool']=='describe_content':
+                saved=json.loads(Path(receipt['raw_ref']).read_bytes())
+                return (saved.get('kind')==e.get('kind') and saved.get('path')==e.get('path')
+                        and saved.get('source')==e.get('source') and saved.get('tables')==(e.get('tables') or [])
+                        and saved.get('size')==e.get('length')
+                        and saved.get('artifact_kind')==e.get('artifact_kind')
+                        and saved.get('format_feedback')==((e.get('derivation') or {}).get('format_feedback') or ''))
+            if receipt['tool']=='analyze_script':
+                table=receipt['args']['table'];expression=receipt['args']['expression']
+                snap=self.bridge.open_sqlite(mid,table)
+                cols=[c['name'] for c in snap['schema']['columns']]
+                rows=[{c:r.get(c) for c in cols} for r in snap['rows']]
+                result,stats=pf_script.execute(expression,rows,cols,check=self.runtime.cancelled)
+                doc=dict(result=result,stats=stats);raw=encode(doc).encode()
+                return (hashlib.sha256(raw).hexdigest()==receipt.get('output_sha256')
+                        and hashlib.sha256(expression.encode()).hexdigest()==receipt.get('code_sha256')
+                        and json.loads(Path(receipt['raw_ref']).read_bytes())==doc)
+            if receipt['tool']=='query_table':
+                folder=self._receipt_folder(receipt)
+                if folder is None:return False
+                p=_validate_plan(receipt['args']['plan'])
+                ws,actual,snap=self._run_plan(e,receipt['args']['table'],p,folder/'replay')
+                return actual.get('items_sha256')==receipt.get('items_sha256') and actual.get('code_sha256')==receipt.get('code_sha256') and actual.get('status')==receipt.get('status')
+            if receipt['tool']=='read_table':
+                snap=self.bridge.studies.open_snapshot(self.bridge.extract(receipt['media_id'])['id'],receipt['args']['table'],limit_rows=100000,limit_bytes=8*1024**2)
+                a=receipt['args'];start=a.get('start',1);lim=a.get('limit',20)
+                return snap['rows'][start-1:start-1+lim]==json.loads(Path(receipt['raw_ref']).read_bytes())['rows']
+            if receipt['tool']=='read_content':
+                rows=json.loads(Path(receipt['raw_ref']).read_bytes())['rows'];a=receipt['args'];start=a.get('start',1);lim=a.get('limit',20)
+                fresh=self.bridge.read_rows(receipt['media_id'],None)[start-1:start-1+lim]
+                if receipt['locator'].lower().endswith(('.json','.jsonl','.csv')):return rows==fresh
+                return rows==[r.get('value','') for r in fresh] if not all(isinstance(r,dict) for r in rows) else rows==fresh
+                return rows==[r.get('value','') for r in fresh]
+        except (OSError,ValueError,KeyError,TypeError,WorkbenchError):return False
+        return False
+
+    def sources_intact(self,receipt):
+        """Fast integrity check of on-disk source hashes without re-executing scripts."""
+        if not self.valid(receipt):return False
+        if receipt.get('status') not in ('ok','empty'):return True
+        tool=receipt.get('tool')
+        try:
+            if tool in ('read_ref','run_adapter'):
+                return True
+            if tool in ('run_python','run_command'):
+                saved=json.loads(Path(receipt['raw_ref']).read_bytes())
+                args=receipt.get('args') or {};files=sorted(args.get('files') or [])
+                saved_inputs=saved.get('inputs',[])
+                expected={x['id']:x.get('source_hash') for x in saved_inputs if not x.get('lc')}
+                if sorted(expected)!=files:return False
+                for mid in files:
+                    e=self.bridge.extract(mid,fresh=True)
+                    if e.get('source_hash')!=expected.get(mid):return False
+                for x in saved_inputs:
+                    if not x.get('lc'):continue
+                    parts=str(x.get('id','')).split(':',2)
+                    if len(parts)!=3 or parts[0]!='lc':return False
+                    mid=parts[1]
+                    row=self.bridge._sources.get(mid)
+                    if not row:return False
+                    lc=self.bridge._lc_sources.get(row.get('source'))
+                    if lc is not None:
+                        st=Path(lc.image).stat()
+                        cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
+                        if cur_ver!=row.get('source_hash'):return False
+                return True
+            if tool in ('lc_list','lc_path','lc_analyze'):
+                row=self.bridge._sources.get(receipt.get('media_id'))
+                if not row:return False
+                lc=self.bridge._lc_sources.get(row.get('source'))
+                if lc is not None:
+                    st=Path(lc.image).stat()
+                    cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
+                    if cur_ver!=row.get('source_hash'):return False
+                return True
+            if tool=='probe_format':
+                mid=receipt.get('media_id')
+                if mid and mid in self.bridge._sources and not self.bridge.is_image(mid):
+                    e=self.bridge.extract(mid,fresh=True)
+                    if receipt.get('source_sha256') and e.get('source_hash')!=receipt.get('source_sha256'):
+                        return False
+                return True
+            mid=receipt.get('media_id')
+            if mid and mid in self.bridge._sources:
+                e=self.bridge.extract(mid,fresh=True)
+                if e.get('source_hash')!=receipt.get('source_sha256'):
+                    return False
+            return True
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
+
+    def valid(self,receipt):
+        if not isinstance(receipt,dict):return False
+        if receipt.get('status') not in ('ok','empty','error','timeout'):return False
+        try:
+            if receipt.get('role')!=self.role:return False
+            cid=receipt.get('call_id','')
+            if not isinstance(cid,str) or not re.fullmatch(r'[0-9a-f]{32}',cid):return False
+            folder=self._receipt_folder(receipt)
+            if folder is None:return False
+            if receipt.get('tool')=='lc_path':
+                raw_name='raw.bin' if receipt.get('raw_ref','').endswith('raw.bin') else 'raw.json'
+                if Path(receipt.get('raw_ref','')).resolve()!=folder/raw_name:return False
+            else:
+                if Path(receipt.get('raw_ref','')).resolve()!=folder/'raw.json':return False
+            if json.loads((folder/'receipt.json').read_text(encoding='utf8'))!=receipt:return False
+            if receipt.get('tool')=='lc_path':
+                raw_path=folder/'raw.bin' if receipt.get('raw_ref','').endswith('raw.bin') else folder/'raw.json'
+            else:
+                raw_path=folder/'raw.json'
+            raw=raw_path.read_bytes();return hashlib.sha256(raw).hexdigest()==receipt['sha256']
+        except (OSError,ValueError,KeyError):return False

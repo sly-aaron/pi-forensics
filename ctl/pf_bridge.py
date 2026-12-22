@@ -1,0 +1,722 @@
+"""Fenced interface between the coordinator and authorized content tools."""
+from __future__ import annotations
+import csv
+import hashlib
+import json
+import threading
+import time
+from pathlib import Path
+from pf_content import ContentStudies
+from lc_bridge import LCBackend,LCError
+from pf_store import digest, atomic
+import pf_formats
+import pf_derive
+
+
+def _safe_mount_name(value):
+    import re
+    text=re.sub(r'[^A-Za-z0-9_.\-]+', '_', str(value or 'src')).strip('._ ')
+    return (text or 'src')[:60]
+
+
+_DERIVED_LOCK = threading.RLock()
+
+
+def _norm_locator(value):
+    text = str(value or '').replace('\\', '/')
+    return text.lstrip('/')
+
+
+def _format_feedback(derivation):
+    """Actionable feedback for unsupported/unadapted artifacts (never raises)."""
+    if not isinstance(derivation,dict):return ''
+    probe=derivation.get('format_probe') if isinstance(derivation.get('format_probe'),dict) else derivation
+    kind=probe.get('artifact_kind') or derivation.get('artifact_kind') or 'unknown_binary'
+    fmt=probe.get('format') or kind
+    missing=list(probe.get('missing_capabilities') or [])
+    caps=list(probe.get('l3_capabilities') or [])
+    head=(probe.get('head_hex') or '')[:64]
+    reason=probe.get('reason') or ('unknown_format' if kind=='unknown_binary' else 'capability_missing' if missing else 'ok')
+    if probe.get('adapted'):
+        return ''
+    text=f"格式未适配: artifact_kind={kind}, format={fmt}, reason={reason}, head_hex={head or 'n/a'}"
+    if caps:
+        text+='; 需要能力='+','.join(caps[:6])
+    if missing:
+        text+='; 本机缺失适配器='+','.join(missing[:6])
+    text+='; 可调用 request_capability(name=能力组) 或 run_python/run_command 自行解析'
+    return text
+
+
+class ContentBridge:
+    def __init__(self, runtime):
+        self.runtime=runtime;self.root=runtime.root/'content-study';self.work=self.root/'queries'
+        self.work.mkdir(parents=True,exist_ok=True)
+        self.studies=ContentStudies({},self.work/'paged',check=runtime.cancelled,max_file=64*1024**2)
+        self._sources={};self._items={};self._lc_sources={};self._labels={};self._source_probes={};self._probe_cache={}
+        self.adapters=getattr(runtime,'adapters',None)
+        p=runtime.task/'content-sources.json'
+        config=json.loads(p.read_text(encoding='utf8')) if p.is_file() else {}
+        if not isinstance(config,dict):raise ValueError('content-sources.json must be an object')
+        for name,spec in config.items():
+            if not isinstance(spec,dict):raise ValueError('invalid content source: '+str(name))
+            raw=spec.get('path')
+            if not isinstance(raw,str) or not raw.strip():raise ValueError('content source path required: '+str(name))
+            try:path=Path(raw).resolve(strict=True)
+            except OSError as exc:raise ValueError('content source missing: '+str(name)) from exc
+            if not path.is_relative_to(runtime.media_root):
+                raise ValueError('content source outside material_root: '+str(name))
+            typ=spec.get('kind')
+            label=str(spec.get('label') or name)
+            self._labels[name]=label
+            if typ=='file':self.studies.add_mounted(name,path.parent,path.name)
+            elif typ=='directory':self.studies.add_directory(name,path)
+            elif typ=='image':
+                # Artifact Access Layer: LovelyCarve is the first-class backend
+                # for image bodies. One named session per image keeps the image
+                # open; volumes are mounted read-only under runtime/lc-mount so
+                # navigation is served from the filesystem, not per-call CLI.
+                try:
+                    mount_root=runtime.root/'lc-mount'/_safe_mount_name(name)
+                    self._lc_sources[name]=LCBackend(path,check=runtime.cancelled,mount_root=mount_root)
+                except Exception:
+                    self._lc_sources[name]=None
+            else:raise ValueError('unsupported authorized content: '+str(name))
+            try:
+                with open(path,'rb') as _h:
+                    _head=_h.read(pf_formats.PROBE_BYTES) if path.is_file() else b''
+                if _head:
+                    self._source_probes[name]=pf_formats.probe_bytes(_head,path.name,size=path.stat().st_size)
+            except OSError:
+                pass
+        for name in sorted(self.studies.sources):
+            try:
+                entries=self.studies.list_files(name)
+            except Exception:
+                # pf_content listing failed (e.g. source_changed on large
+                # image); use LovelyCarve as the authoritative read path.
+                self._lc_sources[name]=LCBackend(self.studies.sources[name]['path'],check=self.runtime.cancelled,
+                                                 mount_root=runtime.root/'lc-mount'/_safe_mount_name(name))
+                entries=[]
+            for entry in entries:
+                if entry.get('selectable'):
+                    key='c'+digest([name,entry['path'],entry.get('inode'),entry.get('offset'),entry.get('partition')])[:24]
+                    self._sources[key]=dict(entry,id=key)
+        for name,lc in self._lc_sources.items():
+            if lc is None:continue
+            key='c'+digest(['lc',name])[:24]
+            image_size=0
+            try:
+                st=Path(lc.image).stat();image_size=st.st_size
+                version=digest(['lc',name,str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
+            except OSError:
+                version=digest(['lc',name])
+            # Logical size stays 0: image bytes are read bounded via LC and
+            # must not be charged as if staged. Original size is metadata only.
+            probe=self._source_probes.get(name)
+            if probe and self.adapters is not None:
+                try:probe=pf_formats.annotate_registry(probe,self.adapters)
+                except Exception:pass
+            self._sources[key]=dict(source=name,path='/',kind='image',size=0,image_size=image_size,
+                                    selectable=True,lc=True,id=key,source_hash=version,
+                                    label=self._labels.get(name,name),
+                                    artifact_kind=(probe or {}).get('artifact_kind'),
+                                    format_probe=pf_derive.compact_probe(probe) if probe else {})
+        store=getattr(runtime,'store',None)
+        self._run_id=str(getattr(store,'epoch',None) or getattr(runtime,'run_id',None) or 'adhoc')
+        self._ledger_path=self.root/'derived-ledger.json'
+        try:
+            self.reconcile_derived()
+        except Exception:
+            pass
+
+    def close(self):
+        """Best-effort cleanup for LC sessions created by this bridge."""
+        for lc in list(getattr(self,'_lc_sources',{}).values()):
+            if lc is None: continue
+            try:
+                if hasattr(lc,'release_mounts'): lc.release_mounts()
+            except Exception:
+                pass
+            try:
+                if hasattr(lc,'close'): lc.close()
+            except Exception:
+                pass
+
+    def discovery(self):
+        rows=[]
+        for k,r in self._sources.items():
+            row={v:r[v] for v in ('path','source','size','kind','label','artifact_kind') if v in r}
+            if r.get('lc'):row['access']='lovelycarve'
+            probe=r.get('format_probe') or {}
+            if probe:
+                row['format']=probe.get('format')
+                row['adapted']=probe.get('adapted')
+                if not probe.get('adapted',True):row['format_feedback']='格式未适配: request_capability 或 run_python'
+            rows.append(dict(id=k,**row))
+        return dict(files=rows[:100],truncated=len(self._sources)>100)
+
+    def labels(self):
+        return dict(self._labels)
+
+    def bind_media(self,text):
+        """Auto-bind a question to authorized sources by label/name token."""
+        if not isinstance(text,str) or not text:return []
+        low=text.casefold()
+        hits=[]
+        for name,label in sorted(self._labels.items()):
+            for token in {name,label}:
+                if token and token.casefold() in low and name not in hits:
+                    hits.append(name)
+        return hits
+
+    def is_image(self,mid):
+        row=self._sources.get(mid)
+        return bool(row and (row.get('lc') or row.get('kind')=='image'))
+
+    def stageable(self,mid,limit=64*1024*1024):
+        row=self._sources.get(mid)
+        if not row or self.is_image(mid):return False
+        size=row.get('size')
+        return isinstance(size,int) and 0<=size<=limit
+
+    def lc_list(self,mid,path='/'):
+        row=self.raw_item(mid)
+        if not row.get('lc'):raise ValueError('not an image source')
+        lc=self._lc_sources.get(row['source'])
+        if lc is None:raise ValueError('lovelycarve unavailable')
+        items=lc.listdir(path or '/')
+        return items
+
+    def raw_item(self,mid):
+        if mid not in self._sources:raise ValueError('unknown content id')
+        return self._sources[mid]
+
+    def fingerprint(self,mid):
+        row=self.raw_item(mid)
+        return digest([row['source'],row['path'],row.get('inode'),row.get('offset'),row.get('partition')])
+
+    def _selector(self,row):
+        src=self.studies.sources.get(row['source'],{})
+        if src.get('kind')=='file':
+            return dict(source=row['source'])
+        if row.get('path'):
+            # Path selection lets the content layer recognize formats such as
+            # SQLite by their original filename while re-validating the listing.
+            return dict(source=row['source'],path=row['path'])
+        if all(k in row for k in ('partition','offset','parent_inode','inode')):
+            return dict(source=row['source'],**{k:row[k] for k in ('partition','offset','parent_inode','inode')})
+        raise ValueError('volume selector unavailable')
+
+    def extract(self,mid,fresh=False):
+        row=self.raw_item(mid)
+        if row.get('lc'):
+            # LC image entries represent the volume root, not a single file;
+            # extraction materialization is handled by lc_read.
+            return dict(source=row['source'],path=row['path'],kind='lc-image',material_name='lc',
+                        sha256='',length=0,dir='',lc=True)
+        if fresh:
+            entry=self.studies.extract(self._selector(row),out=None)
+        elif mid not in self._items:
+            entry=self.studies.extract(self._selector(row),out=None);self._items[mid]=entry
+        else:
+            entry=self._items[mid]
+        if not entry.get('path') and row.get('path'):
+            entry['path']=row['path']
+        if not row.get('lc'):
+            material=Path(entry.get('dir',''))/entry.get('material_name','')
+            summary=pf_derive.summarize(entry, material if material.is_file() else None, self.adapters)
+            try:
+                original=self.original_path(mid);st=original.stat()
+                summary['source_version_hint']=digest([st.st_size,st.st_mtime_ns])
+            except (OSError,ValueError,KeyError):
+                pass
+            entry['format_probe']=summary['format_probe']
+            entry['artifact_kind']=summary['artifact_kind']
+            entry['derivation']=summary
+            row['artifact_kind']=summary['artifact_kind']
+            row['format_probe']=summary['format_probe']
+            if summary.get('unsupported_format'):
+                row['format_feedback']=summary.get('format_feedback') or _format_feedback(summary)
+            try:
+                self._store_derived(entry,summary)
+            except (OSError,ValueError):
+                pass
+        return entry
+
+    def _derived_dir(self):
+        return self.root/'derived'
+
+    def _load_ledger(self):
+        try:
+            data=json.loads(self._ledger_path.read_text(encoding='utf8'))
+            if not isinstance(data,dict) or data.get('schema')!='pf-derived-ledger-v1':
+                raise ValueError('bad ledger')
+            if not isinstance(data.get('records'),dict):
+                raise ValueError('bad records')
+            data.setdefault('events',[])
+            return data
+        except (OSError,ValueError):
+            return {'schema':'pf-derived-ledger-v1','records':{},'events':[],'updated_at':None}
+
+    def _save_ledger(self,ledger):
+        ledger=dict(ledger)
+        ledger['schema']='pf-derived-ledger-v1'
+        ledger['updated_at']=time.strftime('%Y-%m-%dT%H:%M:%S')
+        events=ledger.get('events') or []
+        if len(events)>500:
+            ledger['events']=events[-500:]
+        atomic(self._ledger_path,ledger)
+
+    @staticmethod
+    def _record_meta(record,status='active',run_id='adhoc',reason='',superseded_by=None,event='created'):
+        source=record.get('source_id') or record.get('source')
+        locator=record.get('locator')
+        return {
+            'derivation_id':record.get('derivation_id'),
+            'status':status,
+            'reason':reason,
+            'superseded_by':superseded_by,
+            'source':source,
+            'locator':locator,
+            'source_sha256':record.get('source_sha256'),
+            'material_sha256':record.get('material_sha256'),
+            'parser_version':record.get('parser_version'),
+            'artifact_kind':record.get('artifact_kind'),
+            'source_version_hint':record.get('source_version_hint'),
+            'created_run':run_id if event=='created' else record.get('created_run') or run_id,
+            'last_run_id':run_id,
+            'event':event,
+            'updated_at':time.strftime('%Y-%m-%dT%H:%M:%S'),
+        }
+
+    def _ledger_event(self,ledger,did,meta,event,run_id,reason=''):
+        events=ledger.setdefault('events',[])
+        events.append({'derivation_id':did,'event':event,'status':meta.get('status'),
+                       'reason':reason or meta.get('reason') or '',
+                       'superseded_by':meta.get('superseded_by'),
+                       'run_id':run_id,'at':time.strftime('%Y-%m-%dT%H:%M:%S')})
+
+    def reconcile_derived(self):
+        """Reconcile derived records with the current source generation.
+
+        Derived records are append-only immutable files; their lifecycle
+        (active / superseded / orphaned / revoked) is kept in an append-only
+        ledger.  Records whose source was removed, whose source content/version
+        changed, or whose locator no longer exists are never returned as active
+        derivations; old files remain on disk for audit.
+        """
+        with _DERIVED_LOCK:
+            ledger=self._load_ledger()
+            records=ledger['records']
+            changed=False
+            for path in sorted(self._derived_dir().glob('*.json')) if self._derived_dir().is_dir() else []:
+                if path.name.startswith('_'):
+                    continue
+                try:
+                    rec=json.loads(path.read_text(encoding='utf8'))
+                except (OSError,ValueError):
+                    continue
+                if not isinstance(rec,dict):
+                    continue
+                did=rec.get('derivation_id') or path.stem
+                if did not in records:
+                    meta=self._record_meta(dict(rec,derivation_id=did),'active',run_id='legacy',event='discovered')
+                    meta['created_run']='legacy'
+                    records[did]=meta
+                    changed=True
+            active_names=set(self._labels)
+            rows_by_key={}
+            for mid,row in self._sources.items():
+                src=row.get('source')
+                if row.get('lc'):
+                    rows_by_key[(src,'')]=mid
+                else:
+                    rows_by_key[(src,_norm_locator(row.get('path')))]=mid
+            running=self._run_id
+            for did,meta in list(records.items()):
+                if meta.get('status')!='active':
+                    continue
+                source=meta.get('source')
+                if source not in active_names:
+                    meta.update(status='orphaned',reason='source_not_registered',
+                                superseded_by=None,last_run_id=running,
+                                updated_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+                    self._ledger_event(ledger,did,meta,'orphaned',running)
+                    changed=True
+                    continue
+                lc=self._lc_sources.get(source)
+                if lc is not None:
+                    lc_rows=[row for row in self._sources.values() if row.get('lc') and row.get('source')==source]
+                    current=lc_rows[0].get('source_hash') if lc_rows else None
+                    if current and meta.get('source_sha256') and meta['source_sha256']!=current:
+                        meta.update(status='superseded',reason='source_version_changed',
+                                    superseded_by=None,last_run_id=running,
+                                    updated_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+                        self._ledger_event(ledger,did,meta,'superseded',running)
+                        changed=True
+                    continue
+                loc=_norm_locator(meta.get('locator'))
+                mid=rows_by_key.get((source,loc))
+                if mid is None:
+                    meta.update(status='orphaned',reason='locator_not_observed',
+                                superseded_by=None,last_run_id=running,
+                                updated_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+                    self._ledger_event(ledger,did,meta,'orphaned',running)
+                    changed=True
+                    continue
+                hint=meta.get('source_version_hint')
+                if hint:
+                    try:
+                        p=self.original_path(mid)
+                        st=p.stat()
+                        current=digest([st.st_size,st.st_mtime_ns])
+                    except (OSError,ValueError):
+                        current=None
+                    if current is not None and current!=hint:
+                        meta.update(status='revoked',reason='source_version_changed',
+                                    superseded_by=None,last_run_id=running,
+                                    updated_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+                        self._ledger_event(ledger,did,meta,'revoked',running)
+                        changed=True
+            if changed:
+                self._save_ledger(ledger)
+
+    def _store_derived(self,entry,summary):
+        """Persist one bounded derived record with provenance (atomic, idempotent).
+
+        When a new generation of the same source/locator is stored (different
+        source hash, material hash, parser version or artifact kind), previous
+        active derivations for that source/locator are marked superseded in the
+        ledger and excluded from the active derived index.
+        """
+        key=digest([summary.get('source'),summary.get('source_sha256'),summary.get('locator'),
+                    summary.get('material_sha256'),summary.get('parser_version'),summary.get('artifact_kind')])[:32]
+        target=self._derived_dir()/f'{key}.json'
+        if not target.is_file():
+            target.parent.mkdir(parents=True,exist_ok=True)
+            import os,uuid
+            tmp=target.with_name(target.name+'.'+uuid.uuid4().hex[:8]+'.tmp')
+            try:
+                tmp.write_text(json.dumps(dict(summary,derivation_id=key),ensure_ascii=False,indent=2),encoding='utf8')
+                os.replace(tmp,target)
+            finally:
+                tmp.unlink(missing_ok=True)
+        with _DERIVED_LOCK:
+            ledger=self._load_ledger()
+            records=ledger['records']
+            source=summary.get('source_id') or summary.get('source')
+            locator=_norm_locator(summary.get('locator'))
+            for did,meta in list(records.items()):
+                if did==key or meta.get('status') not in ('active','revoked'):
+                    continue
+                if meta.get('source')!=source or _norm_locator(meta.get('locator'))!=locator:
+                    continue
+                if (meta.get('source_sha256')!=summary.get('source_sha256')
+                        or meta.get('material_sha256')!=summary.get('material_sha256')
+                        or meta.get('parser_version')!=summary.get('parser_version')
+                        or meta.get('artifact_kind')!=summary.get('artifact_kind')):
+                    meta.update(status='superseded',reason='source_or_parser_changed',
+                                superseded_by=key,last_run_id=self._run_id,
+                                updated_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
+                    self._ledger_event(ledger,did,meta,'superseded',self._run_id)
+            old=records.get(key) or {}
+            meta=self._record_meta(dict(summary,derivation_id=key),'active',run_id=self._run_id,
+                                   event='updated' if old else 'created')
+            meta['created_run']=old.get('created_run') or self._run_id
+            records[key]=meta
+            self._ledger_event(ledger,key,meta,'active',self._run_id)
+            self._save_ledger(ledger)
+        return key
+
+    def probe_scoped(self,scope,text=''):
+        """Best-effort bounded format probe for question-scoped small files."""
+        rows=[]
+        if not scope:return rows
+        low=str(text or '').casefold()
+        candidates=[]
+        for mid in sorted(scope):
+            row=self._sources.get(mid)
+            if not row or row.get('lc'):continue
+            size=row.get('size')
+            if not isinstance(size,int) or size>8*1024*1024:continue
+            name=str(row.get('path') or '').rsplit('/',1)[-1].casefold()
+            score=(0 if name and name in low else 1,
+                   0 if str(row.get('path') or '').lower().endswith(('.db','.sqlite','.sqlite3','.json','.jsonl','.csv','.log','.txt','.evtx','.pcap','.pcapng')) else 1,
+                   name)
+            candidates.append((score,mid))
+        candidates.sort()
+        for _,mid in candidates[:12]:
+            try:
+                row=self._sources.get(mid) or {}
+                entry=self._items.get(mid) or {}
+                probe=entry.get('format_probe') if entry else None
+                if not probe:
+                    head=None
+                    try:
+                        head=self.studies.peek_head(self._selector(row),max_bytes=pf_formats.PROBE_BYTES)
+                    except Exception:
+                        head=None
+                    if head is None:
+                        if mid in self._items:probe=self._items[mid].get('format_probe') or {}
+                        else:probe=self.probe(mid)
+                    else:
+                        probe=pf_formats.probe_bytes(head,row.get('path') or '',size=row.get('size'))
+                        if self.adapters is not None:
+                            try:probe=pf_formats.annotate_registry(probe,self.adapters)
+                            except Exception:pass
+                probe=pf_derive.compact_probe(probe)
+                fb=(entry.get('derivation') or {}).get('format_feedback') or row.get('format_feedback') or ''
+                if not fb and not probe.get('adapted',True):
+                    fb=(f"格式未适配: artifact_kind={probe.get('artifact_kind')}, format={probe.get('format')}, "
+                        f"reason={probe.get('reason')}, head_hex={(probe.get('head_hex') or '')[:64] or 'n/a'}")
+                item={'id':mid,'source':row.get('source'),'path':row.get('path'),
+                      'size':row.get('size'),
+                      'artifact_kind':probe.get('artifact_kind') or row.get('artifact_kind'),
+                      'format':probe.get('format'),'adapted':bool(probe.get('adapted')),
+                      'head_hex':(probe.get('head_hex') or '')[:64],
+                      'reason':probe.get('reason'),'feedback':fb,
+                      'l3_capabilities':probe.get('l3_capabilities') or [],
+                      'missing_capabilities':probe.get('missing_capabilities') or []}
+                self._probe_cache[mid]=dict(probe)
+                rows.append(item)
+            except Exception:
+                continue
+        return rows
+
+    def format_gaps(self):
+        gaps={}
+        for mid,row in self._sources.items():
+            probe=dict(row.get('format_probe') or {})
+            if not probe and mid in self._probe_cache:probe=dict(self._probe_cache[mid])
+            if probe and probe.get('adapted') is False:
+                gaps[mid]={'id':mid,'source':row.get('source'),'path':row.get('path'),
+                           'artifact_kind':probe.get('artifact_kind'),'format':probe.get('format'),
+                           'reason':probe.get('reason'),
+                           'missing_capabilities':probe.get('missing_capabilities') or []}
+        return list(gaps.values())
+
+    def derived_index(self,include_inactive=False):
+        with _DERIVED_LOCK:
+            ledger=self._load_ledger()
+            records=ledger.get('records') or {}
+            rows=[]
+            keys=('derivation_id','parser','parser_version','artifact_kind','source_id',
+                  'source_sha256','locator','material_sha256','adapted','unsupported_format')
+            for did,meta in sorted(records.items()):
+                if not include_inactive and meta.get('status')!='active':
+                    continue
+                record={}
+                path=self._derived_dir()/f'{did}.json'
+                try:
+                    data=json.loads(path.read_text(encoding='utf8'))
+                    if isinstance(data,dict):record=data
+                except (OSError,ValueError):
+                    pass
+                row={k:record.get(k) for k in keys}
+                for k in ('source_sha256','locator','material_sha256','parser_version','artifact_kind'):
+                    if row.get(k) in (None,''):
+                        row[k]=meta.get(k)
+                if not row.get('source_id'):
+                    row['source_id']=meta.get('source')
+                row.update(status=meta.get('status'),reason=meta.get('reason') or '',
+                           superseded_by=meta.get('superseded_by'),last_run_id=meta.get('last_run_id'))
+                rows.append(row)
+            return rows
+
+    def derived_status(self):
+        rows=self.derived_index(include_inactive=True)
+        counts={}
+        for row in rows:
+            status=row.get('status') or 'unknown'
+            counts[status]=counts.get(status,0)+1
+        return dict(total=len(rows),counts=counts)
+
+    def probe_cached(self,mid):
+        if mid in self._probe_cache:return dict(self._probe_cache[mid])
+        return self.probe(mid)
+
+    def original_path(self,mid):
+        """Internal original path for an authorized source (never returned to model)."""
+        row=self.raw_item(mid)
+        if row.get('lc'):
+            lc=self._lc_sources.get(row['source'])
+            if lc is None:raise ValueError('lovelycarve unavailable')
+            return Path(lc.image)
+        src=self.studies.sources.get(row.get('source'))
+        if src and src.get('kind')=='image':
+            lc=self._lc_sources.get(row['source'])
+            if lc is not None:return Path(lc.image)
+        return self.studies.original_path(self._selector(row))
+
+    def probe(self,mid):
+        row=self.raw_item(mid)
+        if row.get('lc'):
+            probe=row.get('format_probe') or {}
+            return dict(probe)
+        entry=self.extract(mid)
+        return dict(entry.get('format_probe') or {})
+
+    def describe(self,mid):
+        row=self.raw_item(mid)
+        if row.get('lc'):
+            probe=dict(row.get('format_probe') or {})
+            return dict(kind='lc-image',path=row.get('path'),source=row.get('source'),
+                        size=row.get('image_size'),source_sha256=row.get('source_hash'),
+                        locator=row.get('path'),artifact_kind=row.get('artifact_kind'),
+                        format_probe=probe,derivation=None,
+                        format_feedback=_format_feedback({'format_probe':probe,'artifact_kind':row.get('artifact_kind')}) if probe and not probe.get('adapted',True) else '')
+        entry=self.extract(mid)
+        derivation=entry.get('derivation') or {}
+        return dict(kind=entry.get('kind'),path=entry.get('path'),source=entry.get('source'),
+                    size=entry.get('length'),source_sha256=entry.get('source_hash'),
+                    locator=entry.get('path'),artifact_kind=entry.get('artifact_kind'),
+                    format_probe=entry.get('format_probe') or {},
+                    tables=entry.get('tables') or [],
+                    coverage=derivation.get('coverage') or entry.get('coverage') or {},
+                    derivation=derivation,
+                    format_feedback=_format_feedback(derivation) if derivation.get('unsupported_format') else '')
+
+    def peek(self,mid):
+        return self.extract(mid)
+
+    def open_sqlite(self,mid,table,limit_rows=100000):
+        entry=self.extract(mid)
+        if entry.get('kind')!='sqlite':raise ValueError('not a SQLite material')
+        return self.studies.open_snapshot(entry['id'],table,limit_rows=limit_rows,limit_bytes=8*1024**2)
+
+    def lc_read(self,file,path,max_bytes=1024*1024):
+        row=self.raw_item(file)
+        if not row.get('lc'):raise ValueError('not an image source')
+        lc=self._lc_sources.get(row['source'])
+        if lc is None:raise ValueError('lovelycarve unavailable')
+        # LCBackend.read tries every root partition for relative paths, so a
+        # caller can use either /part:N/... or the path inside the volume.
+        p=str(path).replace(chr(92),'/')
+        if not p.startswith('/'): p='/'+p
+        return lc.read(p,max_bytes=max_bytes)
+
+    def lc_extract_cached(self,file,path,max_bytes=512*1024*1024):
+        """Extract an image file once into a shared read-only cache on disk.
+
+        Returns (cache_path, size, sha256). Subsequent calls across solve,
+        verify, and replay hit disk cache in <1ms and can hardlink into work/.
+        """
+        row=self.raw_item(file)
+        if not row.get('lc'):raise ValueError('not an image source')
+        lc=self._lc_sources.get(row['source'])
+        if lc is None:raise ValueError('lovelycarve unavailable')
+        p=str(path).replace(chr(92),'/')
+        if not p.startswith('/'): p='/'+p
+        src_hash=row.get('source_hash') or self.fingerprint(file)
+        key=hashlib.sha256(f'{file}|{src_hash}|{p}'.encode('utf-8')).hexdigest()[:24]
+        locks=getattr(self,'_lc_extract_locks',None)
+        if locks is None:
+            locks={}
+            self._lc_extract_locks=locks
+            self._lc_extract_guard=threading.Lock()
+        with self._lc_extract_guard:
+            lock=locks.setdefault(key,threading.Lock())
+        cdir=self.root/'lc-cache'/key
+        blob=cdir/'blob.bin'
+        meta_path=cdir/'meta.json'
+        with lock:
+            if blob.is_file() and meta_path.is_file():
+                try:
+                    meta=json.loads(meta_path.read_text(encoding='utf-8'))
+                    if (meta.get('source_hash')==src_hash and meta.get('path')==p
+                            and int(meta.get('size',-1))==blob.stat().st_size
+                            and int(meta.get('size',0))<=max_bytes
+                            and isinstance(meta.get('sha256'),str) and len(meta['sha256'])==64):
+                        return blob, int(meta['size']), meta['sha256']
+                except (OSError,ValueError,TypeError):
+                    pass
+            cdir.mkdir(parents=True,exist_ok=True)
+            if hasattr(lc,'extract_to'):
+                sz,sha=lc.extract_to(p,blob,max_bytes=max_bytes)
+            else:
+                data=lc.read(p,max_bytes=max_bytes)
+                if len(data)>max_bytes:raise ValueError('lc_read_too_large')
+                blob.write_bytes(data)
+                sz,sha=len(data),hashlib.sha256(data).hexdigest()
+            atomic(meta_path,{'file':file,'path':p,'source_hash':src_hash,'size':sz,'sha256':sha})
+            return blob, sz, sha
+
+    def lc_mounted_path(self,file,path):
+        """Return read-only Dokan-mounted Path for an image entry if mounted.
+
+        Internal only: used by read-only adapters to avoid copying/truncating
+        large files (e.g. 125 MiB SOFTWARE registry hive). Never exposed to model.
+        """
+        row=self.raw_item(file)
+        if not row.get('lc'):return None
+        lc=self._lc_sources.get(row['source'])
+        if lc is None or not hasattr(lc,'mounted_path'):return None
+        p=str(path).replace(chr(92),'/')
+        if not p.startswith('/'): p='/'+p
+        try:
+            return lc.mounted_path(p)
+        except Exception:
+            return None
+
+    def mounted_roots_view(self, allowed_sources=None):
+        """Return active read-only Dokan mount roots per source for compound scripts."""
+        out={}
+        for name,lc in sorted(self._lc_sources.items()):
+            if allowed_sources is not None and name not in allowed_sources:
+                continue
+            if lc is not None and hasattr(lc,'mounted_roots_map'):
+                try:
+                    m=lc.mounted_roots_map()
+                    if m:out[name]=m
+                except Exception:
+                    pass
+        return out
+
+    def _lc_for(self,file):
+        row=self.raw_item(file)
+        if not row.get('lc'):raise ValueError('not an image source')
+        lc=self._lc_sources.get(row['source'])
+        if lc is None:raise ValueError('lovelycarve unavailable')
+        return lc
+
+    def lc_analyze_ls(self,file):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'analyze_ls'):raise ValueError('lc_analyze unavailable')
+        return lc.analyze_ls()
+
+    def lc_analyze_run(self,file,plugin,target=None):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'analyze_run'):raise ValueError('lc_analyze unavailable')
+        return lc.analyze_run(plugin,target=target)
+
+    def lc_results_rows(self,file,record_type,target=None,analyzer=None,keyword=None,limit=50):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'results_rows'):raise ValueError('lc_analyze unavailable')
+        return lc.results_rows(record_type,target=target,analyzer=analyzer,keyword=keyword,limit=limit)
+
+    def read_rows(self,file,table=None,limit=10000):
+        entry=self.extract(file);kind=entry['kind'];path=Path(entry['dir'])/entry['material_name']
+        if kind=='lc-image':raise ValueError('LC image: choose a path')
+        if table is not None:
+            d=self.open_sqlite(file,table)
+            return d['rows'][:limit]
+        if kind=='sqlite':raise ValueError('SQLite: choose a table')
+        probe=entry.get('format_probe') or {}
+        akind=probe.get('artifact_kind') or entry.get('artifact_kind')
+        raw=path.read_bytes()
+        if len(raw)>8*1024**2:raise ValueError('content exceeds 8 MiB')
+        text_kinds={'text','json_data','csv_table','xml_document','html_document'}
+        if akind in ('unknown_binary','empty') or (akind and akind not in text_kinds and akind!='sqlite_db'):
+            detail=_format_feedback(entry.get('derivation') or {'format_probe':probe,'artifact_kind':akind})
+            raise ValueError('该格式未适配为文本/记录，不能按行读取；'+(detail or '请使用 describe_content/run_python 或申请能力'))
+        if akind=='json_data' or (not akind and entry['path'].lower().endswith(('.json','.jsonl','.ndjson'))):
+            lines=[l for l in raw.decode('utf-8-sig').splitlines() if l.strip()]
+            if len(lines)==1:
+                data=json.loads(lines[0]);lines=([json.dumps(v,ensure_ascii=False) for v in data] if isinstance(data,list) else [json.dumps(v,ensure_ascii=False) for v in ([data] if isinstance(data,dict) else [{'value':data}])])
+            if len(lines)>100000:raise ValueError('records too many')
+            return [x for l in lines for x in [json.loads(l)] if isinstance(x,dict)]
+        if akind=='csv_table' or (not akind and entry['path'].lower().endswith('.csv')):
+            reader=csv.DictReader(raw.decode('utf-8-sig').splitlines())
+            return list(reader)
+        return [{'line':i,'value':line} for i,line in enumerate(raw.decode('utf-8-sig').splitlines(),1)]

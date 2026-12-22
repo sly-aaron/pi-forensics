@@ -1,0 +1,2218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>π-forensics · 数字取证智能体控制台</title>
+<style>
+:root{
+  --bg:#090d14;
+  --bg-2:#0f1623;
+  --panel:#131c2e;
+  --panel-2:#19243a;
+  --panel-hover:#1f2d47;
+  --border:#22304a;
+  --border-hi:#33496f;
+  --text:#e6edf7;
+  --text-2:#9fb0c9;
+  --muted:#6d7f9c;
+  --cyan:#38bdf8;
+  --cyan-dim:rgba(56,189,248,.14);
+  --indigo:#818cf8;
+  --indigo-dim:rgba(129,140,248,.15);
+  --l3:#10b981;
+  --l3-dim:rgba(16,185,129,.15);
+  --l2:#f59e0b;
+  --l2-dim:rgba(245,158,11,.15);
+  --l1:#64748b;
+  --l1-dim:rgba(100,116,139,.18);
+  --l0:#f43f5e;
+  --l0-dim:rgba(244,63,94,.16);
+  --purple:#a78bfa;
+  --purple-dim:rgba(167,139,250,.15);
+  --orange:#fb923c;
+  --orange-dim:rgba(251,146,60,.15);
+  --mono:"JetBrains Mono","Cascadia Code","Fira Code",Consolas,ui-monospace,monospace;
+  --sans:"Inter","PingFang SC","Microsoft YaHei UI",system-ui,-apple-system,sans-serif;
+  --radius:10px;
+  --radius-sm:7px;
+  --shadow:0 10px 28px rgba(0,0,0,.38);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:13px;line-height:1.45;-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#263552;border-radius:99px}
+::-webkit-scrollbar-thumb:hover{background:#374d75}
+button,input,select,textarea{font:inherit;color:inherit}
+code,pre,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.num{font-variant-numeric:tabular-nums}
+
+/* App Shell */
+.app{display:grid;grid-template-columns:216px 1fr;grid-template-rows:54px 1fr;height:100vh;overflow:hidden}
+.topbar{grid-column:1 / -1;background:linear-gradient(180deg,#101829,#0c121f);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px;padding:0 14px;z-index:20}
+.brand{display:flex;align-items:center;gap:9px;min-width:202px;font-weight:700;letter-spacing:.2px}
+.brand-logo{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,#0284c7,#6366f1);display:grid;place-items:center;font-family:var(--mono);font-size:15px;color:#fff;box-shadow:0 0 18px rgba(56,189,248,.3)}
+.brand small{display:block;font-size:10px;font-weight:500;color:var(--cyan);letter-spacing:.6px;margin-top:-2px}
+.top-group{display:flex;align-items:center;gap:8px}
+.top-spacer{flex:1}
+.select-dark,.input-dark,.textarea-dark{background:#0b101b;border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text);padding:6px 10px;outline:none;transition:border-color .15s,box-shadow .15s}
+.select-dark:focus,.input-dark:focus,.textarea-dark:focus{border-color:var(--cyan);box-shadow:0 0 0 2px rgba(56,189,248,.16)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 12px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--panel-2);color:var(--text);cursor:pointer;font-weight:500;font-size:12.5px;transition:all .14s;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--panel-hover);border-color:var(--border-hi)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn-primary{background:linear-gradient(135deg,#0ea5e9,#4f46e5);border-color:rgba(56,189,248,.45);color:#fff}
+.btn-primary:hover:not(:disabled){filter:brightness(1.1);box-shadow:0 0 16px rgba(56,189,248,.28)}
+.btn-danger{background:rgba(244,63,94,.16);border-color:rgba(244,63,94,.45);color:#fda4af}
+.btn-danger:hover:not(:disabled){background:rgba(244,63,94,.28);color:#fff}
+.btn-success{background:rgba(16,185,129,.16);border-color:rgba(16,185,129,.45);color:#6ee7b7}
+.btn-success:hover:not(:disabled){background:rgba(16,185,129,.26);color:#fff}
+.btn-ghost{background:transparent;border-color:transparent;color:var(--text-2)}
+.btn-ghost:hover:not(:disabled){background:rgba(255,255,255,.05);color:var(--text)}
+.btn-sm{padding:4px 9px;font-size:12px}
+.btn-xs{padding:2px 7px;font-size:11px;border-radius:5px}
+
+.chip{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:99px;background:#0c1320;border:1px solid var(--border);font-size:12px;color:var(--text-2);white-space:nowrap}
+.chip b{color:var(--text);font-family:var(--mono);font-weight:600}
+.chip.l3 b{color:var(--l3)}
+.chip.l2 b{color:var(--l2)}
+.chip.cyan b{color:var(--cyan)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--muted)}
+.dot.running{background:var(--l3);box-shadow:0 0 0 0 rgba(16,185,129,.7);animation:pulse 1.6s infinite}
+.dot.completed{background:var(--cyan)}
+.dot.failed,.dot.cancelled,.dot.expired{background:var(--l0)}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.65)}70%{box-shadow:0 0 0 7px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
+
+/* Sidebar */
+.sidebar{background:var(--bg-2);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:10px 8px;gap:4px;overflow-y:auto}
+.nav-section{font-size:10.5px;text-transform:uppercase;letter-spacing:.9px;color:var(--muted);padding:10px 10px 4px;font-weight:600}
+.nav-item{display:flex;align-items:center;gap:10px;padding:8px 11px;border-radius:8px;color:var(--text-2);cursor:pointer;border:1px solid transparent;transition:all .14s;user-select:none}
+.nav-item:hover{background:rgba(56,189,248,.07);color:var(--text)}
+.nav-item.active{background:linear-gradient(90deg,rgba(56,189,248,.16),rgba(99,102,241,.08));border-color:rgba(56,189,248,.32);color:#fff;font-weight:600}
+.nav-item .ico{width:18px;text-align:center;font-size:14px;opacity:.9}
+.nav-item .badge{margin-left:auto;font-family:var(--mono);font-size:11px;padding:1px 6px;border-radius:99px;background:#0b101b;border:1px solid var(--border);color:var(--text-2)}
+.nav-item.active .badge{border-color:rgba(56,189,248,.4);color:var(--cyan)}
+.sidebar-foot{margin-top:auto;padding:10px;border-top:1px solid var(--border);font-size:11.5px;color:var(--muted);display:flex;flex-direction:column;gap:6px}
+.sidebar-foot .kv{display:flex;justify-content:space-between;gap:6px}
+.sidebar-foot .kv span:last-child{color:var(--text-2);font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:125px}
+
+/* Main Content */
+.main{overflow:hidden;display:flex;flex-direction:column;background:radial-gradient(ellipse at top right,rgba(56,189,248,.05),transparent 45%),var(--bg)}
+.view{display:none;flex:1;overflow-y:auto;padding:16px 18px 28px}
+.view.active{display:block}
+.view.split-view.active{display:grid;grid-template-columns:360px 1fr;gap:0;padding:0;overflow:hidden}
+
+/* Cards & Grids */
+.grid{display:grid;gap:12px}
+.grid-6{grid-template-columns:repeat(6,minmax(0,1fr))}
+.grid-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.grid-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.grid-2{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:1360px){.grid-6{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:980px){.grid-4,.grid-3,.grid-2{grid-template-columns:1fr}.app{grid-template-columns:1fr}.sidebar{display:none}}
+
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:14px;position:relative}
+.card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.card-title{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:7px}
+.card-sub{font-size:11.5px;color:var(--muted)}
+.kpi-card{background:linear-gradient(180deg,var(--panel),#101828);border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;display:flex;flex-direction:column;gap:4px}
+.kpi-label{font-size:11.5px;color:var(--text-2);display:flex;align-items:center;justify-content:space-between}
+.kpi-val{font-size:22px;font-weight:700;font-family:var(--mono);letter-spacing:-.4px;line-height:1.15}
+.kpi-sub{font-size:11px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap}
+
+/* Stacked Progress Bar */
+.stack-bar{height:12px;border-radius:99px;background:#0a0f1a;border:1px solid var(--border);overflow:hidden;display:flex;width:100%}
+.stack-seg{height:100%;transition:width .35s ease}
+.seg-l3{background:linear-gradient(90deg,#059669,#10b981)}
+.seg-l2{background:linear-gradient(90deg,#d97706,#f59e0b)}
+.seg-active{background:linear-gradient(90deg,#0284c7,#38bdf8)}
+.seg-conflict{background:linear-gradient(90deg,#e11d48,#f43f5e)}
+.seg-insuff{background:#475569}
+.seg-blocked{background:#ea580c}
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;font-size:11.5px;color:var(--text-2)}
+.legend-item{display:inline-flex;align-items:center;gap:5px}
+.legend-dot{width:9px;height:9px;border-radius:3px}
+
+/* Status & Tier Badges */
+.pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;border:1px solid transparent;white-space:nowrap}
+.st-verified{background:var(--l3-dim);color:#34d399;border-color:rgba(16,185,129,.35)}
+.st-verified_light{background:var(--l2-dim);color:#fbbf24;border-color:rgba(245,158,11,.38)}
+.st-solving,.st-verifying{background:var(--cyan-dim);color:#7dd3fc;border-color:rgba(56,189,248,.38)}
+.st-drafted{background:var(--indigo-dim);color:#a5b4fc;border-color:rgba(129,140,248,.35)}
+.st-conflict,.st-failed{background:var(--l0-dim);color:#fda4af;border-color:rgba(244,63,94,.38)}
+.st-insufficient{background:var(--l1-dim);color:#cbd5e1;border-color:rgba(148,163,184,.3)}
+.st-blocked{background:var(--orange-dim);color:#fdba74;border-color:rgba(251,146,60,.38)}
+.st-pending{background:rgba(255,255,255,.04);color:var(--muted);border-color:var(--border)}
+
+.tier{display:inline-flex;align-items:center;justify-content:center;padding:1px 6px;border-radius:5px;font-family:var(--mono);font-size:10.5px;font-weight:700}
+.tier-L3{background:var(--l3-dim);color:#34d399;border:1px solid rgba(16,185,129,.4)}
+.tier-L2{background:var(--l2-dim);color:#fbbf24;border:1px solid rgba(245,158,11,.4)}
+.tier-L1{background:var(--l1-dim);color:#cbd5e1;border:1px solid rgba(148,163,184,.3)}
+.tier-L0{background:var(--l0-dim);color:#fda4af;border:1px solid rgba(244,63,94,.35)}
+
+/* Tables */
+.table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius-sm);background:#0c121e}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;padding:8px 10px;background:#101829;color:var(--text-2);font-weight:600;font-size:11.5px;border-bottom:1px solid var(--border);position:sticky;top:0;white-space:nowrap}
+td{padding:8px 10px;border-bottom:1px solid rgba(34,48,74,.6);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:rgba(56,189,248,.05)}
+
+/* Question Analyzer Split Pane */
+.q-list-pane{background:var(--bg-2);border-right:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden}
+.q-filters{padding:10px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px;background:#0d1422}
+.filter-pills{display:flex;flex-wrap:wrap;gap:5px}
+.fpill{padding:3px 8px;border-radius:99px;font-size:11px;background:#131c2e;border:1px solid var(--border);color:var(--text-2);cursor:pointer;transition:all .12s}
+.fpill:hover{border-color:var(--border-hi);color:var(--text)}
+.fpill.active{background:var(--cyan-dim);border-color:var(--cyan);color:#fff;font-weight:600}
+.q-list-scroll{flex:1;overflow-y:auto;padding:6px}
+.q-row{padding:9px 10px;border-radius:8px;border:1px solid transparent;cursor:pointer;margin-bottom:4px;transition:all .12s;display:flex;flex-direction:column;gap:4px}
+.q-row:hover{background:rgba(56,189,248,.06);border-color:rgba(56,189,248,.18)}
+.q-row.active{background:linear-gradient(90deg,rgba(56,189,248,.15),rgba(99,102,241,.08));border-color:rgba(56,189,248,.45)}
+.q-row-top{display:flex;align-items:center;gap:6px}
+.q-id{font-family:var(--mono);font-weight:700;font-size:13px;color:#fff;min-width:42px}
+.q-blk{font-family:var(--mono);font-size:10.5px;color:var(--cyan);background:rgba(56,189,248,.1);padding:1px 5px;border-radius:4px}
+.q-ans{font-family:var(--mono);font-size:11.5px;color:#d8e7ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.q-meta{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:8px;justify-content:space-between}
+
+.q-detail-pane{overflow-y:auto;padding:16px 20px 32px;display:flex;flex-direction:column;gap:14px}
+.q-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--border)}
+.q-title-big{font-size:18px;font-weight:700;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.conf-gauge{display:flex;align-items:center;gap:8px;min-width:170px}
+.conf-track{flex:1;height:8px;border-radius:99px;background:#0a0f1a;border:1px solid var(--border);overflow:hidden}
+.conf-fill{height:100%;border-radius:99px;transition:width .3s}
+
+.compare-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+@media(max-width:1280px){.compare-grid{grid-template-columns:1fr}}
+.ans-box{background:#0c121e;border:1px solid var(--border);border-radius:8px;padding:11px 12px;display:flex;flex-direction:column;gap:6px}
+.ans-box .ans-val{font-family:var(--mono);font-size:14px;font-weight:700;color:#fff;word-break:break-all;background:#131c2e;padding:6px 9px;border-radius:6px;border:1px solid var(--border)}
+
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:10px}
+.tab-btn{padding:7px 13px;background:transparent;border:none;border-bottom:2px solid transparent;color:var(--text-2);cursor:pointer;font-weight:500;font-size:12.5px}
+.tab-btn:hover{color:var(--text)}
+.tab-btn.active{color:var(--cyan);border-bottom-color:var(--cyan);font-weight:600}
+
+.receipt-card{background:#0c121e;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;overflow:hidden}
+.receipt-card.cited{border-color:rgba(16,185,129,.45);box-shadow:inset 3px 0 0 var(--l3)}
+.receipt-hd{display:flex;align-items:center;gap:8px;padding:8px 11px;cursor:pointer;user-select:none;background:#101829}
+.receipt-hd:hover{background:#162036}
+.receipt-body{display:none;padding:10px 12px;border-top:1px solid var(--border);font-size:12px}
+.receipt-card.open .receipt-body{display:block}
+.code-pre{background:#070b12;border:1px solid var(--border);border-radius:6px;padding:8px 10px;overflow-x:auto;white-space:pre-wrap;word-break:break-all;font-family:var(--mono);font-size:11.5px;color:#cde0f8;max-height:260px;overflow-y:auto;margin:4px 0 8px}
+
+/* CLI Console Form */
+.form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+@media(max-width:1180px){.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.field{display:flex;flex-direction:column;gap:4px}
+.field label{font-size:11.5px;color:var(--text-2);display:flex;align-items:center;justify-content:space-between;gap:6px}
+.field label code{font-size:10.5px;color:var(--cyan);background:rgba(56,189,248,.1);padding:0 5px;border-radius:4px}
+.field .hint{font-size:10.5px;color:var(--muted)}
+.switch-row{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:#0b101b;border:1px solid var(--border);border-radius:var(--radius-sm)}
+.cli-preview{background:#060a11;border:1px solid var(--border-hi);border-radius:8px;padding:11px 13px;font-family:var(--mono);font-size:12px;color:#7dd3fc;word-break:break-all;line-height:1.55}
+
+/* Modal & Toast */
+.modal-bg{position:fixed;inset:0;background:rgba(4,7,13,.75);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;z-index:100;padding:16px}
+.modal-bg.open{display:flex}
+.modal{background:var(--panel);border:1px solid var(--border-hi);border-radius:12px;width:min(640px,100%);max-height:90vh;overflow-y:auto;box-shadow:var(--shadow);padding:18px}
+.toast-wrap{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:200}
+.toast{padding:9px 14px;border-radius:8px;background:#131f34;border:1px solid var(--border-hi);color:#fff;font-size:12.5px;box-shadow:var(--shadow);max-width:420px;animation:fadeUp .18s ease}
+.toast.ok{border-color:rgba(16,185,129,.55);background:#0d241f}
+.toast.err{border-color:rgba(244,63,94,.55);background:#2a1019}
+@keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.empty-state{padding:44px 20px;text-align:center;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- TOP TELEMETRY BAR -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">π</div>
+      <div>
+        π-forensics
+        <small>LOVELYCARVE 1.7 · RPC WORKBENCH</small>
+      </div>
+    </div>
+
+    <div class="top-group">
+      <select id="taskSelect" class="select-dark" style="min-width:190px;max-width:250px"></select>
+      <button class="btn btn-sm" id="btnNewTask">＋ 新建任务</button>
+      <button class="btn btn-sm btn-ghost" id="btnRefresh" title="立即刷新">↻</button>
+      <label class="chip" style="cursor:pointer;gap:5px">
+        <input type="checkbox" id="chkAutoPoll" checked style="accent-color:var(--cyan)" />
+        <span>实时 2s</span>
+      </label>
+    </div>
+
+    <div class="top-group" id="topChips" style="margin-left:4px;overflow:hidden">
+      <span class="chip"><span class="dot" id="topDot"></span><span id="topState">加载中</span></span>
+      <span class="chip">进度 <b id="chipDone">0/0</b></span>
+      <span class="chip l3">L3 已验证 <b id="chipL3">0</b></span>
+      <span class="chip l2">L2 轻验证 <b id="chipL2">0</b></span>
+      <span class="chip">⏱ <b id="chipTime">—</b></span>
+      <span class="chip cyan">Token <b id="chipTok">0</b></span>
+      <span class="chip">费用 <b id="chipRmb">¥0.00</b></span>
+    </div>
+
+    <div class="top-spacer"></div>
+
+    <div class="top-group">
+      <button class="btn btn-sm" id="btnTopHarvest" style="display:none;border-color:rgba(245,158,11,.55);color:var(--l2)" title="优先保底全卷出答案，完成后自动恢复正常 Verify">⚡ 立即收尾</button>
+      <button class="btn btn-primary btn-sm" id="btnTopStart">▶ 启动运行</button>
+      <button class="btn btn-danger btn-sm" id="btnTopStop" style="display:none">■ 停止主控</button>
+    </div>
+  </header>
+
+  <!-- LEFT NAVIGATION RAIL -->
+  <aside class="sidebar">
+    <div class="nav-section">取证工作台</div>
+    <div class="nav-item active" data-view="overview"><span class="ico">◈</span><span>总览与完成度</span><span class="badge" id="navPct">0%</span></div>
+    <div class="nav-item" data-view="analyzer"><span class="ico">⌕</span><span>逐题深度分析</span><span class="badge" id="navQs">0</span></div>
+    <div class="nav-item" data-view="experts"><span class="ico">❖</span><span>专家链与路由</span><span class="badge" id="navExp">9</span></div>
+    <div class="nav-item" data-view="console"><span class="ico">⌘</span><span>CLI 运行控制台</span><span class="badge">全参数</span></div>
+    <div class="nav-item" data-view="submit"><span class="ico">✓</span><span>答案汇总与导出</span><span class="badge" id="navVer">0</span></div>
+
+    <div class="nav-section">运行时与环境</div>
+    <div class="nav-item" data-view="sessions"><span class="ico">⚡</span><span>活跃会话与日志</span><span class="badge" id="navAct">0</span></div>
+    <div class="nav-item" data-view="settings"><span class="ico">⚙</span><span>模型验证与工具</span></div>
+
+    <div class="sidebar-foot">
+      <div class="kv"><span>当前模式</span><span id="sbMode">—</span></div>
+      <div class="kv"><span>调度策略</span><span id="sbSched">—</span></div>
+      <div class="kv"><span>验证模式</span><span id="sbVerify">—</span></div>
+      <div class="kv"><span>板块共享</span><span id="sbBlock">—</span></div>
+      <div class="kv"><span>Run ID</span><span id="sbRun">—</span></div>
+      <div class="kv"><span>检材目录</span><span id="sbMat" title="">—</span></div>
+    </div>
+  </aside>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="main">
+    <!-- VIEW 1: OVERVIEW DASHBOARD -->
+    <section class="view active" id="view-overview">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-hd">
+          <div>
+            <div class="card-title" id="ovTaskTitle">任务总览</div>
+            <div class="card-sub" id="ovTaskSub">正在加载任务状态...</div>
+          </div>
+          <div class="top-group">
+            <button class="btn btn-sm" onclick="switchView('console')">⚙ 调整运行参数</button>
+            <button class="btn btn-sm" onclick="switchView('analyzer')">⌕ 进入逐题分析</button>
+            <button class="btn btn-sm" id="btnExportZip">↓ 导出案件 ZIP</button>
+          </div>
+        </div>
+        <div class="stack-bar" id="stackBar"></div>
+        <div class="legend" id="stackLegend"></div>
+      </div>
+
+      <div class="grid grid-6" style="margin-bottom:14px" id="kpiGrid"></div>
+
+      <div class="grid grid-2" style="margin-bottom:14px">
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">▤ 分板块完成度与 Token 账单</div>
+            <span class="card-sub" id="blkCountSub"></span>
+          </div>
+          <div class="table-wrap" style="max-height:420px">
+            <table>
+              <thead>
+                <tr>
+                  <th>板块</th>
+                  <th>完成度 (L3/L2)</th>
+                  <th>分布</th>
+                  <th>耗时</th>
+                  <th>Token / 缓存</th>
+                  <th>费用</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="blockTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;gap:12px">
+          <div>
+            <div class="card-hd">
+              <div class="card-title">⚡ 实时会话 Worker（RPC / 专家绑定）</div>
+              <span class="card-sub" id="workerSub"></span>
+            </div>
+            <div class="table-wrap" style="max-height:245px">
+              <table>
+                <thead>
+                  <tr><th>题号</th><th>角色</th><th>专家 / 板块句柄</th><th>状态</th><th>轮/工具</th><th>Token / 折叠</th></tr>
+                </thead>
+                <tbody id="ovWorkerBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <div class="card-hd" style="margin-bottom:6px">
+              <div class="card-title">⛁ LovelyCarve 挂载与格式缺口</div>
+              <span class="card-sub" id="mountSub"></span>
+            </div>
+            <div id="mountBox" style="font-size:12px;color:var(--text-2)"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: QUESTION FORENSICS ANALYZER -->
+    <section class="view split-view" id="view-analyzer">
+      <div class="q-list-pane">
+        <div class="q-filters">
+          <div style="display:flex;gap:6px">
+            <input id="qSearch" class="input-dark" style="flex:1" placeholder="搜索题号 / 题干 / 答案 / 原因..." />
+            <select id="qBlockFilter" class="select-dark" style="width:104px"><option value="">全部板块</option></select>
+          </div>
+          <div class="filter-pills" id="qStatusPills">
+            <span class="fpill active" data-st="all">全部</span>
+            <span class="fpill" data-st="active">活跃</span>
+            <span class="fpill" data-st="verified">已验证 L3</span>
+            <span class="fpill" data-st="verified_light">轻验证 L2</span>
+            <span class="fpill" data-st="conflict">冲突</span>
+            <span class="fpill" data-st="insufficient">证据不足</span>
+            <span class="fpill" data-st="blocked">阻塞</span>
+            <span class="fpill" data-st="pending">未作答</span>
+          </div>
+        </div>
+        <div class="q-list-scroll" id="qList"></div>
+      </div>
+
+      <div class="q-detail-pane" id="qDetailPane">
+        <div class="empty-state">请从左侧选择一道题目查看深度取证分析面板</div>
+      </div>
+    </section>
+
+    <!-- VIEW 2.5: EXPERT CHAINS & SESSION ROUTING -->
+    <section class="view" id="view-experts">
+      <div class="card" style="margin-bottom:14px;border-color:rgba(56,189,248,.32);background:linear-gradient(135deg,rgba(19,28,46,.98),rgba(14,23,42,.98))">
+        <div class="card-hd" style="margin-bottom:6px">
+          <div>
+            <div class="card-title">❖ 专家知识链与会话级路由架构（8 条专项链 + open_ended 全能兜底）</div>
+            <div class="card-sub" id="expPrinciple">能力全量可见（不按专家裁剪工具池）+ 专家知识按需注入会话前缀 + 预算/验证档案会话级绑定 + handoff 自动切入 open_ended</div>
+          </div>
+          <button class="btn btn-sm" onclick="loadExpertsPanel()">↻ 刷新专家统计</button>
+        </div>
+        <div id="expRouteBadges" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:360px 1fr;gap:14px;align-items:start">
+        <div style="display:flex;flex-direction:column;gap:8px" id="expertCardList"></div>
+        <div style="display:flex;flex-direction:column;gap:12px" id="expertDetailPane">
+          <div class="card empty-state">正在加载专家链定义与当前任务绑定统计...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: FULL CLI PARITY CONTROL CENTER -->
+    <section class="view" id="view-console">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-hd">
+          <div>
+            <div class="card-title">⌘ 程序主控全参数运行台（100% 对齐 `forensics_ctl.py runtime` CLI）</div>
+            <div class="card-sub">所有 CLI 参数均可在下方可视化配置，支持一键套用赛制预设并实时生成等价命令行</div>
+          </div>
+          <div class="top-group">
+            <button class="btn btn-sm" onclick="applyPreset('online_fast')">⚡ 在线高速竞赛</button>
+            <button class="btn btn-sm" onclick="applyPreset('local_solve_first')">🖥 离线本地 solve_first</button>
+            <button class="btn btn-sm" onclick="applyPreset('precision_rerun')">🎯 局部重跑模板</button>
+          </div>
+        </div>
+
+        <div class="cli-preview" id="cliPreview"></div>
+        <div style="display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-primary" id="btnConsoleStart">▶ 按当前配置启动主控</button>
+          <button class="btn" id="btnConsoleHarvest" style="border-color:rgba(245,158,11,.55);color:var(--l2)">⚡ 立即收尾（保底出答案）</button>
+          <button class="btn btn-danger" id="btnConsoleStop">■ 停止运行中主控</button>
+          <button class="btn" id="btnCopyCli">⧉ 复制等价 CLI 命令</button>
+          <button class="btn btn-ghost" onclick="resetCliForm()">重置默认值</button>
+          <span class="card-sub" id="consoleHint" style="margin-left:auto"></span>
+        </div>
+      </div>
+
+      <div class="grid grid-2" style="margin-bottom:12px">
+        <!-- Card 1: Basic & Scope -->
+        <div class="card">
+          <div class="card-hd"><div class="card-title">1. 基础运行与范围控制</div></div>
+          <div class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+            <div class="field">
+              <label>运行阶段 <code>--mode</code></label>
+              <select id="cfg_mode" class="select-dark">
+                <option value="all" selected>all（求解 + 独立验证 + 冻结）</option>
+                <option value="solve">solve（仅求解产出候选）</option>
+                <option value="verify">verify（仅对已作答题验证）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>并发 Worker 数 <code>--workers</code></label>
+              <input id="cfg_workers" type="number" min="1" max="64" value="10" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>单步超时（秒） <code>--timeout</code></label>
+              <input id="cfg_timeout" type="number" min="10" max="3600" value="180" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>失败重试次数 <code>--retries</code></label>
+              <input id="cfg_retries" type="number" min="0" max="10" value="2" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>模型 Provider <code>--provider</code></label>
+              <input id="cfg_provider" class="input-dark" placeholder="留空使用默认配置（如 deepseek）" />
+            </div>
+            <div class="field">
+              <label>模型 ID <code>--model</code></label>
+              <input id="cfg_model" class="input-dark" placeholder="留空使用默认（如 deepseek-flash）" />
+            </div>
+            <div class="field">
+              <label>限定板块（可选） <code>--block</code></label>
+              <select id="cfg_block" class="select-dark"><option value="">全部板块</option></select>
+            </div>
+            <div class="field">
+              <label>限定题号（可选） <code>--questions</code></label>
+              <input id="cfg_questions" class="input-dark mono" placeholder="如 Q3 Q4 Q15（空格或逗号分隔）" />
+            </div>
+          </div>
+          <div class="switch-row" style="margin-top:10px">
+            <div>
+              <div style="font-weight:500">强制重跑选中题 <code style="color:var(--cyan)">--rerun</code></div>
+              <div class="hint">忽略历史终态重新求解验证（常与 --questions / --block 配合）</div>
+            </div>
+            <input type="checkbox" id="cfg_rerun" style="width:16px;height:16px;accent-color:var(--cyan)" />
+          </div>
+        </div>
+
+        <!-- Card 2: Modules A-D Architecture -->
+        <div class="card">
+          <div class="card-hd"><div class="card-title">2. 会话架构、调度策略与验证模式（模块 A–D）</div></div>
+          <div class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+            <div class="field">
+              <label>会话执行模式 <code>--session-mode</code></label>
+              <select id="cfg_session_mode" class="select-dark">
+                <option value="rpc" selected>rpc（持久 Pi RPC 增量会话，默认）</option>
+                <option value="rpc-tools">rpc-tools（Pi 原生工具回调网关 P2）</option>
+                <option value="legacy">legacy（单步无状态临时进程）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>双模式自适应调度 <code>--schedule-policy</code></label>
+              <select id="cfg_schedule_policy" class="select-dark">
+                <option value="auto" selected>auto（离线先全解 / 在线流水线）</option>
+                <option value="pipelined">pipelined（交错流水线 + 回炉）</option>
+                <option value="solve_first">solve_first（先全卷扫完再集中验证）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>独立验证模式 <code>--verify-mode</code></label>
+              <select id="cfg_verify_mode" class="select-dark">
+                <option value="directed" selected>directed（定向复算：仅传只读路径提示）</option>
+                <option value="tiered">tiered（比赛分层：高置信0模型L2 / 中置信轻复核 / 低置信完整）</option>
+                <option value="blind">blind（完全盲验：不传任何路径提示）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>空闲回炉次数 <code>--reopen-limit</code></label>
+              <input id="cfg_reopen_limit" type="number" min="0" max="10" value="1" class="input-dark" />
+              <div class="hint">主扫空闲后自动重开非 L3 题（L2 失败自动保底不降级）</div>
+            </div>
+            <div class="field">
+              <label>子板块最大题数 <code>--block-max-questions</code></label>
+              <input id="cfg_block_max_questions" type="number" min="1" max="32" value="6" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>空闲进程回收（秒） <code>--idle-seconds</code></label>
+              <input id="cfg_idle_seconds" type="number" min="0" max="86400" value="600" class="input-dark" />
+            </div>
+          </div>
+          <div class="switch-row" style="margin-top:10px">
+            <div>
+              <div style="font-weight:500">启用板块级共享会话 <code style="color:var(--cyan)">--block-sessions</code></div>
+              <div class="hint">同子块复用热 RPC 进程、KV-Cache 与 scratch/；verify 永远独立隔离</div>
+            </div>
+            <input type="checkbox" id="cfg_block_sessions" checked style="width:16px;height:16px;accent-color:var(--cyan)" />
+          </div>
+          <div class="switch-row" style="margin-top:8px">
+            <div>
+              <div style="font-weight:500">空闲回炉 L2 冲刺 L3 <code style="color:var(--cyan)">--reopen-l2</code></div>
+              <div class="hint">tiered 模式下建议关闭（--no-reopen-l2），仅回炉未通过题，50分钟内自动冻结</div>
+            </div>
+            <input type="checkbox" id="cfg_reopen_l2" style="width:16px;height:16px;accent-color:var(--cyan)" />
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <!-- Card 3: Concurrency Gates -->
+        <div class="card">
+          <div class="card-hd"><div class="card-title">3. 并发硬闸与资源槽（0 = 随 workers 自动扩缩）</div></div>
+          <div class="form-grid">
+            <div class="field">
+              <label>活跃题窗 <code>--question-window</code></label>
+              <input id="cfg_question_window" type="number" min="0" max="64" value="0" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>模型并发槽 <code>--model-slots</code></label>
+              <input id="cfg_model_slots" type="number" min="0" max="64" value="0" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>工具执行槽 <code>--tool-slots</code></label>
+              <input id="cfg_tool_slots" type="number" min="0" max="64" value="0" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>每物理盘槽 <code>--disk-slots</code></label>
+              <input id="cfg_disk_slots" type="number" min="0" max="32" value="0" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>角色会话槽 <code>--session-slots</code></label>
+              <input id="cfg_session_slots" type="number" min="0" max="128" value="0" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>Verify 保留槽 <code>--verify-slots</code></label>
+              <input id="cfg_verify_slots" type="number" min="0" max="64" value="0" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>Pi 活进程顶 <code>--pi-max-live</code></label>
+              <input id="cfg_pi_max_live" type="number" min="0" max="128" value="0" class="input-dark" />
+            </div>
+            <div class="field">
+              <label>磁盘最小保留 MB <code>--reserve-mb</code></label>
+              <input id="cfg_reserve_mb" type="number" min="0" max="1048576" value="128" class="input-dark" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 4: Context Compaction & Budget -->
+        <div class="card">
+          <div class="card-hd"><div class="card-title">4. 主动上下文折叠与总预算治理</div></div>
+          <div class="form-grid">
+            <div class="field">
+              <label>上下文硬上限 <code>--context-window</code></label>
+              <input id="cfg_context_window" type="number" min="0" value="0" class="input-dark" />
+              <div class="hint">0 = 在线 1M / 离线动态取模型窗口</div>
+            </div>
+            <div class="field">
+              <label>软折叠阈值 <code>--compact-tokens</code></label>
+              <input id="cfg_compact_tokens" type="number" min="0" value="0" class="input-dark" />
+              <div class="hint">0 = 在线 128k(保91%+KV缓存) / 离线窗口 65%</div>
+            </div>
+            <div class="field">
+              <label>轮次折叠间隔 <code>--compact-turns</code></label>
+              <input id="cfg_compact_turns" type="number" min="0" max="200" value="0" class="input-dark" />
+              <div class="hint">0 = 仅按 Token 阈值触发（推荐，不提前打断热缓存）</div>
+            </div>
+            <div class="field">
+              <label>墙钟预算（秒） <code>--budget-duration</code></label>
+              <input id="cfg_budget_duration" type="number" min="0" value="0" class="input-dark" />
+              <div class="hint">0 = 按题数自动估算</div>
+            </div>
+            <div class="field">
+              <label>全局成本池 <code>--cost-budget</code></label>
+              <input id="cfg_cost_budget" type="number" min="0" step="10" value="0" class="input-dark" />
+              <div class="hint">0 = 按可派题数自动分配</div>
+            </div>
+            <div class="field">
+              <label>总调用上限 <code>--max-calls</code></label>
+              <input id="cfg_max_calls" type="number" min="0" value="0" class="input-dark" />
+              <div class="hint">0 = 不额外限制</div>
+            </div>
+            <div class="field">
+              <label>单题 Token 硬顶 <code>--max-question-tokens</code></label>
+              <input id="cfg_max_question_tokens" type="number" min="0" step="100000" value="2500000" class="input-dark" />
+              <div class="hint">防长尾烧钱（跨会话/回炉合计，0=不限）</div>
+            </div>
+            <div class="field">
+              <label>回炉预算缩放 <code>--reopen-budget-scale</code></label>
+              <input id="cfg_reopen_budget_scale" type="number" min="0.25" max="1" step="0.05" value="0.65" class="input-dark" />
+              <div class="hint">回炉重开时按比例收紧预算（0.25–1.0）</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 4: SUBMIT & SUMMARY -->
+    <section class="view" id="view-submit">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-hd">
+          <div>
+            <div class="card-title">✓ 全卷答案汇总与分级导出（L3 独立验证 / L2 轻验证分栏）</div>
+            <div class="card-sub" id="subMeta"></div>
+          </div>
+          <div class="top-group">
+            <select id="subFilter" class="select-dark">
+              <option value="all">显示全部题目</option>
+              <option value="L3">仅看 L3 已验证</option>
+              <option value="L2">仅看 L2 轻验证</option>
+              <option value="L3L2">L3 + L2（全部可提交候选）</option>
+              <option value="unverified">仅看未通过（冲突/不足/阻塞）</option>
+            </select>
+            <button class="btn btn-sm" id="btnCopyMd">⧉ 复制 Markdown 表格</button>
+            <button class="btn btn-sm" id="btnExportSessionZip">↓ 导出会话审计 ZIP</button>
+            <button class="btn btn-success btn-sm" id="btnFinalize">✓ Finalize 归档</button>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:calc(100vh - 210px)">
+          <table>
+            <thead>
+              <tr><th>板块</th><th>题号</th><th>专家</th><th>状态</th><th>等级</th><th>置信度</th><th>最终答案</th><th>原因/备注</th></tr>
+            </thead>
+            <tbody id="submitTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 5: SESSIONS & LIVE LOGS -->
+    <section class="view" id="view-sessions">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-hd">
+          <div class="card-title">⚡ 全量 Runtime Sessions（含历史归档与回炉会话）</div>
+          <span class="card-sub" id="sessTotalSub"></span>
+        </div>
+        <div class="table-wrap" style="max-height:420px">
+          <table>
+            <thead>
+              <tr><th>题号</th><th>角色</th><th>专家</th><th>板块句柄</th><th>尝试</th><th>状态</th><th>轮 / 工具</th><th>输入 / 缓存 / 输出</th><th>折叠</th><th>费用</th></tr>
+            </thead>
+            <tbody id="allSessionsBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">≡ 最近运行日志与状态快照</div>
+          <button class="btn btn-xs" onclick="loadActivity()">刷新活动流</button>
+        </div>
+        <div id="activityBox" class="code-pre" style="max-height:320px"></div>
+      </div>
+    </section>
+
+    <!-- VIEW 6: MODELS VERIFICATION & TOOLS SETTINGS -->
+    <section class="view" id="view-settings">
+      <div class="grid grid-2" style="margin-bottom:14px">
+        <!-- Card A: Online / Local Mode & Role Model Config -->
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">◈ 在线 / 离线模型角色配置</div>
+              <div class="card-sub" id="modelsCfgPath">配置默认在线/本地模型与并发，实时生效于 CLI 与 GUI</div>
+            </div>
+            <button class="btn btn-xs" onclick="loadModelsPanel()">↻ 刷新</button>
+          </div>
+          <div id="roleModelForm" style="display:flex;flex-direction:column;gap:10px"></div>
+        </div>
+
+        <!-- Card B: Live Online Model Verification Center -->
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">⚡ 在线模型连通性与对话验证</div>
+              <div class="card-sub">支持 Pi 凭据校验（auth check）与真实端到端对话响应延迟实测（ping）</div>
+            </div>
+          </div>
+          <div class="form-grid" style="grid-template-columns:1fr 1fr;margin-bottom:10px">
+            <div class="field">
+              <label>Provider</label>
+              <select id="vt_provider" class="select-dark"></select>
+            </div>
+            <div class="field">
+              <label>Model ID</label>
+              <input id="vt_model" class="input-dark mono" list="allModelsDatalist" placeholder="例如 deepseek-flash" />
+            </div>
+          </div>
+          <datalist id="allModelsDatalist"></datalist>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <button class="btn btn-sm" id="btnVerifyAuth">✓ 校验凭据 (auth check)</button>
+            <button class="btn btn-primary btn-sm" id="btnVerifyPing">⚡ 实测端到端对话响应</button>
+            <button class="btn btn-sm btn-ghost" id="btnApplyVerifiedToConsole">→ 填入 CLI 控制台</button>
+          </div>
+          <div id="verifyResultBox" class="code-pre" style="min-height:110px;max-height:220px;margin:0">选择 Provider / Model 后点击上方按钮验证在线模型配置...</div>
+        </div>
+      </div>
+
+      <div class="grid grid-2" style="margin-bottom:14px">
+        <!-- Card C: Configured Providers & Models Directory -->
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">▤ 已配置 Provider 与模型目录</div>
+            <span class="card-sub" id="provCountSub"></span>
+          </div>
+          <div id="providersTableBox"></div>
+        </div>
+
+        <!-- Card D: Add / Edit Provider + Auto-Discover -->
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">＋ 新增 / 更新在线或本地模型 Provider</div>
+              <div class="card-sub">写入 ~/.pi/agent/models.json 与 auth.json（API Key 仅写入不回显）</div>
+            </div>
+          </div>
+          <div class="form-grid" style="grid-template-columns:1fr 1fr;margin-bottom:8px">
+            <div class="field">
+              <label>Provider ID</label>
+              <input id="ap_provider" class="input-dark mono" placeholder="如 deepseek / openai / ollama" />
+            </div>
+            <div class="field">
+              <label>协议类型</label>
+              <select id="ap_api" class="select-dark">
+                <option value="openai-completions">openai-completions</option>
+                <option value="openai-responses">openai-responses</option>
+                <option value="anthropic-messages">anthropic-messages</option>
+                <option value="google-generative-ai">google-generative-ai</option>
+              </select>
+            </div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>Base URL</label>
+              <input id="ap_baseUrl" class="input-dark mono" placeholder="如 https://api.deepseek.com/v1" />
+            </div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>API Key（可选，留空保留原凭据）</label>
+              <input id="ap_apiKey" type="password" class="input-dark mono" placeholder="sk-..." />
+            </div>
+            <div class="field">
+              <label>Model ID</label>
+              <input id="ap_model" class="input-dark mono" placeholder="如 deepseek-flash / deepseek-chat" />
+            </div>
+            <div class="field">
+              <label>上下文窗口 (contextWindow)</label>
+              <input id="ap_ctx" type="number" class="input-dark mono" value="128000" />
+            </div>
+            <div class="field">
+              <label>最大输出 (maxTokens)</label>
+              <input id="ap_maxTok" type="number" class="input-dark mono" value="8192" />
+            </div>
+            <div class="field" style="justify-content:flex-end">
+              <label style="justify-content:flex-start;gap:12px;margin-top:16px">
+                <span><input type="checkbox" id="ap_reasoning" style="accent-color:var(--cyan)" /> 推理模型</span>
+                <span><input type="checkbox" id="ap_image" style="accent-color:var(--cyan)" /> 支持识图</span>
+              </label>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm" id="btnDiscoverModels">⌕ 自动拉取远端模型列表</button>
+            <button class="btn btn-primary btn-sm" id="btnSaveProvider">💾 保存 Provider 与模型</button>
+          </div>
+          <div id="discoverBox" style="margin-top:8px;font-size:11.5px;color:var(--text-2)"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">⚒ 本机取证工具与 LovelyCarve 路径配置</div>
+          <button class="btn btn-xs btn-primary" id="btnDetectTools">自动探测本机工具</button>
+        </div>
+        <div id="toolsBox" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- NEW TASK MODAL -->
+<div class="modal-bg" id="newTaskModal">
+  <div class="modal">
+    <div class="card-hd">
+      <div class="card-title">＋ 创建新取证任务</div>
+      <button class="btn btn-xs btn-ghost" onclick="closeModal('newTaskModal')">✕</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <div class="field">
+        <label>任务名称</label>
+        <input id="nt_name" class="input-dark" placeholder="例如 demo-case" />
+      </div>
+      <div class="field">
+        <label>检材目录绝对路径（只读挂载源）</label>
+        <input id="nt_material" class="input-dark mono" placeholder="例如 /path/to/evidence" />
+      </div>
+      <div class="field">
+        <label>题目文件路径（可选，与下方粘贴二选一）</label>
+        <input id="nt_qpath" class="input-dark mono" placeholder="例如 /path/to/questions.txt" />
+      </div>
+      <div class="field">
+        <label>或直接粘贴题目文本（Q1：... 格式）</label>
+        <textarea id="nt_qtext" rows="6" class="textarea-dark mono" placeholder="Q1：...&#10;Q2：..."></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+        <button class="btn" onclick="closeModal('newTaskModal')">取消</button>
+        <button class="btn btn-primary" id="btnCreateTaskConfirm">创建并初始化任务</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- AUTH LOGIN MODAL (only if server --token enabled) -->
+<div class="modal-bg" id="authModal">
+  <div class="modal" style="max-width:420px">
+    <div class="card-hd"><div class="card-title">🔒 需要访问 Token</div></div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <input id="authTokenInput" type="password" class="input-dark mono" placeholder="输入启动终端打印的访问 token" />
+      <button class="btn btn-primary" id="btnAuthLogin">登录</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+
+const STATE = {
+  task: "",
+  tasks: [],
+  data: null,
+  summary: null,
+  selectedQ: "",
+  qDetail: null,
+  qFilterStatus: "all",
+  qFilterBlock: "",
+  qSearch: "",
+  view: "overview",
+  detailTab: "receipts",
+  receiptRole: "solve",
+  pollTimer: null,
+  detailLoading: false,
+  expertsData: null,
+  selectedExpert: "",
+  modelsData: null,
+};
+
+const RT_STATE_ZH = {
+  running:"运行中", starting:"启动中", completed:"已完成",
+  cancelled:"已停止", failed:"失败", expired:"预算耗尽", partial:"部分完成", idle:"空闲", unknown:"状态异常"
+};
+
+function fmtTok(n){
+  n = Number(n || 0);
+  if(n >= 1e6) return (n/1e6).toFixed(2) + "M";
+  if(n >= 1e3) return (n/1e3).toFixed(1) + "k";
+  return String(n);
+}
+function fmtRmb(v){ return "¥" + Number(v || 0).toFixed(2); }
+function fmtDur(sec){
+  const s = Number(sec || 0);
+  if(!s || s <= 0) return "—";
+  if(s < 60) return s.toFixed(0) + "s";
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = Math.floor(s % 60);
+  if(h > 0) return `${h}h${String(m).padStart(2,"0")}m`;
+  return `${m}m${String(r).padStart(2,"0")}s`;
+}
+
+function toast(msg, type="ok"){
+  const el = document.createElement("div");
+  el.className = "toast " + (type === "err" ? "err" : "ok");
+  el.textContent = msg;
+  $("toastWrap").appendChild(el);
+  setTimeout(() => { el.style.opacity = "0"; setTimeout(() => el.remove(), 220); }, 3600);
+}
+
+async function api(path, opts){
+  const r = await fetch(path, opts);
+  if(r.status === 401){
+    $("authModal").classList.add("open");
+    throw new Error("未授权，请先输入访问 token");
+  }
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok || j.ok === false){
+    throw new Error(j.error || ("HTTP " + r.status));
+  }
+  return j;
+}
+
+async function postAction(action, extra={}){
+  return api("/api/action", {
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({action, task: STATE.task, ...extra}),
+  });
+}
+
+function statusClass(q){
+  const r = q.runtime_status || "";
+  if(r) return "st-" + r;
+  const s = q.status || "";
+  if(s === "已验证") return "st-verified";
+  if(s === "轻验证") return "st-verified_light";
+  if(s === "存在冲突") return "st-conflict";
+  if(s === "证据不足") return "st-insufficient";
+  if(s === "被阻塞") return "st-blocked";
+  if(s === "失败") return "st-failed";
+  if(s === "解题中") return "st-solving";
+  if(s === "验证中") return "st-verifying";
+  if(s === "未验证") return "st-drafted";
+  return "st-pending";
+}
+
+function tierBadge(tier){
+  const t = (tier === "L3" || tier === "L2" || tier === "L1" || tier === "L0") ? tier : "L0";
+  return `<span class="tier tier-${t}">${t}</span>`;
+}
+
+function switchView(v){
+  STATE.view = v;
+  document.querySelectorAll(".nav-item").forEach(n => n.classList.toggle("active", n.dataset.view === v));
+  document.querySelectorAll(".view").forEach(s => s.classList.toggle("active", s.id === "view-" + v));
+  if(v === "analyzer"){
+    renderQuestionList();
+    if(!STATE.selectedQ && STATE.data && STATE.data.questions.length){
+      selectQuestion(STATE.data.questions[0].id);
+    } else if(STATE.selectedQ){
+      loadQuestionDetail(STATE.selectedQ);
+    }
+  } else if(v === "experts"){
+    loadExpertsPanel();
+  } else if(v === "submit"){
+    loadSummary();
+  } else if(v === "sessions"){
+    renderAllSessions();
+    loadActivity();
+  } else if(v === "settings"){
+    loadModelsPanel();
+    loadToolsPanel();
+  } else if(v === "console"){
+    updateCliPreview();
+  }
+}
+
+document.querySelectorAll(".nav-item").forEach(el => {
+  el.addEventListener("click", () => switchView(el.dataset.view));
+});
+
+/* ========== LOAD TASKS & STATE ========== */
+async function init(){
+  try{
+    const t = await api("/api/tasks");
+    STATE.tasks = t.tasks || [];
+    const params = new URLSearchParams(location.search);
+    const wanted = params.get("task") || t.pinned_default || t.default || STATE.tasks[0] || "";
+    STATE.task = STATE.tasks.includes(wanted) ? wanted : (STATE.tasks[0] || "");
+    renderTaskSelect();
+    if(STATE.task) await refreshState();
+    startPolling();
+  }catch(e){
+    toast(e.message, "err");
+  }
+}
+
+function renderTaskSelect(){
+  const sel = $("taskSelect");
+  sel.innerHTML = STATE.tasks.map(n => `<option value="${esc(n)}" ${n===STATE.task?"selected":""}>${esc(n)}</option>`).join("");
+}
+
+$("taskSelect").addEventListener("change", async e => {
+  STATE.task = e.target.value;
+  STATE.selectedQ = "";
+  STATE.qDetail = null;
+  await refreshState();
+});
+
+async function refreshState(){
+  if(!STATE.task) return;
+  try{
+    const d = await api("/api/state?task=" + encodeURIComponent(STATE.task));
+    STATE.data = d;
+    renderTopbar();
+    renderOverview();
+    syncBlockSelects();
+    if(STATE.view === "analyzer"){
+      renderQuestionList();
+      if(STATE.selectedQ) loadQuestionDetail(STATE.selectedQ, true);
+    } else if(STATE.view === "experts"){
+      loadExpertsPanel(true);
+    } else if(STATE.view === "sessions"){
+      renderAllSessions();
+    } else if(STATE.view === "submit"){
+      loadSummary();
+    }
+  }catch(e){
+    toast("刷新失败：" + e.message, "err");
+  }
+}
+
+function startPolling(){
+  if(STATE.pollTimer) clearInterval(STATE.pollTimer);
+  STATE.pollTimer = setInterval(() => {
+    if($("chkAutoPoll").checked && STATE.task) refreshState();
+  }, 2500);
+}
+
+/* ========== RENDER TOPBAR & SIDEBAR ========== */
+function renderTopbar(){
+  const d = STATE.data; if(!d) return;
+  const rt = d.runtime || {};
+  const ov = d.overview || {};
+  const st = rt.state || "idle";
+  const running = (st === "running" || st === "starting");
+  $("topDot").className = "dot " + st;
+  $("topState").textContent = RT_STATE_ZH[st] || st;
+  $("chipDone").textContent = `${ov.done||0}/${ov.total||0}`;
+  $("chipL3").textContent = ov.verified || 0;
+  $("chipL2").textContent = ov.verified_light || 0;
+  $("chipTime").textContent = fmtDur(ov.elapsed_s || 0);
+  $("chipTok").textContent = fmtTok(ov.tokens_total || 0);
+  $("chipRmb").textContent = fmtRmb(ov.est_rmb || 0);
+  const harvestOn = Boolean(ov.harvest_active);
+  $("btnTopHarvest").style.display = running ? "" : "none";
+  $("btnTopHarvest").textContent = harvestOn ? "⚡ 收尾保底中 (点击取消)" : "⚡ 立即收尾";
+  $("btnTopHarvest").style.background = harvestOn ? "rgba(245,158,11,.22)" : "";
+  if($("btnConsoleHarvest")){
+    $("btnConsoleHarvest").textContent = harvestOn ? "⚡ 收尾保底中 (点击取消)" : "⚡ 立即收尾（保底出答案）";
+    $("btnConsoleHarvest").style.background = harvestOn ? "rgba(245,158,11,.22)" : "";
+  }
+  $("btnTopStart").style.display = running ? "none" : "";
+  $("btnTopStop").style.display = running ? "" : "none";
+  $("btnTopStart").disabled = Boolean(d.write_blocked);
+
+  const pct = ov.total ? Math.round(((ov.verified + ov.verified_light) / ov.total) * 100) : 0;
+  $("navPct").textContent = pct + "%";
+  $("navQs").textContent = ov.total || 0;
+  $("navVer").textContent = (ov.verified || 0) + (ov.verified_light ? "+" + ov.verified_light : "");
+  $("navAct").textContent = ov.active || 0;
+
+  const pol = (d.manifest && d.manifest.session_policy) || {};
+  $("sbMode").textContent = pol.mode || (rt.metrics && rt.metrics.mode) || "rpc";
+  $("sbSched").textContent = pol.resolved_schedule || pol.schedule_policy || "auto";
+  $("sbVerify").textContent = pol.verify_mode || "directed";
+  $("sbBlock").textContent = pol.block_sessions === false ? "关闭" : (pol.block_sessions ? `开启(≤${pol.block_max_questions||6})` : "默认");
+  $("sbRun").textContent = (rt.run_id || "—").slice(0, 12);
+  $("sbMat").textContent = (d.material_root || "—").split(/[\\/]/).filter(Boolean).pop() || "—";
+  $("sbMat").title = d.material_root || "";
+}
+
+/* ========== RENDER OVERVIEW DASHBOARD ========== */
+function renderOverview(){
+  const d = STATE.data; if(!d) return;
+  const rt = d.runtime || {};
+  const ov = d.overview || {};
+  const m = rt.metrics || {};
+  const pol = (d.manifest && d.manifest.session_policy) || {};
+  const total = Math.max(1, ov.total || 1);
+
+  const stg = ov.stage_timing || {};
+  $("ovTaskTitle").innerHTML = `${esc(d.task)} <span class="pill ${rt.state==='running'?'st-solving':(rt.state==='completed'?'st-verified':'st-pending')}">${esc(RT_STATE_ZH[rt.state||'idle']||rt.state||'空闲')}</span>` +
+    (ov.harvest_active ? ' <span class="pill st-verified_light">⚡ 立即收尾保底中（完成后自动恢复 Verify）</span>' : '') +
+    (d.legacy ? ' <span class="pill st-blocked">旧任务只读</span>' : '');
+  $("ovTaskSub").textContent = `检材：${d.material_root || "未配置"} · Run: ${rt.run_id || "未运行"} · 已耗时: ${fmtDur(ov.elapsed_s)} · 模式: ${pol.mode || "rpc"} · 调度: ${pol.resolved_schedule || pol.schedule_policy || "auto"} · 验证: ${pol.verify_mode || "directed"}`;
+
+  // Stacked completion bar
+  const segs = [
+    ["seg-l3", ov.verified || 0, "L3 已验证", "#10b981"],
+    ["seg-l2", ov.verified_light || 0, "L2 轻验证", "#f59e0b"],
+    ["seg-active", ov.active || 0, "求解/验证中", "#38bdf8"],
+    ["seg-conflict", (ov.conflict || 0) + (ov.failed || 0), "冲突/失败", "#f43f5e"],
+    ["seg-insuff", ov.insufficient || 0, "证据不足", "#64748b"],
+    ["seg-blocked", ov.blocked || 0, "被阻塞", "#ea580c"],
+  ];
+  $("stackBar").innerHTML = segs.map(([cls, cnt, lbl]) =>
+    cnt > 0 ? `<div class="stack-seg ${cls}" style="width:${(cnt/total*100).toFixed(2)}%" title="${lbl}: ${cnt} (${(cnt/total*100).toFixed(1)}%)"></div>` : ""
+  ).join("");
+  const pend = Math.max(0, (ov.total||0) - segs.reduce((a,b)=>a+b[1], 0));
+  $("stackLegend").innerHTML = [...segs, ["", pend, "待处理", "#1e293b"]].map(([, cnt, lbl, col]) =>
+    `<span class="legend-item"><span class="legend-dot" style="background:${col}"></span>${lbl} <b class="mono" style="color:var(--text)">${cnt}</b> (${(cnt/total*100).toFixed(1)}%)</span>`
+  ).join("");
+
+  // 6 KPI Cards
+  const verRate = ov.total ? ((ov.verified / ov.total)*100).toFixed(1) : "0.0";
+  const combRate = ov.total ? (((ov.verified + ov.verified_light) / ov.total)*100).toFixed(1) : "0.0";
+  const avgTok = ov.done ? fmtTok(Math.round((ov.tokens_total||0) / ov.done)) : "—";
+  $("kpiGrid").innerHTML = `
+    <div class="kpi-card">
+      <div class="kpi-label"><span>整体完成度</span><span class="mono">${ov.done}/${ov.total}</span></div>
+      <div class="kpi-val" style="color:var(--text)">${ov.total ? ((ov.done/ov.total)*100).toFixed(1) : "0.0"}%</div>
+      <div class="kpi-sub"><span>已作答 ${ov.answered}</span><span>活跃 ${ov.active}</span><span>待处理 ${ov.pending}</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>独立验证 L3</span><span class="tier tier-L3">L3</span></div>
+      <div class="kpi-val" style="color:var(--l3)">${ov.verified} <span style="font-size:13px;font-weight:500">(${verRate}%)</span></div>
+      <div class="kpi-sub"><span>严格双盲独立复算一致</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>轻验证 L2</span><span class="tier tier-L2">L2</span></div>
+      <div class="kpi-val" style="color:var(--l2)">${ov.verified_light} <span style="font-size:13px;font-weight:500">合计 ${combRate}%</span></div>
+      <div class="kpi-sub"><span>空闲回炉冲刺 L3 · 保底不降级</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Token 与费用</span><span class="mono" style="color:var(--cyan)">${fmtRmb(ov.est_rmb)}</span></div>
+      <div class="kpi-val" style="color:var(--cyan)">${fmtTok(ov.tokens_total)}</div>
+      <div class="kpi-sub"><span>缓存命中 ${ov.cache_hit_pct}%</span><span>均耗 ${avgTok}/题</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>上下文折叠 / 回炉</span><span class="mono">429: ${ov.rate_limited}</span></div>
+      <div class="kpi-val" style="color:var(--indigo)">${ov.compactions} <span style="font-size:13px;color:var(--text-2)">/ ${ov.reopens} 回炉</span></div>
+      <div class="kpi-sub"><span>调用 ${ov.model_calls}</span><span>工具 ${ov.tool_calls}</span><span>P50 ${ov.model_p50_s ? Number(ov.model_p50_s).toFixed(2)+'s' : '—'}</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>解题耗时与阶段</span><span class="mono">首答 ${fmtDur(stg.first_candidate_s)}</span></div>
+      <div class="kpi-val" style="color:var(--purple)">${fmtDur(ov.elapsed_s)} <span style="font-size:12px;color:var(--text-2)">墙钟</span></div>
+      <div class="kpi-sub"><span>解 ${fmtDur(stg.solve_worker_s)}</span><span>验 ${fmtDur(stg.verify_worker_s)}</span><span>冻结 ${fmtDur(stg.replay_s)}</span></div>
+    </div>
+  `;
+
+  // Per-block table
+  const blocks = d.blocks || [];
+  $("blkCountSub").textContent = `共 ${blocks.length} 个板块`;
+  $("blockTableBody").innerHTML = blocks.map(b => {
+    const bt = Math.max(1, b.total || 1);
+    const p3 = (b.verified / bt * 100).toFixed(1);
+    const p2 = ((b.verified_light || 0) / bt * 100).toFixed(1);
+    return `<tr>
+      <td>
+        <div style="display:flex;align-items:center;gap:6px">
+          <span class="q-blk">${esc(b.id)}</span>
+          <span style="font-weight:500;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(b.title||'')}">${esc(b.title||b.id)}</span>
+        </div>
+        <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:2px">${esc(b.expert||"auto")} · ${b.total} 题</div>
+      </td>
+      <td style="min-width:130px">
+        <div class="mono" style="font-size:11.5px;margin-bottom:4px"><b style="color:var(--l3)">${b.verified}</b>${b.verified_light?`+<b style="color:var(--l2)">${b.verified_light}</b>`:""}/${b.total} (${((b.verified+(b.verified_light||0))/bt*100).toFixed(0)}%)</div>
+        <div class="stack-bar" style="height:6px">
+          <div class="stack-seg seg-l3" style="width:${p3}%"></div>
+          <div class="stack-seg seg-l2" style="width:${p2}%"></div>
+        </div>
+      </td>
+      <td class="mono" style="font-size:11px;color:var(--text-2)">
+        ${b.active?`<span style="color:var(--cyan)">活${b.active}</span> `:""}
+        ${b.conflict?`<span style="color:var(--l0)">冲${b.conflict}</span> `:""}
+        ${b.insufficient?`<span>缺${b.insufficient}</span> `:""}
+        ${b.blocked?`<span style="color:var(--orange)">阻${b.blocked}</span>`:""}
+        ${(!b.active&&!b.conflict&&!b.insufficient&&!b.blocked)?"—":""}
+      </td>
+      <td class="mono" style="font-size:11.5px">${fmtDur(b.elapsed_s||0)}<div style="font-size:10px;color:var(--muted)">解${fmtDur(b.solve_s||0)} 验${fmtDur(b.verify_s||0)}</div></td>
+      <td class="mono" style="font-size:11.5px">${fmtTok(b.tokens_total||0)}<div style="font-size:10.5px;color:var(--muted)">缓存 ${b.cache_hit_pct||0}% · 折${b.compactions||0}</div></td>
+      <td class="mono" style="font-size:11.5px">${fmtRmb(b.est_rmb||0)}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <button class="btn btn-xs" onclick="jumpToBlock('${esc(b.id)}')">分析</button>
+        ${!b.virtual ? `<button class="btn btn-xs btn-primary" ${d.write_blocked?"disabled":""} onclick="runBlockAction('${esc(b.id)}')">▶ 跑板块</button>` : ""}
+      </td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="7" class="empty-state">暂无板块数据</td></tr>`;
+
+  // Active & recent sessions
+  const sess = (rt.sessions || []).slice().sort((a,b) => (b.active?1:0)-(a.active?1:0) || (b.last_active_at||0)-(a.last_active_at||0));
+  const actCount = sess.filter(s => s.active).length;
+  $("workerSub").textContent = `活跃 ${actCount} / 总计 ${sess.length}`;
+  $("ovWorkerBody").innerHTML = sess.slice(0, 14).map(s => `
+    <tr style="cursor:pointer" onclick="openQ('${esc(s.qid)}')">
+      <td class="mono" style="font-weight:700;color:#fff">${esc(s.qid)}</td>
+      <td><span class="pill ${s.role==='verify'?'st-drafted':'st-solving'}">${esc(s.role)}</span></td>
+      <td class="mono" style="font-size:11px">${esc(s.expert_id||"")}${s.block_id?` <span style="color:var(--cyan)">[${esc(s.block_id)}]</span>`:""}</td>
+      <td><span class="pill ${s.active?'st-solving':'st-pending'}">${esc(s.active?'active':(s.state||'idle'))}</span></td>
+      <td class="mono">${s.model_turns||0} / ${s.tool_calls||0}</td>
+      <td class="mono">${fmtTok(s.total_tokens||0)} <span style="color:var(--muted)">· 折${s.compactions||0}</span></td>
+    </tr>
+  `).join("") || `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px">尚无运行会话</td></tr>`;
+
+  // Mounts & Format Gaps
+  const mounts = rt.mounts || {};
+  const gaps = rt.format_gaps || [];
+  const mKeys = Object.keys(mounts);
+  $("mountSub").textContent = `${mKeys.length} 个镜像源 · ${gaps.length} 项格式缺口`;
+  if(!mKeys.length && !gaps.length){
+    $("mountBox").innerHTML = `<span style="color:var(--muted)">暂无镜像挂载或格式缺口记录</span>`;
+  } else {
+    let html = mKeys.map(k => {
+      const mi = mounts[k] || {};
+      const ok = mi.mode === "dokan";
+      return `<div style="display:flex;align-items:center;justify-content:space-between;padding:5px 8px;background:#0b101b;border:1px solid var(--border);border-radius:6px;margin-bottom:5px">
+        <span class="mono" style="color:#fff">${esc(k)}</span>
+        <span><span class="pill ${ok?'st-verified':'st-drafted'}">${esc(mi.mode||'unknown')}</span> <span class="mono" style="color:var(--muted);margin-left:6px">roots: ${mi.mounted_roots||0}</span></span>
+      </div>`;
+    }).join("");
+    if(gaps.length){
+      html += `<div style="margin-top:6px;color:var(--l2)">格式缺口：${gaps.slice(0,4).map(g => `<span class="mono">${esc(g.format||g.artifact_kind||JSON.stringify(g).slice(0,30))}</span>`).join("、")}</div>`;
+    }
+    $("mountBox").innerHTML = html;
+  }
+}
+
+function syncBlockSelects(){
+  const blocks = (STATE.data && STATE.data.blocks) || [];
+  const curQ = $("qBlockFilter").value;
+  $("qBlockFilter").innerHTML = `<option value="">全部板块</option>` +
+    blocks.map(b => `<option value="${esc(b.id)}" ${b.id===curQ?"selected":""}>${esc(b.id)} (${b.total})</option>`).join("");
+  const curC = $("cfg_block").value;
+  $("cfg_block").innerHTML = `<option value="">全部板块</option>` +
+    blocks.filter(b => !b.virtual).map(b => `<option value="${esc(b.id)}" ${b.id===curC?"selected":""}>${esc(b.id)} · ${esc((b.title||"").slice(0,18))}</option>`).join("");
+}
+
+function jumpToBlock(bid){
+  STATE.qFilterBlock = bid;
+  $("qBlockFilter").value = bid;
+  STATE.qFilterStatus = "all";
+  document.querySelectorAll("#qStatusPills .fpill").forEach(p => p.classList.toggle("active", p.dataset.st === "all"));
+  switchView("analyzer");
+}
+
+function openQ(qid){
+  switchView("analyzer");
+  selectQuestion(qid);
+}
+
+/* ========== VIEW 2: QUESTION ANALYZER ========== */
+document.querySelectorAll("#qStatusPills .fpill").forEach(p => {
+  p.addEventListener("click", () => {
+    STATE.qFilterStatus = p.dataset.st;
+    document.querySelectorAll("#qStatusPills .fpill").forEach(x => x.classList.toggle("active", x === p));
+    renderQuestionList();
+  });
+});
+$("qBlockFilter").addEventListener("change", e => { STATE.qFilterBlock = e.target.value; renderQuestionList(); });
+$("qSearch").addEventListener("input", e => { STATE.qSearch = e.target.value.trim().toLowerCase(); renderQuestionList(); });
+
+function filteredQuestions(){
+  const qs = (STATE.data && STATE.data.questions) || [];
+  return qs.filter(q => {
+    if(STATE.qFilterBlock && q.block !== STATE.qFilterBlock) return false;
+    const rs = q.runtime_status || "";
+    const fs = STATE.qFilterStatus;
+    if(fs === "active" && !["solving","verifying"].includes(rs)) return false;
+    else if(fs === "verified" && q.status !== "已验证") return false;
+    else if(fs === "verified_light" && q.status !== "轻验证") return false;
+    else if(fs === "conflict" && q.status !== "存在冲突" && q.status !== "失败") return false;
+    else if(fs === "insufficient" && q.status !== "证据不足") return false;
+    else if(fs === "blocked" && q.status !== "被阻塞") return false;
+    else if(fs === "pending" && rs !== "" && rs !== "pending") return false;
+    if(STATE.qSearch){
+      const hay = `${q.id} ${q.block} ${q.question} ${q.answer} ${q.reason} ${q.expert}`.toLowerCase();
+      if(!hay.includes(STATE.qSearch)) return false;
+    }
+    return true;
+  });
+}
+
+function renderQuestionList(){
+  const list = filteredQuestions();
+  $("qList").innerHTML = list.map(q => {
+    const pct = q.confidence_pct != null ? `${q.confidence_pct}%` : "";
+    return `<div class="q-row ${q.id===STATE.selectedQ?'active':''}" onclick="selectQuestion('${esc(q.id)}')">
+      <div class="q-row-top">
+        <span class="q-id">${esc(q.id)}</span>
+        ${q.block?`<span class="q-blk">${esc(q.block)}</span>`:""}
+        <span class="pill ${statusClass(q)}" style="margin-left:auto">${esc(q.status)}</span>
+        ${tierBadge(q.tier || q.level)}
+      </div>
+      <div class="q-ans" title="${esc(q.answer||q.question||'')}">${q.answer ? `<span style="color:var(--cyan)">答：</span>${esc(q.answer)}` : `<span style="color:var(--muted)">${esc(q.question||"暂无答案")}</span>`}</div>
+      <div class="q-meta">
+        <span>${esc(q.expert||"auto")}${pct?` · <b>${pct}</b>`:""}</span>
+        <span class="mono">${fmtDur(q.elapsed_s||0)} · ${fmtTok(q.tokens_total||0)} · ${q.model_turns||q.turn||0}轮</span>
+      </div>
+    </div>`;
+  }).join("") || `<div class="empty-state">当前筛选条件下无题目</div>`;
+}
+
+function selectQuestion(qid){
+  STATE.selectedQ = qid;
+  renderQuestionList();
+  loadQuestionDetail(qid);
+}
+
+async function loadQuestionDetail(qid, silent=false){
+  if(!STATE.task || !qid) return;
+  if(!silent) $("qDetailPane").innerHTML = `<div class="empty-state">正在加载 ${esc(qid)} 的深度取证分析数据...</div>`;
+  try{
+    const det = await api(`/api/question_detail?task=${encodeURIComponent(STATE.task)}&q=${encodeURIComponent(qid)}`);
+    if(STATE.selectedQ !== qid) return;
+    STATE.qDetail = det;
+    renderQuestionDetail(det);
+  }catch(e){
+    if(!silent) $("qDetailPane").innerHTML = `<div class="empty-state" style="color:var(--l0)">加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderQuestionDetail(det){
+  const rr = det.runtime_row || {};
+  const dec = det.decision || {};
+  const solve = det.solve || {};
+  const verify = det.verify || {};
+  const tok = det.tokens || {};
+  const tier = dec.tier || det.answer_fm?.tier || "L0";
+  const pct = dec.confidence_pct != null ? Number(dec.confidence_pct) : (tier==="L3"?95:tier==="L2"?80:tier==="L1"?50:0);
+  const barCol = tier==="L3"?"var(--l3)":tier==="L2"?"var(--l2)":tier==="L1"?"var(--l1)":"var(--l0)";
+  const blockedWrite = Boolean(STATE.data && STATE.data.write_blocked);
+  const stLabel = det.answer_fm?.status || rr.status || "未作答";
+  const stCls = statusClass({runtime_status: rr.status, status: stLabel});
+
+  const solveRcpts = (det.receipts && det.receipts.solve) || [];
+  const verifyRcpts = (det.receipts && det.receipts.verify) || [];
+  const activeRole = STATE.receiptRole === "verify" ? "verify" : "solve";
+  const shownRcpts = activeRole === "verify" ? verifyRcpts : solveRcpts;
+  const citedSet = new Set((activeRole === "verify" ? verify.evidence : solve.evidence) || []);
+  const hist = rr.reopen_history || [];
+
+  const receiptsHtml = shownRcpts.map(c => {
+    const isCited = citedSet.has(c.call_id);
+    const okCls = c.status === "ok" ? "st-verified" : (c.status === "error" ? "st-conflict" : "st-pending");
+    return `<div class="receipt-card ${isCited?'cited':''}">
+      <div class="receipt-hd" onclick="this.parentElement.classList.toggle('open')">
+        <span class="mono" style="color:var(--muted);min-width:26px">#${c.index}</span>
+        <span class="mono" style="font-weight:700;color:var(--cyan)">${esc(c.tool)}</span>
+        <span class="pill ${okCls}">${esc(c.status)}</span>
+        ${isCited ? `<span class="pill st-verified">★ 已引用证据</span>` : ""}
+        <span class="mono" style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${esc(c.content_source || c.media_id || c.locator)}</span>
+        <span class="mono" style="font-size:10.5px;color:var(--muted)">${esc(c.call_id.slice(0,8))}</span>
+      </div>
+      <div class="receipt-body">
+        <div style="color:var(--text-2);margin-bottom:4px">Call ID: <code style="color:#fff">${esc(c.call_id)}</code> · Locator: <code>${esc(c.locator||'-')}</code> · SHA: <code>${esc(c.sha256||'-')}</code></div>
+        <div style="font-size:11px;color:var(--muted)">调用参数 (args)：</div>
+        <pre class="code-pre">${esc(c.args || "{}")}</pre>
+        <div style="font-size:11px;color:var(--muted)">回执摘要 (summary)：</div>
+        <pre class="code-pre">${esc(c.summary || "(空)")}</pre>
+      </div>
+    </div>`;
+  }).join("") || `<div class="empty-state" style="padding:22px">该角色暂无工具回执记录</div>`;
+
+  const sessionsHtml = (det.sessions || []).map(s => `
+    <tr>
+      <td><span class="pill ${s.role==='verify'?'st-drafted':'st-solving'}">${esc(s.role)}</span></td>
+      <td class="mono">${esc(s.expert_id||"")}${s.block_id?` <span style="color:var(--cyan)">[${esc(s.block_id)}]</span>`:""}</td>
+      <td class="mono">#${s.attempt||0}</td>
+      <td><span class="pill ${s.active?'st-solving':'st-pending'}">${esc(s.state||'')}</span> <span style="font-size:11px;color:var(--muted)">${esc(s.state_reason||'')}</span></td>
+      <td class="mono">${fmtDur(s.elapsed_s||0)}</td>
+      <td class="mono">${s.model_turns||0} / ${s.tool_calls||0}</td>
+      <td class="mono">${fmtTok(s.total_tokens||0)} (折${s.compactions||0})</td>
+    </tr>
+  `).join("") || `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:12px">无会话记录</td></tr>`;
+
+  const histHtml = hist.length ? `<div class="card" style="padding:10px 12px;border-color:rgba(245,158,11,.35)">
+    <div class="card-title" style="font-size:12px;margin-bottom:6px">↻ 回炉历史（共 ${hist.length} 次）</div>
+    ${hist.map(h => `<div class="mono" style="font-size:11.5px;color:var(--text-2);padding:3px 0;border-bottom:1px dashed var(--border)">
+      第 ${h.attempt} 次回炉 · 原状态 <b>${esc(h.status)}</b> (${esc(h.reason||'-')}) · solve=${esc(h.solve_answer||'-')} / verify=${esc(h.verify_answer||'-')}
+      ${h.rollback_to_light ? `<span class="pill st-verified_light" style="margin-left:6px">已触发 L2 保底回滚 (${esc(h.rollback_to_light)})</span>` : ""}
+      ${h.restored_solve_backup ? `<span class="pill st-drafted" style="margin-left:6px">已保留上轮候选答案 (${esc(h.restored_solve_backup)})</span>` : ""}
+    </div>`).join("")}
+  </div>` : "";
+  const qTime = det.timing || {};
+
+  $("qDetailPane").innerHTML = `
+    <div class="q-header">
+      <div>
+        <div class="q-title-big">
+          <span class="mono">${esc(det.id)}</span>
+          ${det.block && det.block.id ? `<span class="q-blk">${esc(det.block.id)} · ${esc(det.block.title||"")}</span>` : ""}
+          <span class="pill ${stCls}">${esc(stLabel)}</span>
+          ${tierBadge(tier)}
+          <span class="chip">专家 <b>${esc(det.expert || "auto")}</b></span>
+        </div>
+        <div style="margin-top:8px;display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+          <div class="conf-gauge">
+            <span style="font-size:11.5px;color:var(--text-2)">程序可信度</span>
+            <div class="conf-track"><div class="conf-fill" style="width:${pct}%;background:${barCol}"></div></div>
+            <b class="mono" style="color:${barCol}">${dec.confidence_pct != null ? pct + "%" : "—"}</b>
+          </div>
+          <span class="mono" style="font-size:11.5px;color:var(--text-2)">⏱ <b style="color:var(--purple)">${fmtDur(qTime.total_s||0)}</b> (解 ${fmtDur(qTime.solve_s||0)} + 验 ${fmtDur(qTime.verify_s||0)})</span>
+          <span class="mono" style="font-size:11.5px;color:var(--text-2)">Token: <b style="color:var(--cyan)">${fmtTok(tok.total||0)}</b> (缓存 ${tok.cache_hit_pct||0}% · ${fmtRmb(tok.est_rmb||0)})</span>
+          <span class="mono" style="font-size:11.5px;color:var(--text-2)">轮次: <b>${tok.model_turns||rr.turn||0}</b> · 工具: <b>${tok.tool_calls||0}</b> · 折叠: <b>${tok.compactions||0}</b> · 成本: <b>${Number(rr.cost||0).toFixed(1)}</b></span>
+        </div>
+      </div>
+      <div class="top-group">
+        <button class="btn btn-sm" ${blockedWrite?"disabled":""} onclick="runQAction('solve_q','${esc(det.id)}')">单题求解</button>
+        <button class="btn btn-sm" ${blockedWrite?"disabled":""} onclick="runQAction('verify_q','${esc(det.id)}')">单题盲验</button>
+        <button class="btn btn-primary btn-sm" ${blockedWrite?"disabled":""} onclick="runFullQ('${esc(det.id)}')">↻ 完整重跑</button>
+        ${(solve.answer || det.answer_fm?.answer) ? `<button class="btn btn-sm" onclick="copyText(${JSON.stringify(String(solve.answer||det.answer_fm?.answer||''))})">⧉ 复制答案</button>` : ""}
+      </div>
+    </div>
+
+    <div class="card" style="padding:12px 14px">
+      <div class="card-title" style="font-size:12px;color:var(--cyan);margin-bottom:6px">原题题干</div>
+      <div style="white-space:pre-wrap;color:var(--text);font-size:13px;line-height:1.6">${esc(det.question_text || "(无题干)")}</div>
+    </div>
+
+    <div class="compare-grid">
+      <div class="ans-box">
+        <div class="card-hd" style="margin-bottom:4px"><span class="card-title" style="font-size:12px">Solve 独立求解</span><span class="mono" style="font-size:11px;color:var(--text-2)">conf: ${solve.confidence ?? "—"}</span></div>
+        <div class="ans-val">${esc(solve.answer ?? det.answer_fm?.answer ?? "—")}</div>
+        <div style="font-size:11.5px;color:var(--text-2)">${esc(solve.reason || "尚无求解说明")}</div>
+        ${(solve.alternatives && solve.alternatives.length) ? `<div style="font-size:11px;color:var(--l2)">alternatives: ${esc(JSON.stringify(solve.alternatives))}</div>` : ""}
+      </div>
+      <div class="ans-box">
+        <div class="card-hd" style="margin-bottom:4px"><span class="card-title" style="font-size:12px">Verify 独立复算</span><span class="mono" style="font-size:11px;color:var(--text-2)">conf: ${verify.confidence ?? "—"}</span></div>
+        <div class="ans-val">${esc(verify.answer ?? "—")}</div>
+        <div style="font-size:11.5px;color:var(--text-2)">${esc(verify.reason || "尚未完成独立复算")}</div>
+        ${(verify.alternatives && verify.alternatives.length) ? `<div style="font-size:11px;color:var(--l2)">alternatives: ${esc(JSON.stringify(verify.alternatives))}</div>` : ""}
+      </div>
+      <div class="ans-box" style="border-color:${tier==='L3'?'rgba(16,185,129,.45)':tier==='L2'?'rgba(245,158,11,.45)':'var(--border)'}">
+        <div class="card-hd" style="margin-bottom:4px"><span class="card-title" style="font-size:12px">程序裁决结论</span>${tierBadge(tier)}</div>
+        <div style="font-size:13px;font-weight:600;color:#fff">${esc(stLabel)} ${dec.confidence_pct!=null?`(${dec.confidence_pct}%)`:""}</div>
+        <div style="font-size:11.5px;color:var(--text-2)">${esc(dec.reason || rr.reason || "等待执行")}</div>
+        <div class="mono" style="font-size:11px;color:var(--muted)">来源数: ${dec.source_count ?? "—"} · 回炉: ${rr.reopen_count || 0}</div>
+      </div>
+    </div>
+
+    ${histHtml}
+
+    <div class="card">
+      <div class="tabs">
+        <button class="tab-btn ${STATE.detailTab==='receipts'?'active':''}" onclick="setDetailTab('receipts')">工具回执时间线 (Solve ${solveRcpts.length} / Verify ${verifyRcpts.length})</button>
+        <button class="tab-btn ${STATE.detailTab==='sessions'?'active':''}" onclick="setDetailTab('sessions')">会话谱系 (${(det.sessions||[]).length})</button>
+        <button class="tab-btn ${STATE.detailTab==='notes'?'active':''}" onclick="setDetailTab('notes')">笔记与文件</button>
+      </div>
+      ${STATE.detailTab === "receipts" ? `
+        <div style="display:flex;gap:6px;margin-bottom:10px">
+          <button class="btn btn-xs ${activeRole==='solve'?'btn-primary':''}" onclick="setReceiptRole('solve')">Solve 回执 (${solveRcpts.length})</button>
+          <button class="btn btn-xs ${activeRole==='verify'?'btn-primary':''}" onclick="setReceiptRole('verify')">Verify 回执 (${verifyRcpts.length})</button>
+          <span class="card-sub" style="margin-left:auto">点击单条回执展开 args 与完整 summary；绿色左边框代表被最终答案引用</span>
+        </div>
+        ${receiptsHtml}
+      ` : STATE.detailTab === "sessions" ? `
+        <div class="table-wrap"><table>
+          <thead><tr><th>角色</th><th>专家 / 板块句柄</th><th>尝试</th><th>状态</th><th>耗时</th><th>轮/工具</th><th>Token / 折叠</th></tr></thead>
+          <tbody>${sessionsHtml}</tbody>
+        </table></div>
+      ` : `
+        <div style="font-size:12px;color:var(--text-2);margin-bottom:6px">解题笔记 / Findings：</div>
+        <pre class="code-pre">${esc(det.notes || det.findings || "(暂无额外笔记)")}</pre>
+      `}
+    </div>
+  `;
+}
+
+function setDetailTab(t){ STATE.detailTab = t; if(STATE.qDetail) renderQuestionDetail(STATE.qDetail); }
+function setReceiptRole(r){ STATE.receiptRole = r; if(STATE.qDetail) renderQuestionDetail(STATE.qDetail); }
+
+/* ========== VIEW 3: CLI PARITY CONSOLE ========== */
+const CLI_INPUT_IDS = [
+  "cfg_mode","cfg_workers","cfg_timeout","cfg_retries","cfg_provider","cfg_model",
+  "cfg_block","cfg_questions","cfg_rerun","cfg_session_mode","cfg_schedule_policy",
+  "cfg_verify_mode","cfg_reopen_limit","cfg_block_max_questions","cfg_idle_seconds",
+  "cfg_block_sessions","cfg_reopen_l2","cfg_question_window","cfg_model_slots","cfg_tool_slots",
+  "cfg_disk_slots","cfg_session_slots","cfg_verify_slots","cfg_pi_max_live",
+  "cfg_reserve_mb","cfg_context_window","cfg_compact_tokens","cfg_compact_turns",
+  "cfg_budget_duration","cfg_cost_budget","cfg_max_calls",
+  "cfg_max_question_tokens","cfg_reopen_budget_scale"
+];
+
+function collectCliPayload(){
+  const num = id => { const v = $(id).value.trim(); return v === "" ? undefined : Number(v); };
+  const str = id => $(id).value.trim();
+  const body = {
+    mode: str("cfg_mode") || "all",
+    workers: num("cfg_workers") || 10,
+    timeout: num("cfg_timeout") || 180,
+    retries: num("cfg_retries"),
+    session_mode: str("cfg_session_mode") || "rpc",
+    schedule_policy: str("cfg_schedule_policy") || "auto",
+    verify_mode: str("cfg_verify_mode") || "directed",
+    block_sessions: $("cfg_block_sessions").checked,
+    reopen_l2: $("cfg_reopen_l2").checked,
+    block_max_questions: num("cfg_block_max_questions"),
+    reopen_limit: num("cfg_reopen_limit"),
+    idle_seconds: num("cfg_idle_seconds"),
+    question_window: num("cfg_question_window"),
+    model_slots: num("cfg_model_slots"),
+    tool_slots: num("cfg_tool_slots"),
+    disk_slots: num("cfg_disk_slots"),
+    session_slots: num("cfg_session_slots"),
+    verify_slots: num("cfg_verify_slots"),
+    pi_max_live: num("cfg_pi_max_live"),
+    reserve_mb: num("cfg_reserve_mb"),
+    context_window: num("cfg_context_window"),
+    compact_tokens: num("cfg_compact_tokens"),
+    compact_turns: num("cfg_compact_turns"),
+    budget_duration: num("cfg_budget_duration"),
+    cost_budget: num("cfg_cost_budget"),
+    max_calls: num("cfg_max_calls"),
+    max_question_tokens: num("cfg_max_question_tokens"),
+    reopen_budget_scale: num("cfg_reopen_budget_scale"),
+    rerun: $("cfg_rerun").checked,
+  };
+  if(str("cfg_provider")) body.provider = str("cfg_provider");
+  if(str("cfg_model")) body.model = str("cfg_model");
+  if(str("cfg_block")) body.block = str("cfg_block");
+  if(str("cfg_questions")) body.questions = str("cfg_questions");
+  return body;
+}
+
+function buildCliCommandPreview(){
+  const b = collectCliPayload();
+  const args = [
+    "python -I -X utf8 ctl/forensics_ctl.py runtime",
+    `--task ${STATE.task || "<task>"}`,
+    `--mode ${b.mode}`,
+    `--workers ${b.workers}`,
+    `--timeout ${b.timeout}`,
+    `--session-mode ${b.session_mode}`,
+    `--schedule-policy ${b.schedule_policy}`,
+    `--verify-mode ${b.verify_mode}`,
+    b.block_sessions ? "--block-sessions" : "--no-block-sessions",
+    b.reopen_l2 ? "--reopen-l2" : "--no-reopen-l2",
+    `--block-max-questions ${b.block_max_questions}`,
+    `--reopen-limit ${b.reopen_limit}`,
+  ];
+  if(b.provider) args.push(`--provider ${b.provider}`);
+  if(b.model) args.push(`--model ${b.model}`);
+  if(b.block) args.push(`--block ${b.block}`);
+  if(b.questions) args.push(`--questions ${b.questions.replace(/[,，]+/g," ")}`);
+  if(b.rerun) args.push("--rerun");
+  const optMap = [
+    ["question_window","--question-window",0],["model_slots","--model-slots",0],
+    ["tool_slots","--tool-slots",0],["disk_slots","--disk-slots",0],
+    ["session_slots","--session-slots",0],["verify_slots","--verify-slots",0],
+    ["pi_max_live","--pi-max-live",0],["context_window","--context-window",0],
+    ["compact_tokens","--compact-tokens",0],["compact_turns","--compact-turns",0],
+    ["budget_duration","--budget-duration",0],["cost_budget","--cost-budget",0],
+    ["max_calls","--max-calls",0],["retries","--retries",2],["idle_seconds","--idle-seconds",600],
+    ["max_question_tokens","--max-question-tokens",2500000],["reopen_budget_scale","--reopen-budget-scale",0.65]
+  ];
+  for(const [k, f, defv] of optMap){
+    if(b[k] !== undefined && b[k] !== defv) args.push(`${f} ${b[k]}`);
+  }
+  return args.join(" ");
+}
+
+function updateCliPreview(){
+  $("cliPreview").textContent = buildCliCommandPreview();
+  const running = STATE.data && STATE.data.runtime && ["running","starting"].includes(STATE.data.runtime.state);
+  $("btnConsoleStart").disabled = Boolean(STATE.data && STATE.data.write_blocked);
+  $("btnConsoleStop").disabled = !running;
+  $("consoleHint").textContent = (STATE.data && STATE.data.write_blocked) || "就绪，点击可直接拉起程序主控";
+}
+
+CLI_INPUT_IDS.forEach(id => {
+  const el = $(id);
+  if(el) el.addEventListener("input", updateCliPreview);
+  if(el) el.addEventListener("change", updateCliPreview);
+});
+
+function resetCliForm(){
+  $("cfg_mode").value="all"; $("cfg_workers").value="10"; $("cfg_timeout").value="180";
+  $("cfg_retries").value="2"; $("cfg_provider").value=""; $("cfg_model").value="";
+  $("cfg_block").value=""; $("cfg_questions").value=""; $("cfg_rerun").checked=false;
+  $("cfg_session_mode").value="rpc"; $("cfg_schedule_policy").value="auto";
+  $("cfg_verify_mode").value="directed"; $("cfg_block_sessions").checked=true; $("cfg_reopen_l2").checked=true;
+  $("cfg_block_max_questions").value="6"; $("cfg_reopen_limit").value="1";
+  $("cfg_idle_seconds").value="600"; $("cfg_question_window").value="0";
+  $("cfg_model_slots").value="0"; $("cfg_tool_slots").value="0"; $("cfg_disk_slots").value="0";
+  $("cfg_session_slots").value="0"; $("cfg_verify_slots").value="0"; $("cfg_pi_max_live").value="0";
+  $("cfg_reserve_mb").value="128"; $("cfg_context_window").value="0";
+  $("cfg_compact_tokens").value="0"; $("cfg_compact_turns").value="0";
+  $("cfg_budget_duration").value="0"; $("cfg_cost_budget").value="0"; $("cfg_max_calls").value="0";
+  $("cfg_max_question_tokens").value="2500000"; $("cfg_reopen_budget_scale").value="0.65";
+  updateCliPreview();
+}
+
+function applyPreset(kind){
+  resetCliForm();
+  if(kind === "online_fast"){
+    $("cfg_workers").value="10"; $("cfg_timeout").value="180";
+    $("cfg_schedule_policy").value="pipelined"; $("cfg_verify_mode").value="tiered";
+    $("cfg_block_sessions").checked=true; $("cfg_reopen_l2").checked=false; $("cfg_block_max_questions").value="6";
+    $("cfg_reopen_limit").value="1"; $("cfg_compact_tokens").value="128000"; $("cfg_compact_turns").value="0";
+    $("cfg_max_question_tokens").value="2500000"; $("cfg_reopen_budget_scale").value="0.65";
+    toast("已套用：在线高速竞赛预设（10并发甜蜜点 · 分层验证 tiered · 128k保缓存）");
+  } else if(kind === "local_solve_first"){
+    $("cfg_workers").value="2"; $("cfg_model_slots").value="2"; $("cfg_timeout").value="300";
+    $("cfg_schedule_policy").value="solve_first"; $("cfg_verify_mode").value="directed";
+    $("cfg_block_sessions").checked=true; $("cfg_reopen_limit").value="1";
+    toast("已套用：离线本地模型预设（solve_first 先全卷扫完再盲验）");
+  } else if(kind === "precision_rerun"){
+    $("cfg_workers").value="4"; $("cfg_rerun").checked=true; $("cfg_reopen_limit").value="1";
+    $("cfg_questions").focus();
+    toast("已套用：局部重跑预设，请在 --questions 填入题号");
+  }
+  updateCliPreview();
+}
+
+/* ========== RUNTIME ACTIONS ========== */
+async function startWithConsoleConfig(){
+  try{
+    const payload = collectCliPayload();
+    const res = await postAction("leader_start", payload);
+    toast(`主控已启动 (PID ${res.pid}, workers=${res.workers}, mode=${res.mode})`);
+    await refreshState();
+  }catch(e){
+    toast("启动失败：" + e.message, "err");
+  }
+}
+
+async function stopRuntime(){
+  try{
+    await postAction("leader_stop");
+    toast("已发送停止信号给主控进程");
+    await refreshState();
+  }catch(e){
+    toast("停止失败：" + e.message, "err");
+  }
+}
+
+async function runBlockAction(bid){
+  try{
+    const payload = collectCliPayload();
+    delete payload.questions;
+    const res = await postAction("leader_start", {...payload, block: bid});
+    toast(`已启动板块 ${bid} (PID ${res.pid})`);
+    await refreshState();
+  }catch(e){
+    toast("启动板块失败：" + e.message, "err");
+  }
+}
+
+async function runQAction(action, qid){
+  try{
+    const payload = collectCliPayload();
+    const res = await postAction(action, {
+      question: qid, workers: 1, timeout: payload.timeout,
+      provider: payload.provider, model: payload.model,
+      session_mode: payload.session_mode, verify_mode: payload.verify_mode,
+    });
+    toast(`已对 ${qid} 触发 ${action} (PID ${res.pid})`);
+    await refreshState();
+  }catch(e){
+    toast("操作失败：" + e.message, "err");
+  }
+}
+
+async function runFullQ(qid){
+  try{
+    const payload = collectCliPayload();
+    const res = await postAction("leader_start", {
+      ...payload, workers: 1, block: "", questions: qid, rerun: true
+    });
+    toast(`已启动 ${qid} 完整重跑 (PID ${res.pid})`);
+    await refreshState();
+  }catch(e){
+    toast("重跑失败：" + e.message, "err");
+  }
+}
+
+async function toggleHarvest(){
+  try{
+    const active = Boolean(STATE.data && STATE.data.overview && STATE.data.overview.harvest_active);
+    const res = await postAction(active ? "harvest_cancel" : "harvest_now");
+    toast(res.harvest_active ? "已开启【立即收尾】保底模式：优先全卷出答案，完成后自动恢复正常 Verify" : "已取消立即收尾模式，恢复正常调度");
+    await refreshState();
+  }catch(e){
+    toast("切换收尾模式失败：" + e.message, "err");
+  }
+}
+
+$("btnTopStart").onclick = startWithConsoleConfig;
+$("btnConsoleStart").onclick = startWithConsoleConfig;
+$("btnTopHarvest").onclick = toggleHarvest;
+$("btnConsoleHarvest").onclick = toggleHarvest;
+$("btnTopStop").onclick = stopRuntime;
+$("btnConsoleStop").onclick = stopRuntime;
+$("btnRefresh").onclick = () => refreshState().then(() => toast("状态已刷新"));
+$("btnCopyCli").onclick = () => copyText(buildCliCommandPreview());
+$("btnExportZip").onclick = () => { if(STATE.task) location.href = "/api/case_export?task=" + encodeURIComponent(STATE.task); };
+$("btnExportSessionZip").onclick = () => { if(STATE.task) location.href = "/api/export_session?task=" + encodeURIComponent(STATE.task); };
+
+/* ========== VIEW 4: SUBMIT & SUMMARY ========== */
+async function loadSummary(){
+  if(!STATE.task) return;
+  try{
+    const s = await api("/api/summary?task=" + encodeURIComponent(STATE.task));
+    STATE.summary = s;
+    renderSubmitTable();
+  }catch(e){ toast("加载汇总失败：" + e.message, "err"); }
+}
+
+function renderSubmitTable(){
+  const s = STATE.summary; if(!s) return;
+  const mode = $("subFilter").value;
+  const rows = (s.rows || []).filter(r => {
+    if(mode === "L3") return r.status === "已验证";
+    if(mode === "L2") return r.status === "轻验证";
+    if(mode === "L3L2") return r.status === "已验证" || r.status === "轻验证";
+    if(mode === "unverified") return r.status !== "已验证" && r.status !== "轻验证";
+    return true;
+  });
+  const l3 = (s.rows||[]).filter(r=>r.status==="已验证").length;
+  const l2 = (s.rows||[]).filter(r=>r.status==="轻验证").length;
+  $("subMeta").textContent = `总计 ${(s.rows||[]).length} 题 · L3 独立验证 ${l3} 题 · L2 轻验证 ${l2} 题 · 当前显示 ${rows.length} 题`;
+  $("submitTableBody").innerHTML = rows.map(r => `
+    <tr style="cursor:pointer" onclick="openQ('${esc(r.id)}')">
+      <td><span class="q-blk">${esc(r.block||"-")}</span></td>
+      <td class="mono" style="font-weight:700;color:#fff">${esc(r.id)}</td>
+      <td class="mono" style="font-size:11.5px;color:var(--text-2)">${esc(r.expert||"-")}</td>
+      <td><span class="pill ${statusClass(r)}">${esc(r.status)}</span></td>
+      <td>${tierBadge(r.tier || r.level)}</td>
+      <td class="mono">${r.confidence_pct != null ? r.confidence_pct + "%" : "—"}</td>
+      <td class="mono" style="color:#fff;max-width:260px;word-break:break-all">${esc(r.answer || "—")}</td>
+      <td style="font-size:11.5px;color:var(--muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.reason||r.notes||'')}">${esc(r.reason || r.notes || "")}</td>
+    </tr>
+  `).join("") || `<tr><td colspan="8" class="empty-state">无匹配题目</td></tr>`;
+}
+$("subFilter").addEventListener("change", renderSubmitTable);
+$("btnCopyMd").onclick = () => { if(STATE.summary) copyText(STATE.summary.markdown || ""); };
+$("btnFinalize").onclick = async () => {
+  try{
+    const res = await postAction("finalize");
+    toast(res.error || "Finalize 已触发");
+  }catch(e){ toast(e.message, "err"); }
+};
+
+/* ========== VIEW 5: SESSIONS & ACTIVITY ========== */
+function renderAllSessions(){
+  const rt = (STATE.data && STATE.data.runtime) || {};
+  const sess = (rt.sessions || []).slice().sort((a,b) => (b.active?1:0)-(a.active?1:0) || (b.total_tokens||0)-(a.total_tokens||0));
+  $("sessTotalSub").textContent = `共 ${sess.length} 条会话记录`;
+  $("allSessionsBody").innerHTML = sess.map(s => {
+    const rmb = ((s.prompt_tokens||0)*2 + (s.cache_tokens||0)*0.2 + (s.completion_tokens||0)*3)/1e6;
+    return `<tr style="cursor:pointer" onclick="openQ('${esc(s.qid)}')">
+      <td class="mono" style="font-weight:700;color:#fff">${esc(s.qid)}</td>
+      <td><span class="pill ${s.role==='verify'?'st-drafted':'st-solving'}">${esc(s.role)}</span></td>
+      <td class="mono" style="font-size:11.5px">${esc(s.expert_id||"")}</td>
+      <td class="mono" style="font-size:11px;color:var(--cyan)">${esc(s.block_id||"—")}</td>
+      <td class="mono">#${s.attempt||0}</td>
+      <td><span class="pill ${s.active?'st-solving':'st-pending'}">${esc(s.active?'active':(s.state||''))}</span> <span style="font-size:10.5px;color:var(--muted)">${esc((s.state_reason||'').slice(0,24))}</span></td>
+      <td class="mono">${s.model_turns||0} / ${s.tool_calls||0}</td>
+      <td class="mono">${fmtTok(s.prompt_tokens||0)} / ${fmtTok(s.cache_tokens||0)} / ${fmtTok(s.completion_tokens||0)}</td>
+      <td class="mono">${s.compactions||0}</td>
+      <td class="mono">${fmtRmb(rmb)}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="10" class="empty-state">暂无会话记录</td></tr>`;
+}
+
+async function loadActivity(){
+  if(!STATE.task) return;
+  try{
+    const a = await api("/api/activity?task=" + encodeURIComponent(STATE.task));
+    $("activityBox").textContent = JSON.stringify({
+      runtime_state: a.runtime?.state, run_id: a.runtime?.run_id,
+      done: a.runtime?.done, verified: a.runtime?.verified,
+      metrics: a.runtime?.metrics, events: (a.events||[]).slice(-20)
+    }, null, 2);
+  }catch(e){ $("activityBox").textContent = "加载失败: " + e.message; }
+}
+
+/* ========== VIEW 2.5: EXPERT CHAINS & ROUTING ========== */
+async function loadExpertsPanel(silent=false){
+  try{
+    const url = "/api/experts" + (STATE.task ? ("?task=" + encodeURIComponent(STATE.task)) : "");
+    const data = await api(url);
+    STATE.expertsData = data;
+    const exps = data.experts || [];
+    $("navExp").textContent = exps.length;
+    $("expPrinciple").textContent = data.principle || "";
+    const rmap = data.route_to_expert || {};
+    $("expRouteBadges").innerHTML = Object.entries(rmap).map(([r, e]) =>
+      `<span class="chip" style="font-size:11px;padding:2px 8px"><code>${esc(r)}</code> → <b style="color:var(--cyan)">${esc(e)}</b></span>`
+    ).join("");
+    if(!STATE.selectedExpert || !exps.some(x => x.expert_id === STATE.selectedExpert)){
+      STATE.selectedExpert = exps[0] ? exps[0].expert_id : "";
+    }
+    renderExpertCards();
+    renderExpertDetail();
+  }catch(e){
+    if(!silent) $("expertDetailPane").innerHTML = `<div class="card empty-state" style="color:var(--l0)">加载专家链失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderExpertCards(){
+  const exps = (STATE.expertsData && STATE.expertsData.experts) || [];
+  $("expertCardList").innerHTML = exps.map(e => {
+    const st = e.stats || {};
+    const qcnt = (st.qids || []).length;
+    const active = e.expert_id === STATE.selectedExpert;
+    const isFallback = e.expert_id === "open_ended";
+    return `<div class="card" style="padding:11px 13px;cursor:pointer;border-color:${active?'var(--cyan)':(isFallback?'rgba(129,140,248,.35)':'var(--border)')};background:${active?'linear-gradient(90deg,rgba(56,189,248,.13),rgba(99,102,241,.07))':'var(--panel)'}" onclick="selectExpert('${esc(e.expert_id)}')">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <span class="mono" style="font-weight:700;color:${isFallback?'var(--indigo)':'#fff'}">${esc(e.expert_id)}</span>
+        <span class="pill ${isFallback?'st-drafted':'st-solving'}">${esc(e.budget_hint)}</span>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-2);margin:3px 0 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.title)}</div>
+      <div class="mono" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between">
+        <span>绑定 <b style="color:var(--text)">${qcnt}</b> 题 · L3 <b style="color:var(--l3)">${st.verified||0}</b>${st.verified_light?`+L2 <b style="color:var(--l2)">${st.verified_light}</b>`:""}</span>
+        <span>${fmtTok(st.tokens_total||0)} · ${fmtRmb(st.est_rmb||0)}</span>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function selectExpert(eid){
+  STATE.selectedExpert = eid;
+  renderExpertCards();
+  renderExpertDetail();
+}
+
+function renderExpertDetail(){
+  const exps = (STATE.expertsData && STATE.expertsData.experts) || [];
+  const e = exps.find(x => x.expert_id === STATE.selectedExpert);
+  if(!e){ $("expertDetailPane").innerHTML = `<div class="card empty-state">请选择左侧专家链</div>`; return; }
+  const bp = e.budget_profile || {};
+  const st = e.stats || {};
+  const g = e.guidance || {};
+  const qMap = {};
+  ((STATE.data && STATE.data.questions) || []).forEach(q => { qMap[q.id] = q; });
+  const boundRows = (st.qids || []).map(qid => {
+    const q = qMap[qid] || {id: qid, status: "未作答", tier: "L0", answer: "", tokens_total: 0};
+    return `<tr style="cursor:pointer" onclick="openQ('${esc(qid)}')">
+      <td class="mono" style="font-weight:700;color:#fff">${esc(qid)}</td>
+      <td><span class="pill ${statusClass(q)}">${esc(q.status)}</span></td>
+      <td>${tierBadge(q.tier || q.level)}</td>
+      <td class="mono" style="color:#d8e7ff;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(q.answer||"—")}</td>
+      <td class="mono">${fmtTok(q.tokens_total||0)}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px">当前任务暂无路由至该专家的题目</td></tr>`;
+
+  const secOrder = ["入口判断","主路径","分支","陷阱","自检","退出条款（强制）"];
+  const gKeys = [...secOrder.filter(k => g[k]), ...Object.keys(g).filter(k => !secOrder.includes(k))];
+  const guidanceHtml = gKeys.map(k => `
+    <div style="margin-bottom:10px">
+      <div style="font-size:12px;font-weight:600;color:var(--cyan);margin-bottom:4px">▸ ${esc(k)}</div>
+      <div class="code-pre" style="max-height:180px;margin:0;white-space:pre-wrap">${esc(g[k])}</div>
+    </div>
+  `).join("") || `<div style="color:var(--muted)">无结构化指引文本</div>`;
+
+  $("expertDetailPane").innerHTML = `
+    <div class="card">
+      <div class="card-hd">
+        <div>
+          <div class="card-title"><span class="mono" style="font-size:15px;color:var(--cyan)">${esc(e.expert_id)}</span> · ${esc(e.title)}</div>
+          <div class="card-sub">${esc(e.description || "结构化取证专家知识包（advisory，不裁剪可用工具池）")}</div>
+        </div>
+        <span class="pill st-drafted">verify: ${esc(e.verify_profile)}</span>
+      </div>
+      <div class="grid grid-4" style="margin-bottom:10px">
+        <div class="kpi-card"><div class="kpi-label"><span>软 / 硬预算</span></div><div class="kpi-val" style="font-size:17px">${bp.soft_cost||"—"} / ${bp.hard_cost||"—"}</div><div class="kpi-sub">soft仅提醒 · hard硬切</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>工具 / 时长上限</span></div><div class="kpi-val" style="font-size:17px">${bp.max_tool_calls||"—"}次 / ${bp.max_session_minutes||"—"}m</div><div class="kpi-sub">ctx ${bp.context_chars||"—"} chars</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>当前任务命中</span></div><div class="kpi-val" style="font-size:17px;color:var(--l3)">${st.verified||0}${st.verified_light?`+${st.verified_light}`:""} / ${(st.qids||[]).length}</div><div class="kpi-sub">会话 ${st.sessions||0} · 切出 ${st.handoffs_out||0}</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>专家累计消耗</span></div><div class="kpi-val" style="font-size:17px;color:var(--cyan)">${fmtTok(st.tokens_total||0)}</div><div class="kpi-sub">${fmtRmb(st.est_rmb||0)} · 折叠 ${st.compactions||0}</div></div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;font-size:11.5px">
+        <span style="color:var(--muted)">依赖能力：</span>${(e.capability_requires||[]).map(c=>`<span class="q-blk">${esc(c)}</span>`).join("")||"无"}
+        <span style="color:var(--muted);margin-left:8px">建议工具：</span>${(e.tools_hint||[]).map(c=>`<span class="chip" style="padding:1px 7px;font-size:11px">${esc(c)}</span>`).join("")||"全量可用"}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:5px;font-size:11px;color:var(--muted)">
+        <span>路由关键词：</span>${(e.route_keywords||[]).slice(0,18).map(k=>`<code>${esc(k)}</code>`).join(" · ")||"—"}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><div class="card-title">▤ 专家思维链与避坑知识（会话启动时注入前缀一次）</div></div>
+      ${guidanceHtml}
+      ${e.exit_conditions ? `<div style="margin-top:8px;padding:8px 10px;background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.35);border-radius:6px;font-size:12px;color:#fcd34d"><b>退出 / 换道条款：</b>${esc(e.exit_conditions)}</div>` : ""}
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><div class="card-title">⌕ 当前任务绑定到 ${esc(e.expert_id)} 的题目 (${(st.qids||[]).length})</div></div>
+      <div class="table-wrap" style="max-height:260px">
+        <table>
+          <thead><tr><th>题号</th><th>状态</th><th>等级</th><th>当前答案</th><th>Token</th></tr></thead>
+          <tbody>${boundRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+/* ========== VIEW 6: ONLINE/LOCAL MODELS & VERIFICATION & TOOLS ========== */
+async function loadModelsPanel(){
+  try{
+    const m = await api("/api/models");
+    STATE.modelsData = m;
+    const active = m.active || "online";
+    const cfg = m.config || {};
+    const on = cfg.online || {};
+    const lo = cfg.local || {};
+    const providers = m.providers || [];
+    const flat = m.models || [];
+    $("modelsCfgPath").textContent = `配置文件：${m.path || ""} · Pi 目录：${m.models_json || ""}`;
+    $("allModelsDatalist").innerHTML = flat.map(x => `<option value="${esc(x.value)}">${esc(x.name)} (${x.contextWindow||'?'})</option>`).join("");
+
+    // Populate verify provider dropdown
+    const curProv = $("vt_provider").value;
+    $("vt_provider").innerHTML = providers.map(p => `<option value="${esc(p.id)}" ${(p.id===curProv || (!curProv && p.id==='deepseek'))?"selected":""}>${esc(p.id)} (${p.auth==='ready'?'已配Key':'缺Key'})</option>`).join("") || `<option value="deepseek">deepseek</option>`;
+    if(!$("vt_model").value){
+      const dp = providers.find(p => p.id === $("vt_provider").value) || providers[0];
+      if(dp && dp.models && dp.models[0]) $("vt_model").value = dp.models[0].id;
+    }
+
+    $("roleModelForm").innerHTML = `
+      <div class="switch-row">
+        <div>
+          <div style="font-weight:600">当前激活运行模式：<span style="color:var(--cyan)">${active==='online'?'在线云端模型 (online)':'离线本地模型 (local)'}</span></div>
+          <div class="hint">在线默认 1M 上限 + pipelined；离线自动按 contextWindow×65% 折叠 + solve_first</div>
+        </div>
+        <div class="top-group">
+          <button class="btn btn-xs ${active==='online'?'btn-primary':''}" onclick="switchModelMode('online')">在线模式</button>
+          <button class="btn btn-xs ${active==='local'?'btn-primary':''}" onclick="switchModelMode('local')">离线本地</button>
+        </div>
+      </div>
+      <div class="grid grid-2">
+        <div style="padding:10px;background:#0b101b;border:1px solid ${active==='online'?'rgba(56,189,248,.45)':'var(--border)'};border-radius:8px;display:flex;flex-direction:column;gap:7px">
+          <div style="font-weight:600;color:var(--cyan);font-size:12px">☁ 在线模式默认模型 (online)</div>
+          <div class="field"><label>Worker / 默认求解模型</label><input id="rm_on_worker" class="input-dark mono" list="allModelsDatalist" value="${esc(on.worker||'')}" placeholder="如 deepseek/deepseek-flash" /></div>
+          <div class="field"><label>Leader / 规划模型</label><input id="rm_on_leader" class="input-dark mono" list="allModelsDatalist" value="${esc(on.leader||'')}" placeholder="如 deepseek/deepseek-flash" /></div>
+          <div class="field"><label>默认并发上限 (max_workers)</label><input id="rm_on_mw" type="number" min="1" max="64" class="input-dark mono" value="${esc(on.max_workers||10)}" /></div>
+        </div>
+        <div style="padding:10px;background:#0b101b;border:1px solid ${active==='local'?'rgba(129,140,248,.5)':'var(--border)'};border-radius:8px;display:flex;flex-direction:column;gap:7px">
+          <div style="font-weight:600;color:var(--indigo);font-size:12px">🖥 离线本地模型 (local)</div>
+          <div class="field"><label>Worker / 本地求解模型</label><input id="rm_lo_worker" class="input-dark mono" list="allModelsDatalist" value="${esc(lo.worker||'')}" placeholder="如 ollama/qwen2.5:32b" /></div>
+          <div class="field"><label>Leader / 本地规划模型</label><input id="rm_lo_leader" class="input-dark mono" list="allModelsDatalist" value="${esc(lo.leader||'')}" placeholder="如 ollama/qwen2.5:32b" /></div>
+          <div class="field"><label>本地并发上限 (max_workers)</label><input id="rm_lo_mw" type="number" min="1" max="64" class="input-dark mono" value="${esc(lo.max_workers||2)}" /></div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn btn-primary btn-sm" onclick="saveRoleModels()">💾 保存角色模型配置</button>
+      </div>
+    `;
+
+    $("provCountSub").textContent = `${providers.length} 个 Provider · ${flat.length} 个已登记模型`;
+    $("providersTableBox").innerHTML = `<div class="table-wrap" style="max-height:360px"><table>
+      <thead><tr><th>Provider / Base URL</th><th>鉴权</th><th>模型列表（窗口）</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>
+        ${providers.map(p => {
+          const firstMid = (p.models && p.models[0] && p.models[0].id) || "";
+          const mHtml = (p.models || []).slice(0, 6).map(mm =>
+            `<span class="chip" style="padding:1px 6px;font-size:10.5px;margin:2px 2px 0 0;cursor:pointer" title="点击填入验证区" onclick="pickForVerify('${esc(p.id)}','${esc(mm.id)}')">${esc(mm.id)}${mm.contextWindow?` <span style="color:var(--muted)">${Math.round(mm.contextWindow/1000)}k</span>`:""}</span>`
+          ).join("") || `<span style="color:var(--muted)">—</span>`;
+          return `<tr>
+            <td>
+              <div class="mono" style="font-weight:700;color:#fff">${esc(p.id)}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--muted);max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.baseUrl||'')}">${esc(p.baseUrl||"—")}</div>
+            </td>
+            <td><span class="pill ${p.auth==='ready'?'st-verified':'st-blocked'}">${p.auth==='ready'?'已就绪':'缺凭据'}</span></td>
+            <td>${mHtml}</td>
+            <td style="text-align:right;white-space:nowrap">
+              <button class="btn btn-xs" onclick="pickAndTest('${esc(p.id)}','${esc(firstMid)}',false)">校验</button>
+              <button class="btn btn-xs btn-primary" onclick="pickAndTest('${esc(p.id)}','${esc(firstMid)}',true)">⚡ 实测</button>
+              <button class="btn btn-xs" onclick="useProvider('${esc(p.id)}','${esc(firstMid)}')">选用</button>
+              <button class="btn btn-xs btn-danger" onclick="deleteProvider('${esc(p.id)}')">删</button>
+            </td>
+          </tr>`;
+        }).join("") || `<tr><td colspan="4" class="empty-state">未配置 Provider</td></tr>`}
+      </tbody>
+    </table></div>`;
+  }catch(e){ $("roleModelForm").innerHTML = `<div style="color:var(--l0)">${esc(e.message)}</div>`; }
+}
+
+function pickForVerify(prov, mid){
+  $("vt_provider").value = prov;
+  $("vt_model").value = mid;
+  toast(`已选中 ${prov} / ${mid}，可点击校验或实测`);
+}
+
+async function runModelVerify(ping=false){
+  const prov = $("vt_provider").value.trim();
+  let mod = $("vt_model").value.trim();
+  if(mod.includes("/")){
+    const parts = mod.split("/", 2);
+    mod = parts[1];
+  }
+  $("verifyResultBox").textContent = ping
+    ? `⏳ 正在向 ${prov}/${mod} 发送真实端到端测试请求...`
+    : `⏳ 正在校验 ${prov} 凭据与模型配置...`;
+  try{
+    const res = await api("/api/model_test", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({provider: prov, model: mod, ping})
+    });
+    const lines = [
+      `状态：${res.ok ? "✅ 通过" : "❌ 失败"}`,
+      `Provider / Model：${res.provider} / ${res.model || "(默认)"}`,
+      `凭据校验耗时：${res.latency_ms ?? "-"} ms`,
+    ];
+    if(ping){
+      lines.push(`对话响应状态：${res.ping_ok ? "✅ 正常返回" : "❌ 失败"} (${res.ping_latency_ms ?? "-"} ms)`);
+      if(res.ping_reply) lines.push(`模型回复：${res.ping_reply}`);
+    }
+    lines.push("返回详情：" + JSON.stringify(res.result || {}, null, 2));
+    if(res.stderr) lines.push("stderr：" + res.stderr);
+    $("verifyResultBox").textContent = lines.join("\n");
+    toast(res.ok ? `${prov}/${mod} 验证通过` : `${prov}/${mod} 验证失败`, res.ok ? "ok" : "err");
+  }catch(e){
+    $("verifyResultBox").textContent = "❌ 验证异常：" + e.message;
+    toast("验证失败：" + e.message, "err");
+  }
+}
+
+function pickAndTest(prov, mid, ping){
+  pickForVerify(prov, mid);
+  runModelVerify(ping);
+}
+
+$("btnVerifyAuth").onclick = () => runModelVerify(false);
+$("btnVerifyPing").onclick = () => runModelVerify(true);
+$("btnApplyVerifiedToConsole").onclick = () => {
+  const p = $("vt_provider").value.trim();
+  let m = $("vt_model").value.trim();
+  if(m.includes("/")) m = m.split("/", 2)[1];
+  useProvider(p, m);
+};
+
+async function saveRoleModels(){
+  try{
+    const active = (STATE.modelsData && STATE.modelsData.active) || "online";
+    await api("/api/models_save", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({
+        active,
+        config: {
+          online: {
+            worker: $("rm_on_worker").value.trim(),
+            leader: $("rm_on_leader").value.trim(),
+            max_workers: Number($("rm_on_mw").value || 10),
+          },
+          local: {
+            worker: $("rm_lo_worker").value.trim(),
+            leader: $("rm_lo_leader").value.trim(),
+            max_workers: Number($("rm_lo_mw").value || 2),
+          },
+        }
+      })
+    });
+    toast("已保存默认角色模型配置");
+    loadModelsPanel();
+  }catch(e){ toast("保存失败：" + e.message, "err"); }
+}
+
+$("btnDiscoverModels").onclick = async () => {
+  try{
+    $("discoverBox").textContent = "⏳ 正在请求远端 /models 接口...";
+    const res = await api("/api/model_discover", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({
+        baseUrl: $("ap_baseUrl").value.trim(),
+        apiKey: $("ap_apiKey").value.trim(),
+        provider: $("ap_provider").value.trim(),
+      })
+    });
+    const list = res.models || [];
+    $("discoverBox").innerHTML = list.length
+      ? `发现 ${list.length} 个模型（点击填入）：` + list.slice(0, 15).map(m => `<span class="chip" style="padding:1px 7px;margin:3px 3px 0 0;cursor:pointer" onclick="$('ap_model').value='${esc(m)}'">${esc(m)}</span>`).join("")
+      : "未发现模型，请检查 Base URL 与 API Key";
+  }catch(e){ $("discoverBox").textContent = "拉取失败：" + e.message; }
+};
+
+$("btnSaveProvider").onclick = async () => {
+  try{
+    const inputs = ["text"];
+    if($("ap_image").checked) inputs.push("image");
+    await api("/api/model_provider", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({
+        provider: $("ap_provider").value.trim(),
+        api: $("ap_api").value,
+        baseUrl: $("ap_baseUrl").value.trim(),
+        apiKey: $("ap_apiKey").value.trim(),
+        model: $("ap_model").value.trim(),
+        contextWindow: Number($("ap_ctx").value || 128000),
+        maxTokens: Number($("ap_maxTok").value || 8192),
+        reasoning: $("ap_reasoning").checked,
+        input: inputs,
+      })
+    });
+    $("ap_apiKey").value = "";
+    toast("Provider 与模型已保存至 ~/.pi/agent/models.json");
+    loadModelsPanel();
+  }catch(e){ toast("保存失败：" + e.message, "err"); }
+};
+
+async function deleteProvider(pid){
+  if(!confirm(`确定删除 Provider "${pid}" 吗？`)) return;
+  try{
+    await api("/api/model_delete", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({provider: pid})
+    });
+    toast("已删除 Provider：" + pid);
+    loadModelsPanel();
+  }catch(e){ toast("删除失败：" + e.message, "err"); }
+}
+
+async function switchModelMode(mode){
+  try{
+    await postAction("set_mode", {mode});
+    toast("已切换为 " + mode + " 模式");
+    loadModelsPanel();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+function useProvider(prov, model){
+  $("cfg_provider").value = prov;
+  if(model) $("cfg_model").value = model;
+  switchView("console");
+  toast(`已填入 ${prov}${model ? " / " + model : ""}`);
+}
+
+async function loadToolsPanel(){
+  try{
+    const t = await api("/api/tool_settings");
+    const paths = (t.tool_paths && t.tool_paths.paths) || t.paths || {};
+    const keys = Object.keys(paths).sort();
+    $("toolsBox").innerHTML = `<div class="table-wrap" style="max-height:420px"><table>
+      <thead><tr><th>工具</th><th>本机路径</th></tr></thead>
+      <tbody>${keys.map(k => `<tr><td class="mono" style="color:var(--cyan)">${esc(k)}</td><td class="mono" style="font-size:11px;color:var(--text-2);word-break:break-all">${esc(paths[k])}</td></tr>`).join("") || `<tr><td colspan="2" class="empty-state">暂无工具路径配置</td></tr>`}</tbody>
+    </table></div>`;
+  }catch(e){ $("toolsBox").innerHTML = `<div style="color:var(--l0)">${esc(e.message)}</div>`; }
+}
+
+$("btnDetectTools").onclick = async () => {
+  try{
+    const d = await api("/api/tools_detect");
+    toast(`探测完成：已找到 ${Object.keys(d.found||{}).length} 项，缺失 ${(d.missing||[]).length} 项`);
+    loadToolsPanel();
+  }catch(e){ toast(e.message, "err"); }
+};
+
+/* ========== NEW TASK & AUTH & UTILS ========== */
+function closeModal(id){ $(id).classList.remove("open"); }
+$("btnNewTask").onclick = () => $("newTaskModal").classList.add("open");
+$("btnCreateTaskConfirm").onclick = async () => {
+  try{
+    const body = {
+      name: $("nt_name").value.trim(),
+      material: $("nt_material").value.trim(),
+      questions_path: $("nt_qpath").value.trim(),
+      questions_text: $("nt_qtext").value,
+    };
+    const res = await api("/api/create_task", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)
+    });
+    closeModal("newTaskModal");
+    toast("任务已创建：" + res.task);
+    const t = await api("/api/tasks");
+    STATE.tasks = t.tasks || [];
+    STATE.task = res.task;
+    renderTaskSelect();
+    await refreshState();
+  }catch(e){ toast("创建失败：" + e.message, "err"); }
+};
+
+$("btnAuthLogin").onclick = async () => {
+  try{
+    await api("/api/login", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({token: $("authTokenInput").value})
+    });
+    closeModal("authModal");
+    toast("鉴权通过");
+    init();
+  }catch(e){ toast(e.message, "err"); }
+};
+
+async function copyText(str){
+  try{
+    await navigator.clipboard.writeText(str);
+    toast("已复制到剪贴板");
+  }catch{
+    const ta = document.createElement("textarea");
+    ta.value = str; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); ta.remove();
+    toast("已复制到剪贴板");
+  }
+}
+
+document.addEventListener("keydown", e => {
+  if(STATE.view !== "analyzer" || ["INPUT","TEXTAREA","SELECT"].includes(document.activeElement.tagName)) return;
+  const list = filteredQuestions();
+  if(!list.length) return;
+  const idx = list.findIndex(x => x.id === STATE.selectedQ);
+  if(e.key === "ArrowDown"){
+    e.preventDefault();
+    selectQuestion(list[Math.min(list.length - 1, idx + 1)].id);
+  } else if(e.key === "ArrowUp"){
+    e.preventDefault();
+    selectQuestion(list[Math.max(0, idx - 1)].id);
+  }
+});
+
+resetCliForm();
+init();
+</script>
+</body>
+</html>

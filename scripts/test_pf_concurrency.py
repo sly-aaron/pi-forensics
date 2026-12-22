@@ -1,0 +1,1579 @@
+"""Offline tests for P0/P1/P2: session-experts, persistent RPC, tool gateway.
+
+Run with python -I -B -X utf8 scripts/test_pf_concurrency.py. Never invokes a
+real model or external network; the fake RPC CLI speaks Pi's JSONL protocol.
+"""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+CTL = ROOT / 'ctl'
+sys.path.insert(0, str(CTL))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pf_experts
+import pf_reason
+import pf_rpc
+import pf_runtime as rt
+import pf_tool_gateway
+from pf_session import SessionError
+from test_pf_runtime import fixture, Model, atomic
+
+
+# ---------------------------------------------------------------------------
+# Fake Pi RPC CLI (speaks the subset of Pi RPC mode used by PiRpcSession)
+# ---------------------------------------------------------------------------
+def fake_rpc_cli():
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stdin.reconfigure(encoding='utf-8')
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n')
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            cmd = json.loads(line)
+        except ValueError:
+            continue
+        kind = cmd.get('type')
+        if kind == 'new_session':
+            send({'id': cmd.get('id'), 'type': 'response', 'command': 'new_session',
+                  'success': True, 'data': {'cancelled': False}})
+            continue
+        if kind == 'abort':
+            send({'type': 'response', 'command': 'abort', 'success': True})
+            continue
+        if kind != 'prompt':
+            continue
+        req = cmd.get('id')
+        msg = str(cmd.get('message') or '')
+        send({'id': req, 'type': 'response', 'command': 'prompt', 'success': True,
+              'data': {'disposition': 'started'}})
+        if msg == 'hang':
+            time.sleep(30)
+            continue
+        if msg == 'rate':
+            send({'type': 'message_end', 'message': {
+                'role': 'assistant', 'content': [{'type': 'text', 'text': '{}'}],
+                'stopReason': 'error', 'errorMessage': 'HTTP 429 Too Many Requests'}})
+            send({'type': 'agent_settled', 'aborted': False})
+            continue
+        if msg == 'toolcall':
+            send({'type': 'tool_execution_start', 'toolCallId': 't1', 'toolName': 'forensics', 'args': {}})
+            send({'type': 'tool_execution_end', 'toolCallId': 't1', 'toolName': 'forensics',
+                  'result': {'content': []}, 'isError': False, 'durationMs': 2})
+        action = {'echo': msg}
+        usage = {'input': 10, 'output': 2, 'cacheRead': 0, 'cacheWrite': 0,
+                 'totalTokens': 12}
+        message = {'role': 'assistant',
+                   'content': [{'type': 'text', 'text': json.dumps(action, ensure_ascii=False)}],
+                   'usage': usage, 'model': 'fake-model', 'provider': 'fake',
+                   'stopReason': 'stop'}
+        send({'type': 'turn_start'})
+        send({'type': 'message_update', 'usage': usage,
+              'assistantMessageEvent': {'type': 'text_delta', 'delta': 'x'}})
+        send({'type': 'message_end', 'message': message})
+        send({'type': 'turn_end', 'message': message, 'toolResults': []})
+        send({'type': 'agent_end', 'messages': [message]})
+        send({'type': 'agent_settled', 'aborted': False})
+    return 0
+
+
+class FakeRpcSession(pf_rpc.PiRpcSession):
+    def _command(self):
+        return [sys.executable, '-I', '-B', str(Path(__file__).resolve()), '--fake-rpc']
+
+
+class RpcSessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def make(self, mode='step', **kw):
+        return FakeRpcSession(sys.executable, 'fake-model', 'fake-provider',
+                              cwd=self.base / ('work-' + mode), session_id='s-test',
+                              mode=mode, **kw)
+
+    def test_command_flags_and_env(self):
+        step = pf_rpc.PiRpcSession(sys.executable, 'm', 'p', mode='step')
+        cmd = step._command()
+        self.assertEqual(cmd[1:3], ['--mode', 'rpc'])
+        self.assertIn('--no-session', cmd)
+        self.assertIn('--no-tools', cmd)
+        self.assertIn('--offline', cmd)
+        self.assertNotIn('-e', cmd)
+        tools = pf_rpc.PiRpcSession(sys.executable, 'm', 'p', mode='tools',
+                                    extension=str(CTL / 'pi_forensics_extension.ts'),
+                                    gateway_url='http://127.0.0.1:1', gateway_token='tok',
+                                    session_id='s1')
+        tcmd = tools._command()
+        self.assertIn('--no-builtin-tools', tcmd)
+        self.assertNotIn('--no-tools', tcmd)
+        self.assertIn('-e', tcmd)
+        env = tools._env(self.base / 'meta')
+        self.assertEqual(env['PF_TOOL_GATEWAY_URL'], 'http://127.0.0.1:1')
+        self.assertEqual(env['PF_TOOL_GATEWAY_TOKEN'], 'tok')
+        self.assertEqual(env['PF_SESSION_ID'], 's1')
+
+    def test_persistent_process_reuses_pid_and_parses_events(self):
+        s = self.make('step')
+        try:
+            r1 = s.run('first', timeout=5, cancelled=lambda: False)
+            pid = s.pid
+            self.assertEqual(r1['action'], {'echo': 'first'})
+            self.assertEqual(r1['usage']['input'], 10)
+            self.assertEqual(r1['usage']['output'], 2)
+            self.assertEqual(r1['model_turns'], 1)
+            self.assertTrue(s.alive)
+            r2 = s.run('second', timeout=5, cancelled=lambda: False)
+            self.assertEqual(r2['action'], {'echo': 'second'})
+            self.assertEqual(s.pid, pid, 'persistent process must be reused')
+        finally:
+            s.close()
+        self.assertFalse(s.alive)
+
+    def test_timeout_cancels_and_kills_process(self):
+        s = self.make('step')
+        started = time.monotonic()
+        with self.assertRaises(SessionError) as ctx:
+            s.run('hang', timeout=0.25, cancelled=lambda: False)
+        self.assertEqual(ctx.exception.code, 'timeout')
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertFalse(s.alive)
+
+    def test_step_rejects_tool_events_tools_mode_accepts(self):
+        step = self.make('step')
+        try:
+            with self.assertRaises(SessionError) as ctx:
+                step.run('toolcall', timeout=5, cancelled=lambda: False)
+            self.assertEqual(ctx.exception.code, 'invalid_result')
+        finally:
+            step.close()
+        tools = self.make('tools')
+        try:
+            out = tools.run('toolcall', timeout=5, cancelled=lambda: False)
+            self.assertEqual(out['action'], {'echo': 'toolcall'})
+            self.assertEqual(len(out['tool_events']), 1)
+            self.assertEqual(out['tool_events'][0]['toolName'], 'forensics')
+        finally:
+            tools.close()
+
+    def test_rate_limit_event(self):
+        s = self.make('step')
+        try:
+            with self.assertRaises(SessionError) as ctx:
+                s.run('rate', timeout=5, cancelled=lambda: False)
+            self.assertEqual(ctx.exception.code, 'rate_limited')
+        finally:
+            s.close()
+
+
+# ---------------------------------------------------------------------------
+# Runtime helpers
+# ---------------------------------------------------------------------------
+def independent_fixture(base, count=3):
+    """Fixture whose questions have no dependencies (for window tests)."""
+    task, media = fixture(base, count)
+    atomic(task / 'question-specs.json', {
+        f'Q{i}': {'answer_type': 'size'} for i in range(1, count + 1)})
+    return task, media
+
+
+class P0SessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def test_session_binding_profiles_routing_and_manifest(self):
+        task, media = fixture(self.base, 1)
+        seen = []
+
+        class M(Model):
+            def run(self, text, directory, timeout, cancelled):
+                seen.append(json.loads(text.splitlines()[-1]))
+                return super().run(text, directory, timeout, cancelled)
+
+        out = rt.Runtime(task, media, M(), model_key='fake', pool_root=self.base / 'pool',
+                         questions=['Q1']).run()
+        self.assertEqual(out['verified'], 1)
+        self.assertTrue(all(p['control']['session']['session_id'] for p in seen))
+        self.assertTrue(all(p['control']['session']['expert_id'] for p in seen))
+        self.assertTrue(all(p['control']['session']['verify_profile'] for p in seen))
+        self.assertTrue(all(p['control']['session']['budget']['hard_cost'] > 0 for p in seen))
+        run_dir = task / 'runtime' / 'runs' / out['run_id']
+        routing = json.loads((run_dir / 'session-routing.json').read_text(encoding='utf-8'))
+        self.assertEqual(routing['schema'], 'pf-session-routing-v1')
+        self.assertEqual(routing['sessions']['Q1']['solve']['advisory'], True)
+        self.assertIn('budget_profile', routing['sessions']['Q1']['solve'])
+        self.assertEqual(routing['sessions']['Q1']['solve']['verify_profile'],
+                         routing['sessions']['Q1']['verify']['verify_profile'])
+        manifest = json.loads((run_dir / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['session_policy']['mode'], 'legacy')
+        self.assertIn('sessions', manifest)
+        self.assertIn('Q1', manifest['sessions'])
+        self.assertEqual(out['metrics']['sessions_created'], 2)
+        self.assertGreaterEqual(out['metrics']['sessions_active_peak'], 1)
+        self.assertIn('Q1', out['sessions'][0]['qid'] if out['sessions'] else '')
+        self.assertEqual({s['role'] for s in out['sessions']}, {'solve', 'verify'})
+
+    def test_question_window_serializes_question_admission(self):
+        task, media = independent_fixture(self.base, 3)
+        order = []
+
+        class M(Model):
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                order.append(p['spec']['qid'])
+                return super().run(text, directory, timeout, cancelled)
+
+        out = rt.Runtime(task, media, M(), model_key='fake', pool_root=self.base / 'pool',
+                         workers=1, model_slots=1, question_window=1).run()
+        self.assertEqual(out['verified'], 3)
+        grouped = []
+        for q in order:
+            if not grouped or grouped[-1] != q:
+                grouped.append(q)
+        # Once a question starts it must complete before the next enters the
+        # single-question window; no interleaving A-B-A.
+        self.assertEqual(len(grouped), len(set(grouped)), order)
+        self.assertEqual(set(grouped), {'Q1', 'Q2', 'Q3'})
+
+    def test_session_slots_and_reserved_verify_slots(self):
+        task, media = independent_fixture(self.base, 4)
+        out = rt.Runtime(task, media, Model(), model_key='fake', pool_root=self.base / 'pool',
+                         workers=3, model_slots=3, session_slots=2, verify_slots=1,
+                         question_window=4).run()
+        self.assertEqual(out['verified'], 4, out['questions'])
+        self.assertLessEqual(out['metrics']['sessions_active_peak'], 2)
+        self.assertLessEqual(out['metrics']['solve_sessions_active_peak'], 1)
+        self.assertLessEqual(out['metrics']['verify_sessions_active_peak'], 1)
+        # A single solve + verify pair may exist sequentially without violating
+        # the reserved verify quota.
+
+    def test_expert_budget_profile_closes_runaway_session(self):
+        task, media = fixture(self.base, 1)
+        seen = []
+
+        class M:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                seen.append(p['control'])
+                if p['control']['final_only']:
+                    return {'action': {'abstain': True, 'gap': 'no_progress',
+                                       'reason': 'expert budget closing'},
+                            'usage': {}, 'elapsed': .01}
+                return {'action': {'tool': 'file_stat',
+                                   'args': {'media_id': p['catalog'][0]['id']}},
+                        'usage': {}, 'elapsed': .01}
+
+        tiny = {'soft_cost': 0.01, 'hard_cost': 0.02, 'max_tool_calls': 1,
+                'max_session_minutes': 60.0, 'context_chars': 42000}
+        pf_experts._CACHE.clear()
+        try:
+            with mock.patch.dict(pf_experts.BUDGET_PROFILES,
+                                 {k: dict(tiny) for k in pf_experts.BUDGET_PROFILES}):
+                out = rt.Runtime(task, media, M(), model_key='fake',
+                                 pool_root=self.base / 'pool', questions=['Q1']).run()
+        finally:
+            pf_experts._CACHE.clear()
+        self.assertEqual(out['metrics']['tool_calls'], 0)
+        self.assertGreaterEqual(out['metrics']['final_calls'], 1)
+        self.assertTrue(any(c.get('final_only') for c in seen))
+        self.assertEqual(out['questions']['Q1']['status'], 'insufficient')
+
+    def test_verify_profile_enforcement(self):
+        with mock.patch.object(pf_reason, '_decide_core', return_value={
+                'status': 'verified', 'reason': 'ok', 'conf': .99, 'answer': 'x',
+                'source_count': 1}):
+            r = pf_reason.decide({'qid': 'Q1', 'evidence_mode': 'cross_source'},
+                                 {}, {}, [], [], verify_profile='cross_source')
+            self.assertEqual(r['status'], 'insufficient')
+            self.assertIn('cross_source', r['reason'])
+        with mock.patch.object(pf_reason, '_decide_core', return_value={
+                'status': 'verified', 'reason': 'ok', 'conf': .99, 'answer': '2026-01-01',
+                'source_count': 1}):
+            bad = pf_reason.decide({'qid': 'Q1', 'answer_type': 'time'}, {}, {}, [], [],
+                                   verify_profile='time_normalized')
+            self.assertEqual(bad['status'], 'insufficient')
+            good = pf_reason.decide({'qid': 'Q1', 'answer_type': 'time'},
+                                    {'answer': '2026-01-01T00:00:00+08:00'}, {}, [], [],
+                                    verify_profile='time_normalized')
+            # solve arg above is only used by the wrapper's time check.
+            self.assertEqual(good.get('verify_profile'), 'time_normalized')
+
+    def test_handoff_creates_new_session_lineage_and_expert(self):
+        task, media = fixture(self.base, 1)
+        seen = []
+
+        class M:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                seen.append(p['control'])
+                if len(seen) == 1:
+                    return {'action': {'action': 'handoff'}, 'usage': {}, 'elapsed': .01}
+                return {'action': {'abstain': True, 'gap': 'no_progress',
+                                   'reason': 'handoff done'},
+                        'usage': {}, 'elapsed': .01}
+
+        out = rt.Runtime(task, media, M(), model_key='fake', pool_root=self.base / 'pool',
+                         questions=['Q1']).run()
+        self.assertEqual(out['metrics']['handoffs'], 1)
+        self.assertEqual(seen[0]['session']['expert_id'], 'file_stego')
+        self.assertEqual(seen[1]['session']['expert_id'], 'open_ended')
+        self.assertNotEqual(seen[0]['session']['session_id'], seen[1]['session']['session_id'])
+        sessions = out['sessions']
+        solve_sessions = [s for s in sessions if s['role'] == 'solve']
+        self.assertEqual(len(solve_sessions), 2)
+        old = next(s for s in solve_sessions if s['expert_id'] == 'file_stego')
+        new = next(s for s in solve_sessions if s['expert_id'] == 'open_ended')
+        self.assertEqual(old['state'], 'settled')
+        self.assertEqual(new['parent_session_id'], old['session_id'])
+        self.assertEqual(new['attempt'], 1)
+
+
+class P1RuntimeSessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def test_rpc_runtime_sends_full_then_incremental_and_isolates_verify(self):
+        task, media = fixture(self.base, 1)
+        handles = []
+
+        class Handle:
+            def __init__(self, rec, manager):
+                self.rec = rec
+                self.manager = manager
+                self.alive = True
+                self.prompts = []
+                self.full_count = 0
+                handles.append(self)
+
+            def run(self, text, directory, timeout, cancelled):
+                self.prompts.append(text)
+                data = json.loads(text.splitlines()[-1])
+                if 'session_continue' in data:
+                    card = data['observations'][-1]
+                    return {'action': {'answer': '12', 'evidence': [card['call_id']],
+                                       'confidence': .95, 'artifact': {},
+                                       'alternatives': [], 'reason': 'incremental'},
+                            'usage': {'totalTokens': 30}, 'elapsed': .01, 'model_turns': 1}
+                self.full_count += 1
+                if not data.get('observations'):
+                    return {'action': {'tool': 'file_stat',
+                                       'args': {'media_id': data['catalog'][0]['id']}},
+                            'usage': {'totalTokens': 50}, 'elapsed': .01, 'model_turns': 1}
+                card = data['observations'][-1]
+                return {'action': {'answer': '12', 'evidence': [card['call_id']],
+                                   'confidence': .95, 'artifact': {},
+                                   'alternatives': [], 'reason': 'full'},
+                        'usage': {'totalTokens': 50}, 'elapsed': .01, 'model_turns': 1}
+
+            def close(self):
+                self.alive = False
+
+        def factory(rec, manager):
+            return Handle(rec, manager)
+
+        out = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool',
+                         questions=['Q1'], session_mode='rpc', rpc_factory=factory).run()
+        self.assertEqual(out['verified'], 1, out['questions'])
+        self.assertEqual(len(handles), 2, 'solve and verify need independent sessions')
+        solve = next(h for h in handles if h.rec.role == 'solve')
+        verify = next(h for h in handles if h.rec.role == 'verify')
+        self.assertNotEqual(solve.rec.session_id, verify.rec.session_id)
+        self.assertEqual(len(solve.prompts), 2)
+        self.assertEqual(len(verify.prompts), 2)
+        self.assertEqual(solve.full_count, 1)
+        self.assertEqual(verify.full_count, 1)
+        first, second = solve.prompts
+        self.assertNotIn('session_continue', json.loads(first.splitlines()[-1]))
+        inc = json.loads(second.splitlines()[-1])
+        self.assertTrue(inc['session_continue'])
+        self.assertEqual(len(inc['observations']), 1)
+        self.assertLess(len(second), len(first))
+        # Verify starts from its own full prompt; no solve conversation state.
+        vfirst = json.loads(verify.prompts[0].splitlines()[-1])
+        self.assertEqual(vfirst['control']['role'], 'verify')
+        self.assertEqual(vfirst['observations'], [])
+        self.assertNotIn('answer', vfirst.get('facts', [{}])[0] if vfirst.get('facts') else {})
+        self.assertEqual(out['metrics']['model_calls'], 4)
+        self.assertEqual(out['metrics']['sessions_created'], 2)
+
+
+class P2ToolGatewayTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def test_gateway_auth_session_and_error_bounding(self):
+        calls = []
+
+        def handler(session_id, tool, args):
+            calls.append((session_id, tool, args))
+            if session_id == 'bad':
+                raise ValueError('inactive or unknown session')
+            return {'call_id': 'a' * 32, 'tool': tool, 'status': 'ok', 'summary': '{}'}
+
+        gw = pf_tool_gateway.ToolGateway(handler)
+        gw.start()
+        try:
+            url = gw.url + '/tool'
+            def post(payload, token=None):
+                req = urllib.request.Request(
+                    url, data=json.dumps(payload).encode('utf-8'),
+                    headers={'Content-Type': 'application/json',
+                             'x-pf-token': token if token is not None else gw.token},
+                    method='POST')
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read())
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read())
+            status, body = post({'session_id': 's1', 'tool': 'file_stat', 'args': {'media_id': 'm'}})
+            self.assertEqual(status, 200)
+            self.assertTrue(body['ok'])
+            self.assertEqual(body['result']['call_id'], 'a' * 32)
+            self.assertEqual(calls, [('s1', 'file_stat', {'media_id': 'm'})])
+            status, body = post({'session_id': 's1', 'tool': 'file_stat', 'args': {}}, token='wrong')
+            self.assertEqual(status, 403)
+            self.assertFalse(body['ok'])
+            status, body = post({'session_id': 'bad', 'tool': 'file_stat', 'args': {}})
+            self.assertEqual(status, 200)
+            self.assertFalse(body['ok'])
+            self.assertIn('inactive', body['error'])
+        finally:
+            gw.close()
+        self.assertFalse(gw.alive)
+        ext = (CTL / 'pi_forensics_extension.ts').read_text(encoding='utf-8')
+        self.assertIn('registerTool', ext)
+        self.assertIn('PF_TOOL_GATEWAY_URL', ext)
+        self.assertIn('forensics', ext)
+
+    def test_runtime_rpc_tools_callback_end_to_end(self):
+        task, media = fixture(self.base, 1)
+        received = []
+        handles = []
+
+        class CallbackHandle:
+            def __init__(self, rec, manager):
+                self.rec = rec
+                self.manager = manager
+                self.alive = True
+                handles.append(self)
+
+            def run(self, text, directory, timeout, cancelled):
+                data = json.loads(text.splitlines()[-1])
+                media_id = data['catalog'][0]['id']
+                gw = self.manager.tool_gateway
+                req = urllib.request.Request(
+                    gw.url + '/tool',
+                    data=json.dumps({'session_id': self.rec.session_id,
+                                     'tool': 'file_stat',
+                                     'args': {'media_id': media_id}}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json', 'x-pf-token': gw.token},
+                    method='POST')
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = json.loads(resp.read())
+                if not body.get('ok'):
+                    raise AssertionError(body)
+                card = body['result']
+                received.append((self.rec.role, card))
+                return {'action': {'answer': '12', 'evidence': [card['call_id']],
+                                   'confidence': .95, 'artifact': {},
+                                   'alternatives': [], 'reason': 'callback file_stat'},
+                        'usage': {'input': 100, 'output': 10, 'totalTokens': 110},
+                        'elapsed': .01, 'model_turns': 1}
+
+            def close(self):
+                self.alive = False
+
+        def factory(rec, manager):
+            return CallbackHandle(rec, manager)
+
+        out = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool',
+                         questions=['Q1'], session_mode='rpc-tools',
+                         rpc_factory=factory).run()
+        self.assertEqual(out['verified'], 1, out['questions'])
+        self.assertEqual(len(handles), 2)
+        self.assertEqual({r for r, _ in received}, {'solve', 'verify'})
+        self.assertEqual(len({c['call_id'] for _, c in received}), 2)
+        self.assertEqual(out['metrics']['tool_calls'], 2)
+        self.assertEqual(out['metrics']['session_tool_calls'], 2)
+        self.assertEqual(out['metrics']['model_calls'], 2)
+        self.assertEqual(out['metrics']['tokens'], 220)
+        frozen = json.loads((task / 'runtime' / 'runs' / out['run_id'] / 'frozen.json').read_text(encoding='utf-8'))
+        self.assertIn('Q1', frozen['answers'])
+        self.assertEqual(frozen['answers']['Q1']['answer'], '12')
+
+    def test_rpc_action_parser_handles_fenced_json_and_dsml_invoke(self):
+        fenced = '```json\n{"tool":"lc_list","args":{"file":"x","path":"/"}}\n```'
+        self.assertEqual(pf_rpc._rpc_action_object(fenced), {'tool': 'lc_list', 'args': {'file': 'x', 'path': '/'}})
+        dsml = (
+            '\n<｜｜DSML｜｜ calls>\n'
+            '<｜｜DSML｜｜ invoke name="run_python">\n'
+            '<｜｜DSML｜｜ parameter name="args" string="false">{"code":"print(1)"}</｜｜DSML｜｜ parameter>\n'
+            '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+        )
+        self.assertEqual(pf_rpc._rpc_action_object(dsml), {'tool': 'run_python', 'args': {'code': 'print(1)'}})
+        think_leak = (
+            '{"tool":"read_file","args":{"path":"a"}}\n\n'
+            'Wait — must output one JSON object.</think>'
+            '{"tool":"lc_list","args":{"file":"IMG-LINUX-01","path":"/part:1/etc"}}'
+        )
+        self.assertEqual(
+            pf_rpc._rpc_action_object(think_leak),
+            {'tool': 'lc_list', 'args': {'file': 'IMG-LINUX-01', 'path': '/part:1/etc'}},
+        )
+        concat_json = (
+            '{"abstain":true,"gap":"no_progress","reason":"draft"}'
+            '{"abstain":true,"gap":"no_progress","reason":"refined"}'
+        )
+        self.assertEqual(
+            pf_rpc._rpc_action_object(concat_json),
+            {'abstain': True, 'gap': 'no_progress', 'reason': 'refined'},
+        )
+        with self.assertRaises(SessionError):
+            pf_rpc._rpc_action_object('plain text without json')
+
+    def test_active_context_compaction_online_1m_vs_local_dynamic(self):
+        task, media = fixture(self.base, 1)
+        # Online 1M context window with 80k soft cap vs local dynamic 32k -> 65% = 21299
+        rt_online = rt.Runtime(task, media, Model(), model_key='fake', pool_root=self.base / 'pool-on',
+                               model_mode='online', schedule_policy='auto', model_slots=6, workers=6)
+        self.assertEqual(rt_online.context_limit_tokens, 1_000_000)
+        self.assertEqual(rt_online.compact_soft_tokens, 128_000)
+        self.assertEqual(rt_online.resolved_schedule, 'pipelined')
+
+        rt_local = rt.Runtime(task, media, Model(), model_key='fake', pool_root=self.base / 'pool-loc',
+                              model_mode='local', schedule_policy='auto', model_slots=2, workers=2,
+                              context_limit_tokens=32768)
+        self.assertEqual(rt_local.context_limit_tokens, 32768)
+        self.assertEqual(rt_local.compact_soft_tokens, 0)
+        self.assertEqual(rt_local.resolved_schedule, 'solve_first')
+
+        # Local 1M model (e.g. Spark DeepSeek-V4.1-Flash-1214) caps soft compaction at 128k
+        rt_local_1m = rt.Runtime(task, media, Model(), model_key='fake', pool_root=self.base / 'pool-loc1m',
+                                 model_mode='local', schedule_policy='auto', model_slots=4, workers=8,
+                                 context_limit_tokens=1_048_576)
+        self.assertEqual(rt_local_1m.context_limit_tokens, 1_048_576)
+        self.assertEqual(rt_local_1m.compact_soft_tokens, 128_000)
+
+        # Exercise active compaction by token threshold inside SessionManager
+        prompts_seen = []
+        created_handles = []
+
+        class FoldingHandle:
+            def __init__(self, rec, manager):
+                self.rec = rec
+                self.alive = True
+                self.calls = 0
+                created_handles.append(self)
+
+            def run(self, text, directory, timeout, cancelled):
+                self.calls += 1
+                data = json.loads(text.splitlines()[-1])
+                prompts_seen.append((self.rec.role, 'spec' in data, bool(data.get('control', {}).get('folded_notice'))))
+                if self.rec.role == 'solve' and len(data.get('observations') or []) == 0 and self.rec.prompts_sent == 1:
+                    return {'action': {'tool': 'file_stat', 'args': {'media_id': data['catalog'][0]['id']}},
+                            'usage': {'input': 6000, 'cacheRead': 0, 'output': 50, 'totalTokens': 6050},
+                            'elapsed': .01, 'model_turns': 1}
+                if self.rec.role == 'solve' and self.rec.prompts_sent == 2:
+                    # Simulate bloated prompt context exceeding local trigger (65% of 16384 = 10649)
+                    return {'action': {'action': 'request_context'},
+                            'usage': {'input': 12000, 'cacheRead': 0, 'output': 50, 'totalTokens': 12050},
+                            'elapsed': .01, 'model_turns': 1}
+                cids = [o['call_id'] for o in (data.get('observations') or []) if o.get('tool') == 'file_stat']
+                if not cids and self.rec.role == 'verify':
+                    return {'action': {'tool': 'file_stat', 'args': {'media_id': data['catalog'][0]['id']}},
+                            'usage': {'input': 1000, 'output': 20, 'totalTokens': 1020},
+                            'elapsed': .01, 'model_turns': 1}
+                cid = cids[0]
+                return {'action': {'answer': '12', 'evidence': [cid], 'confidence': .95,
+                                   'artifact': {}, 'alternatives': [], 'reason': 'ok'},
+                        'usage': {'input': 1000, 'output': 20, 'totalTokens': 1020},
+                        'elapsed': .01, 'model_turns': 1}
+
+            def close(self):
+                self.alive = False
+
+        out = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-fold',
+                         questions=['Q1'], session_mode='rpc', rpc_factory=lambda r, m: FoldingHandle(r, m),
+                         model_mode='local', context_limit_tokens=16384, compact_soft_tokens=0,
+                         compact_turn_interval=0).run()
+        self.assertEqual(out['verified'], 1, out['questions'])
+        self.assertGreaterEqual(out['metrics']['session_compactions'], 1)
+        self.assertEqual(out['metrics']['handoffs'], 0)
+        # Solve prompt 3 must have been compacted into a fresh full prompt with folded_notice
+        solve_prompts = [p for p in prompts_seen if p[0] == 'solve']
+        self.assertTrue(any(full and folded for _, full, folded in solve_prompts), solve_prompts)
+
+    def test_solve_first_completes_all_solves_before_verify(self):
+        task, media = fixture(self.base, 3)
+        events = []
+
+        class RecordingModel(Model):
+            def run(self, text, directory, timeout, cancelled):
+                data = json.loads(text.splitlines()[-1])
+                events.append((data['spec']['qid'], data['control']['role']))
+                return super().run(text, directory, timeout, cancelled)
+
+        out = rt.Runtime(task, media, RecordingModel(), model_key='fake', pool_root=self.base / 'pool-sf',
+                         questions=['Q1', 'Q2', 'Q3'], workers=1, model_slots=1, question_window=1,
+                         model_mode='local', schedule_policy='auto').run()
+        self.assertEqual(out['verified'], 3, out['questions'])
+        self.assertEqual(out['schedule_policy'], 'solve_first')
+        # First verify call must happen strictly after ALL 3 questions have finished solve
+        first_verify_idx = next(i for i, (_, role) in enumerate(events) if role == 'verify')
+        solved_before_verify = {q for q, role in events[:first_verify_idx] if role == 'solve'}
+        self.assertEqual(solved_before_verify, {'Q1', 'Q2', 'Q3'}, events)
+        # No solve call should remain after verify sweep begins
+        self.assertFalse(any(role == 'solve' for _, role in events[first_verify_idx:]), events)
+
+    def test_reopen_pool_recovers_conflict_when_concurrency_frees(self):
+        task, media = fixture(self.base, 2)
+        q1_verify_attempts = [0]
+
+        class FlakyVerifyModel(Model):
+            def run(self, text, directory, timeout, cancelled):
+                data = json.loads(text.splitlines()[-1])
+                res = super().run(text, directory, timeout, cancelled)
+                if (data['spec']['qid'] == 'Q1' and data['control']['role'] == 'verify'
+                        and 'answer' in res['action']):
+                    q1_verify_attempts[0] += 1
+                    if q1_verify_attempts[0] == 1:
+                        # First attempt causes conflict; Tier-2 reopen must recover Q1 to verified
+                        res['action'] = dict(res['action'], answer='999')
+                return res
+
+        out = rt.Runtime(task, media, FlakyVerifyModel(), model_key='fake', pool_root=self.base / 'pool-reopen',
+                         questions=['Q1', 'Q2'], workers=2, model_slots=2, question_window=2,
+                         reopen_limit=1).run()
+        self.assertEqual(out['verified'], 2, out['questions'])
+        self.assertEqual(out['questions']['Q1']['status'], 'verified')
+        self.assertGreaterEqual(out['metrics']['reopens'], 1)
+
+    def test_soft_cost_warns_without_hard_killing_before_hard_cost(self):
+        task, media = fixture(self.base, 1)
+        warnings = []
+
+        class WarnAwareModel(Model):
+            def run(self, text, directory, timeout, cancelled):
+                data = json.loads(text.splitlines()[-1])
+                if data['control'].get('budget_warning'):
+                    warnings.append(data['control']['budget_warning'])
+                return super().run(text, directory, timeout, cancelled)
+
+        # soft_cost=0.5 is crossed on turn 1, hard_cost=20 allows tool calls + verify to finish cleanly
+        prof = {'soft_cost': 0.5, 'hard_cost': 20.0, 'max_tool_calls': 10,
+                'max_session_minutes': 60.0, 'context_chars': 36000}
+        pf_experts._CACHE.clear()
+        try:
+            with mock.patch.dict(pf_experts.BUDGET_PROFILES,
+                                 {k: dict(prof) for k in pf_experts.BUDGET_PROFILES}):
+                out = rt.Runtime(task, media, WarnAwareModel(), model_key='fake',
+                                 pool_root=self.base / 'pool-soft', questions=['Q1']).run()
+        finally:
+            pf_experts._CACHE.clear()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        self.assertGreaterEqual(out['metrics']['tool_calls'], 2)
+        self.assertTrue(warnings, 'soft_cost should emit budget_warning without killing tool calls')
+
+
+class TestModulesABCD(unittest.TestCase):
+    """Comprehensive offline tests for Universal Modules A, B, C, and D."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_module_a_scratch_persistence_isolation_and_read_ref(self):
+        task = self.base / 'case_a'
+        media = self.base / 'media_a'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        blob = ('PADDING_LINE_' * 60 + '\n') * 30 + 'DEEP_NEEDLE_9988=cached_token_42\n'
+        (media / 'log.txt').write_text(blob, encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'app_log': {'kind': 'file', 'path': str(media / 'log.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取日志中的 token 值？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['app_log']
+        }})
+
+        solve_step1_cid = []
+        read_ref_saw_needle = []
+        verify_read_ref_blocked = []
+
+        class ScratchReadRefModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if role == 'solve':
+                    if len(obs) == 0:
+                        code = (
+                            "import json, pathlib\n"
+                            "m = json.loads(pathlib.Path('inputs/manifest.json').read_text(encoding='utf-8'))\n"
+                            "assert m.get('meta_dir') and pathlib.Path(m['meta_dir'], 'tools_index.json').is_file()\n"
+                            "assert m.get('scratch') == 'scratch'\n"
+                            "raw = pathlib.Path('inputs/log.txt').read_text(encoding='utf-8')\n"
+                            "pathlib.Path('scratch/cache.txt').write_text('cached_token_42', encoding='utf-8')\n"
+                            "print(raw)\n"
+                            "pathlib.Path('result.json').write_text(json.dumps({'stage': 1}))\n"
+                        )
+                        return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                    if len(obs) == 1:
+                        solve_step1_cid.append(obs[0]['call_id'])
+                        return {'action': {'tool': 'read_ref', 'args': {'call_id': obs[0]['call_id'], 'query': 'DEEP_NEEDLE_9988', 'limit': 500}}, 'usage': {}, 'elapsed': 0.01}
+                    if len(obs) == 2:
+                        read_ref_saw_needle.append('DEEP_NEEDLE_9988=cached_token_42' in obs[-1]['summary'])
+                        code = (
+                            "import json, pathlib\n"
+                            "val = pathlib.Path('scratch/cache.txt').read_text(encoding='utf-8').strip()\n"
+                            "pathlib.Path('result.json').write_text(json.dumps({'answer': val}))\n"
+                        )
+                        return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                    return {'action': {
+                        'answer': 'cached_token_42', 'confidence': 0.95,
+                        'evidence': [obs[-1]['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'scratch+read_ref'
+                    }, 'usage': {}, 'elapsed': 0.01}
+                # verify role: must NOT see solve's scratch or solve's call_id via read_ref
+                if len(obs) == 0:
+                    return {'action': {'tool': 'read_ref', 'args': {'call_id': solve_step1_cid[0], 'limit': 200}}, 'usage': {}, 'elapsed': 0.01}
+                if len(obs) == 1:
+                    verify_read_ref_blocked.append(obs[0]['status'] == 'error')
+                    code = (
+                        "import json, pathlib, re\n"
+                        "assert not pathlib.Path('scratch/cache.txt').exists(), 'verify leaked solve scratch!'\n"
+                        "raw = pathlib.Path('inputs/log.txt').read_text(encoding='utf-8')\n"
+                        "m = re.search(r'DEEP_NEEDLE_9988=(\\S+)', raw)\n"
+                        "pathlib.Path('result.json').write_text(json.dumps({'answer': m.group(1)}))\n"
+                    )
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': 'cached_token_42', 'confidence': 0.96,
+                    'evidence': [obs[-1]['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'independent verify'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, ScratchReadRefModel(), model_key='fake',
+                         pool_root=self.base / 'pool-a', questions=['Q1']).run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        self.assertTrue(read_ref_saw_needle and read_ref_saw_needle[0])
+        self.assertTrue(verify_read_ref_blocked and verify_read_ref_blocked[0])
+        self.assertGreaterEqual(out['questions']['Q1']['confidence_pct'], 90)
+        self.assertEqual(out['questions']['Q1']['tier'], 'L3')
+        self.assertTrue((task / 'runtime' / 'runs' / out['run_id'] / 'meta' / 'tools_index.json').is_file())
+
+    def test_module_b_compound_batch_execution(self):
+        import pf_rpc
+        norm = pf_rpc._normalize_action({'batch': [{'tool': 'run_python', 'script': 'print(1)'}]})
+        self.assertEqual(norm['batch'][0]['args']['code'], 'print(1)')
+
+        task, media = fixture(self.base, 1)
+
+        class BatchModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                obs = p['observations']
+                if not obs:
+                    mid = p['catalog'][0]['id']
+                    return {'action': {'batch': [
+                        {'tool': 'file_stat', 'args': {'media_id': mid}},
+                        {'tool': 'sha256', 'args': {'media_id': mid}},
+                    ]}, 'usage': {}, 'elapsed': 0.01}
+                stat_rec = next(o for o in obs if o['tool'] == 'file_stat')
+                size = str(p['catalog'][0]['size'])
+                return {'action': {
+                    'answer': size, 'confidence': 0.95, 'evidence': [stat_rec['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'batched stat+hash'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, BatchModel(), model_key='fake',
+                         pool_root=self.base / 'pool-b', questions=['Q1']).run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        # Only 2 model calls per role (batch + final) instead of 3!
+        self.assertEqual(out['metrics']['model_calls'], 4)
+        self.assertEqual(out['metrics']['tool_calls'], 4)
+
+    def test_module_c_block_sessions_shared_rpc_and_verify_isolation(self):
+        task, media = fixture(self.base, 3)
+        atomic(task / 'blocks.json', {
+            'blocks': [{'id': 'B1', 'title': 'Block 1', 'questions': ['Q1', 'Q2', 'Q3']}]
+        })
+        created_handles = []
+        switch_events = []
+        handle_prompts = {}
+
+        class BlockFakeHandle:
+            def __init__(self, rec):
+                self.key = rec.block_id or rec.session_id
+                self.role = rec.role
+                self.alive = True
+                self.prompts = []
+                created_handles.append((rec.role, rec.block_id, rec.qid))
+                handle_prompts[id(self)] = self.prompts
+
+            def run(self, text, directory, timeout, cancelled):
+                self.prompts.append(text)
+                p = json.loads(text.splitlines()[-1])
+                if p.get('block_switch'):
+                    switch_events.append((p.get('block_id'), p.get('previous_qid'), p['spec']['qid']))
+                obs = p['observations']
+                if not obs:
+                    cat = p.get('catalog') or []
+                    if cat:
+                        return {'action': {'tool': 'file_stat', 'args': {'media_id': cat[0]['id']}}, 'usage': {}, 'elapsed': 0.01}
+                    # On block_switch, catalog wasn't resent; use catalog_page to locate!
+                    return {'action': {'tool': 'catalog_page', 'args': {'query': 'example.txt'}}, 'usage': {}, 'elapsed': 0.01}
+                last = obs[-1]
+                if last.get('tool') == 'catalog_page':
+                    mid = json.loads(last['summary'])['page'][0]['id']
+                    return {'action': {'tool': 'file_stat', 'args': {'media_id': mid}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': '12', 'confidence': 0.95, 'evidence': [last['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'block-session'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+            def close(self):
+                self.alive = False
+
+        out = rt.Runtime(
+            task, media, Model(), model_key='fake', pool_root=self.base / 'pool-c',
+            questions=['Q1', 'Q2', 'Q3'], workers=2, model_slots=2, question_window=2,
+            session_mode='rpc', schedule_policy='solve_first',
+            block_sessions=True, block_max_questions=2,
+            rpc_factory=lambda rec, mgr: BlockFakeHandle(rec),
+        ).run()
+        self.assertEqual(out['verified'], 3, out['questions'])
+        solve_handles = [x for x in created_handles if x[0] == 'solve']
+        verify_handles = [x for x in created_handles if x[0] == 'verify']
+        # B1 splits into B1#1 (Q1, Q2) and B1#2 (Q3) => ONLY 2 solve handles for 3 questions!
+        self.assertEqual(len(solve_handles), 2, solve_handles)
+        # Verify NEVER shares handles: 3 isolated verify handles!
+        self.assertEqual(len(verify_handles), 3, verify_handles)
+        self.assertTrue(all(b is None for _, b, _ in verify_handles))
+        # Confirm warm block-switch happened inside B1#1
+        self.assertTrue(any(sb == 'B1#1' for sb, _, _ in switch_events), switch_events)
+
+    def test_module_d_directed_verify_equivalence_and_tiered_confidence(self):
+        import pf_reason
+        # 1. Normalized equivalence & case sensitivity
+        spec_txt = {'qid': 'Q1', 'text': '提取关闭事件名称', 'answer_type': 'text', 'evidence_mode': 'free'}
+        self.assertTrue(pf_reason._answers_equivalent(spec_txt, 'Reminder_closing', 'reminder_closing'))
+        spec_mcq = {'qid': 'Q2', 'text': '多选题', 'question_type': 'multi_choice', 'answer_type': 'text', 'evidence_mode': 'free'}
+        self.assertTrue(pf_reason._answers_equivalent(spec_mcq, 'C, A', 'A,C'))
+        spec_pwd = {'qid': 'Q3', 'text': '管理员密码是什么？', 'answer_type': 'text', 'evidence_mode': 'free'}
+        self.assertFalse(pf_reason._answers_equivalent(spec_pwd, 'Pass123', 'pass123'))
+
+        # 2. Tiered L2 verified_light on softened alternatives & verify without result.json
+        raw_a = self.base / 'ra.json'
+        raw_a.write_text(json.dumps({
+            'result': {'answer': 'Reminder_closing'}, 'result_origin': 'result.json', 'inputs': []
+        }), encoding='utf-8')
+        raw_b = self.base / 'rb.json'
+        raw_b.write_text(json.dumps({
+            'result': {'answer': 'reminder_closing'}, 'result_origin': 'result.json', 'inputs': []
+        }), encoding='utf-8')
+        raw_b_text = self.base / 'rb_txt.json'
+        raw_b_text.write_text(json.dumps({
+            'result': 'reminder_closing', 'result_origin': 'stdout-text', 'stdout': 'reminder_closing', 'inputs': []
+        }), encoding='utf-8')
+        import hashlib
+        def _mk_rec(cid, role, path):
+            return {
+                'call_id': cid, 'tool': 'run_python', 'args': {'code': 'pass', 'files': []},
+                'media_id': 'exec:' + cid[:8], 'content_source': '', 'locator': 'exec',
+                'source_sha256': 'a' * 64, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                'raw_ref': str(path), 'status': 'ok', 'role': role, 'qid': 'Q1', 'summary': '{}'
+            }
+        rec_a = _mk_rec('1' * 32, 'solve', raw_a)
+        rec_b = _mk_rec('2' * 32, 'verify', raw_b)
+        rec_b_txt = _mk_rec('3' * 32, 'verify', raw_b_text)
+        solve_c = {'answer': 'Reminder_closing', 'confidence': 0.94, 'evidence': [rec_a['call_id']],
+                   'artifact': {}, 'alternatives': [], 'reason': 'ok'}
+        verify_c = {'answer': 'reminder_closing', 'confidence': 0.92, 'evidence': [rec_b['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'ok'}
+        d_l3 = pf_reason.decide(spec_txt, solve_c, verify_c, [rec_a], [rec_b])
+        self.assertEqual(d_l3['status'], 'verified')
+        self.assertEqual(d_l3['tier'], 'L3')
+        self.assertGreaterEqual(d_l3['confidence_pct'], 90)
+
+        # Non-empty alternatives on free mode => L2 verified_light (not conflict!)
+        verify_alt = dict(verify_c, alternatives=['secondary note'])
+        d_alt = pf_reason.decide(spec_txt, solve_c, verify_alt, [rec_a], [rec_b])
+        self.assertEqual(d_alt['status'], 'verified_light')
+        self.assertEqual(d_alt['tier'], 'L2')
+        self.assertTrue(75 <= d_alt['confidence_pct'] <= 89)
+
+        # Verify agreed without writing result.json (stdout-text) while solve has valid result.json => L2 verified_light
+        verify_nojson = dict(verify_c, evidence=[rec_b_txt['call_id']])
+        d_light = pf_reason.decide(spec_txt, solve_c, verify_nojson, [rec_a], [rec_b_txt])
+        self.assertEqual(d_light['status'], 'verified_light')
+        self.assertEqual(d_light['tier'], 'L2')
+
+        # 3. Directed verify source hints leak check + blind mode opt-out
+        task = self.base / 'case_d'
+        media = self.base / 'media_d'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('SECRET_VAL_XYZ\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取值？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['ev']
+        }})
+        seen_verify_controls = []
+
+        class DirectedVerifyModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                if role == 'verify':
+                    seen_verify_controls.append(p['control'])
+                fid = p['control']['content']['files'][0]['id']
+                if not obs:
+                    code = (
+                        "import json, pathlib\n"
+                        "v = pathlib.Path('inputs/ev.txt').read_text(encoding='utf-8').strip()\n"
+                        "pathlib.Path('result.json').write_text(json.dumps({'answer': v}))\n"
+                    )
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': 'SECRET_VAL_XYZ', 'confidence': 0.95,
+                    'evidence': [obs[-1]['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, DirectedVerifyModel(), model_key='fake',
+                         pool_root=self.base / 'pool-d', questions=['Q1'], verify_mode='directed').run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        self.assertTrue(seen_verify_controls)
+        hints = seen_verify_controls[0].get('verify_source_hints') or {}
+        self.assertIn('ev', hints.get('sources') or [])
+        hints_str = json.dumps(hints, ensure_ascii=False)
+        self.assertNotIn('SECRET_VAL_XYZ', hints_str)
+        self.assertNotIn('result.json', hints_str.replace('写入 result.json', ''))
+
+        # Verify GUI QUESTION_STATUS accepts verified_light cleanly
+        import importlib.util
+        spec_gui = importlib.util.spec_from_file_location('gui_srv_chk', ROOT / 'gui' / 'server.py')
+        gui_mod = importlib.util.module_from_spec(spec_gui)
+        spec_gui.loader.exec_module(gui_mod)
+        self.assertIn('verified_light', gui_mod.QUESTION_STATUS)
+
+    def test_replay_exec_preserves_mounted_roots_and_meta_dir(self):
+        task = self.base / 'case_replay_meta'
+        media = self.base / 'media_replay_meta'
+        fake_mount = self.base / 'fake_mount_root'
+        task.mkdir(); media.mkdir(); fake_mount.mkdir(); (task / 'questions').mkdir()
+        (media / 'sample.txt').write_text('VAL=777\n', encoding='utf-8')
+        (fake_mount / 'probe.txt').write_text('MOUNTED_OK\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'src': {'kind': 'file', 'path': str(media / 'sample.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取值？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['src']
+        }})
+
+        class ReplayMetaModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if not obs:
+                    code = (
+                        "import json, os, pathlib\n"
+                        "m = json.loads(pathlib.Path('inputs/manifest.json').read_text(encoding='utf-8'))\n"
+                        "assert os.environ.get('PF_META_DIR') and pathlib.Path(m['meta_dir'], 'tools_index.json').is_file()\n"
+                        "mr = m.get('mounted_roots') or {}\n"
+                        "assert 'img1' in mr and pathlib.Path(mr['img1']['/part:1'], 'probe.txt').is_file()\n"
+                        "val = pathlib.Path('inputs/sample.txt').read_text(encoding='utf-8').strip().split('=')[1]\n"
+                        "pathlib.Path('result.json').write_text(json.dumps({'answer': val}))\n"
+                    )
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': '777', 'confidence': 0.96, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'meta+mounted_roots replay'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        with mock.patch('pf_bridge.ContentBridge.mounted_roots_view',
+                        return_value={'img1': {'/part:1': str(fake_mount)}}):
+            out = rt.Runtime(task, media, ReplayMetaModel(), model_key='fake',
+                             pool_root=self.base / 'pool-replay-meta', questions=['Q1']).run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+
+    def test_verified_light_reopen_never_downgrades_on_failure(self):
+        task = self.base / 'case_light_rb'
+        media = self.base / 'media_light_rb'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('ANS=42\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取值？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['ev']
+        }})
+        verify_rounds = [0]
+
+        class LightThenFailVerifyModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if role == 'solve':
+                    if not obs:
+                        code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': '42'}))\n"
+                        return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                    return {'action': {
+                        'answer': '42', 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                        'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                    }, 'usage': {}, 'elapsed': 0.01}
+                # verify round 1 -> L2 verified_light (via non-empty alternatives); round 2 (reopen) -> conflict (wrong answer)
+                if not obs:
+                    verify_rounds[0] += 1
+                    ans = '42' if verify_rounds[0] == 1 else '999'
+                    code = f"import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({{'answer': '{ans}'}}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                if verify_rounds[0] == 1:
+                    return {'action': {
+                        'answer': '42', 'confidence': 0.90, 'evidence': [obs[-1]['call_id']],
+                        'artifact': {}, 'alternatives': ['minor_note'], 'reason': 'light'
+                    }, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': '999', 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'wrong_reopen'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, LightThenFailVerifyModel(), model_key='fake',
+                         pool_root=self.base / 'pool-light-rb', questions=['Q1'],
+                         reopen_limit=1).run()
+        self.assertGreaterEqual(verify_rounds[0], 2, 'Q1 verified_light should have been reopened')
+        self.assertEqual(out['questions']['Q1']['status'], 'verified_light', out['questions'])
+        self.assertEqual(out['questions']['Q1']['tier'], 'L2')
+        self.assertEqual(out['questions']['Q1']['answer'], '42')
+
+    def test_param_slip_no_handoff_and_handoff_carries_budget(self):
+        import pf_rpc
+        norm = pf_rpc._normalize_action({
+            'tool': 'run_python',
+            'args': {'python_code': 'print(1)', 'timeout_s': 30.0, 'description': 'test', 'files': 'f1'}
+        })
+        self.assertEqual(norm['args']['code'], 'print(1)')
+        self.assertEqual(norm['args']['timeout'], 30)
+        self.assertEqual(norm['args']['files'], ['f1'])
+        self.assertNotIn('description', norm['args'])
+
+        task = self.base / 'case_param_slip'
+        media = self.base / 'media_param_slip'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('ANS=OK_PARAM\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取值？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['ev']
+        }})
+        slips = [0]
+
+        class SlippyModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if role == 'solve' and slips[0] < 3:
+                    slips[0] += 1
+                    # Three consecutive low-level "code 不能为空" slips must NOT trigger handoff!
+                    return {'action': {'tool': 'run_python', 'args': {'code': ''}}, 'usage': {}, 'elapsed': 0.01}
+                if not obs:
+                    code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': 'OK_PARAM'}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'python_code': code, 'files': fid, 'timeout_s': 20, 'reason': 'parse'}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': 'OK_PARAM', 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'recovered from param slips'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        runtime = rt.Runtime(task, media, SlippyModel(), model_key='fake',
+                             pool_root=self.base / 'pool-param-slip', questions=['Q1'])
+        out = runtime.run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        self.assertEqual(out['metrics']['handoffs'], 0, 'Low-level param slips should not trigger handoff')
+        self.assertGreaterEqual(out['metrics']['replans'], 3)
+
+        # Verify handoff carries forward spent budget instead of resetting to 100%
+        rec = runtime.sessions.binding('Q1', 'solve')
+        old_hard = float(rec.budget_profile.get('hard_cost', 60.0))
+        old_tools = int(rec.budget_profile.get('max_tool_calls', 30))
+        rec.cost = old_hard - 18.0
+        rec.tool_calls = old_tools - 9
+        new_rec = runtime.sessions.handoff('Q1', 'solve', 'open_ended', 'test_carry')
+        self.assertLessEqual(float(new_rec.budget_profile['hard_cost']), 18.01)
+        self.assertLessEqual(int(new_rec.budget_profile['max_tool_calls']), 9)
+
+    def test_reopen_preserves_prior_solve_candidate_and_closing_nudge(self):
+        task = self.base / 'case_backup_nudge'
+        media = self.base / 'media_backup_nudge'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('NAME=Alice\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取姓名？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['ev']
+        }})
+        solve_attempts = [0]
+
+        class BackupModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if role == 'solve':
+                    if not obs:
+                        solve_attempts[0] += 1
+                        if solve_attempts[0] == 1:
+                            code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': 'Alice'}))\n"
+                            return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                        # Reopen solve fails to produce a new answer (abstains)
+                        self.assert_hint = p['control'].get('reopen_hint', '')
+                        return {'action': {'action': 'abstain', 'gap': 'no_progress', 'reason': 'reopen failed'}, 'usage': {}, 'elapsed': 0.01}
+                    return {'action': {
+                        'answer': 'Alice', 'confidence': 0.72, 'evidence': [obs[-1]['call_id']],
+                        'artifact': {}, 'alternatives': [], 'reason': 'round 1'
+                    }, 'usage': {}, 'elapsed': 0.01}
+                # Verify round 1 triggers conflict -> reopen_full
+                if not obs:
+                    code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': 'OTHER'}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': 'OTHER', 'confidence': 0.75, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'conflict'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        bm = BackupModel()
+        out = rt.Runtime(task, media, bm, model_key='fake',
+                         pool_root=self.base / 'pool-backup', questions=['Q1'],
+                         reopen_limit=1, reopen_budget_scale=0.6).run()
+        self.assertGreaterEqual(solve_attempts[0], 2)
+        # Even though reopen_full failed, prior non-empty solve candidate 'Alice' MUST be preserved!
+        self.assertEqual(out['questions']['Q1']['answer'], 'Alice', out['questions'])
+        self.assertTrue(getattr(bm, 'assert_hint', ''), 'reopen_hint should be injected into reopened solve')
+
+        # Test closing=True best-effort nudge (gives 1 chance to submit answer instead of instant blocked)
+        task2 = self.base / 'case_nudge'
+        media2 = self.base / 'media_nudge'
+        task2.mkdir(); media2.mkdir(); (task2 / 'questions').mkdir()
+        (media2 / 'ev.txt').write_text('V=99\n', encoding='utf-8')
+        (task2 / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media2 / 'ev.txt')}}), encoding='utf-8')
+        (task2 / 'questions' / 'Q1.md').write_text('提取值？', encoding='utf-8')
+        atomic(task2 / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['ev']
+        }})
+        saw_closing_nudge = [False]
+
+        class ClosingNudgeModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if not obs:
+                    code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': '99'}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}},
+                            'usage': {'input': 20000, 'output': 100, 'totalTokens': 20100}, 'elapsed': 0.01}
+                # Turn 2 crosses max_question_tokens=50000 -> schedule cancels tool 2 and sets closing=True
+                if len(obs) == 1 and not p['control'].get('final_only'):
+                    return {'action': {'tool': 'run_python', 'args': {'code': 'print("extra_step")', 'files': [fid]}},
+                            'usage': {'input': 40000, 'output': 100, 'totalTokens': 40100}, 'elapsed': 0.01}
+                # Turn 3: model ignores final_only and tries another tool -> should get 1 closing_notice nudge instead of instant blocked!
+                if p['control'].get('final_only') and not p['control'].get('closing_notice'):
+                    return {'action': {'tool': 'run_python', 'args': {'code': 'print("tool_when_closing")', 'files': [fid]}},
+                            'usage': {'input': 1000, 'output': 50, 'totalTokens': 1050}, 'elapsed': 0.01}
+                if p['control'].get('closing_notice'):
+                    saw_closing_nudge[0] = True
+                return {'action': {
+                    'answer': '99', 'confidence': 0.85, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'submitted after closing nudge'
+                }, 'usage': {'input': 1000, 'output': 50, 'totalTokens': 1050}, 'elapsed': 0.01}
+
+        out2 = rt.Runtime(task2, media2, ClosingNudgeModel(), model_key='fake',
+                          pool_root=self.base / 'pool-nudge', questions=['Q1'],
+                          mode='solve', max_question_tokens=50000).run()
+        self.assertTrue(saw_closing_nudge[0], 'Model should have received closing_notice after trying a tool while closing')
+        self.assertEqual(out2['questions']['Q1']['answer'], '99', out2['questions'])
+        self.assertEqual(out2['questions']['Q1']['status'], 'drafted', out2['questions'])
+        self.assertGreaterEqual(out2['metrics']['closing_nudges'], 1)
+        self.assertGreaterEqual(out2['metrics']['token_cap_stops'], 1)
+
+    def test_tiered_verify_and_parallel_freeze_with_source_integrity(self):
+        task = self.base / 'case_tiered'
+        media = self.base / 'media_tiered'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('A=100\nB=200\nC=300\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        specs = {}
+        for q, txt, qtype in [
+            ('Q1', '填空A值？', 'fill_blank'),
+            ('Q2', '填空B值？', 'fill_blank'),
+            ('Q3', '多选题：以下哪些项正确？A.项1 B.项2 C.项3', 'multi_choice'),
+        ]:
+            (task / 'questions' / f'{q}.md').write_text(txt, encoding='utf-8')
+            specs[q] = {'question_type': qtype, 'answer_type': 'text', 'operation': 'extract',
+                        'evidence_mode': 'free', 'media_ids': ['ev']}
+        atomic(task / 'question-specs.json', specs)
+        verify_calls = {'Q1': 0, 'Q2': 0, 'Q3': 0}
+        verify_tiers = {}
+
+        class TieredModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                q = p['spec']['qid']
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                ans_map = {'Q1': '100', 'Q2': '200', 'Q3': 'AC'}
+                conf_map = {'Q1': 0.95, 'Q2': 0.84, 'Q3': 0.94}
+                if role == 'verify':
+                    verify_calls[q] += 1
+                    verify_tiers[q] = p['control'].get('verify_tier')
+                if not obs:
+                    code = f"import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({{'answer': '{ans_map[q]}'}}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': ans_map[q],
+                    'confidence': conf_map[q] if role == 'solve' else 0.92,
+                    'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, TieredModel(), model_key='fake', workers=3, model_slots=3,
+                         pool_root=self.base / 'pool-tiered', verify_mode='tiered', reopen_limit=0).run()
+        # Q1 (conf=0.95) -> Tier-A fast L2 with 0 verify calls!
+        self.assertEqual(out['questions']['Q1']['status'], 'verified_light', out['questions'])
+        self.assertEqual(out['questions']['Q1']['tier'], 'L2')
+        self.assertEqual(verify_calls['Q1'], 0)
+        # Q2 (conf=0.84) -> Tier-B light_review -> verified L3
+        self.assertEqual(out['questions']['Q2']['status'], 'verified', out['questions'])
+        self.assertEqual(verify_tiers.get('Q2'), 'light_review')
+        # Q3 (multi_choice, even with conf=0.94) -> Tier-C full directed verify -> verified L3
+        self.assertEqual(out['questions']['Q3']['status'], 'verified', out['questions'])
+        self.assertIsNone(verify_tiers.get('Q3'))
+        self.assertEqual(verify_calls['Q3'], 2)
+        # Same-run audit replay reuse in parallel freeze!
+        self.assertEqual(out['metrics']['tiered_fast_l2'], 1)
+        self.assertEqual(out['metrics']['tiered_light_verify'], 1)
+        self.assertEqual(out['metrics']['freeze_reused_audits'], 3)
+        self.assertEqual(out['metrics']['freeze_replayed'], 0)
+
+    def test_harvest_mode_answers_all_before_verify_then_auto_resumes(self):
+        task = self.base / 'case_harvest'
+        media = self.base / 'media_harvest'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('X=1\nY=2\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        specs = {}
+        for q in ('Q1', 'Q2'):
+            (task / 'questions' / f'{q}.md').write_text(f'提取{q}？', encoding='utf-8')
+            specs[q] = {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                        'evidence_mode': 'free', 'media_ids': ['ev']}
+        atomic(task / 'question-specs.json', specs)
+        rt.harvest(task, cancel=False)
+        timeline = []
+
+        class HarvestModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                q = p['spec']['qid']
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if not obs:
+                    timeline.append((role, q))
+                    val = '1' if q == 'Q1' else '2'
+                    code = f"import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({{'answer': '{val}'}}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                val = '1' if q == 'Q1' else '2'
+                return {'action': {
+                    'answer': val, 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, HarvestModel(), model_key='fake', workers=2, model_slots=2,
+                         pool_root=self.base / 'pool-harvest', schedule_policy='pipelined').run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified')
+        self.assertEqual(out['questions']['Q2']['status'], 'verified')
+        self.assertFalse((task / 'runtime' / 'harvest.flag').exists(), 'harvest.flag should auto-clear after all answered')
+        # First 2 entries in timeline must BOTH be solve (verify gated until all questions answered!)
+        self.assertEqual([r for r, _ in timeline[:2]], ['solve', 'solve'], timeline)
+        self.assertEqual([r for r, _ in timeline[2:4]], ['verify', 'verify'], timeline)
+
+    def test_reopen_brief_verify_grace_reopen_l2_timezone_and_net_traffic_routing(self):
+        import pf_experts
+        # 1. net_traffic routing picks up PCAP block/file context
+        pcap_spec = {'qid': 'Q120', 'text': '分析服务器网络封包，找出攻击者连接的端口？', 'intent': {'route': 'records'}}
+        routed = pf_experts.select(pcap_spec, context_hint='IMG-LINUX-02 网络封包 capture.pcapng')
+        self.assertEqual(routed[0], 'net_traffic', routed)
+
+        # 2. reopen_brief passed ONLY to reopened solve (never verify), timezone_rule injected on time question
+        task = self.base / 'case_brief_tz'
+        media = self.base / 'media_brief_tz'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('TS=17:56:33\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('用户最后登录的时间是什么？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['ev']
+        }})
+        seen_solve_brief = []
+        seen_verify_brief = []
+        seen_tz_rule = []
+        solve_round = [0]
+
+        class BriefTzModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if p['control'].get('timezone_rule'):
+                    seen_tz_rule.append(role)
+                if role == 'solve' and p['control'].get('reopen_brief'):
+                    seen_solve_brief.append(p['control']['reopen_brief'])
+                if role == 'verify' and p['control'].get('reopen_brief'):
+                    seen_verify_brief.append(p['control']['reopen_brief'])
+                if role == 'solve':
+                    if not obs:
+                        solve_round[0] += 1
+                        ans = '09:56:33' if solve_round[0] == 1 else '17:56:33'
+                        code = f"import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({{'answer': '{ans}'}}))\n"
+                        return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                    ans = '09:56:33' if solve_round[0] == 1 else '17:56:33'
+                    return {'action': {
+                        'answer': ans, 'confidence': 0.85, 'evidence': [obs[-1]['call_id']],
+                        'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                    }, 'usage': {}, 'elapsed': 0.01}
+                # Verify always returns 17:56:33 -> conflict in round 1, verified in round 2!
+                if not obs:
+                    code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': '17:56:33'}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': '17:56:33', 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'verified tz'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, BriefTzModel(), model_key='fake',
+                         pool_root=self.base / 'pool-brief-tz', questions=['Q1'],
+                         reopen_limit=1).run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        self.assertTrue(seen_tz_rule, 'timezone_rule should be injected for time questions')
+        self.assertTrue(seen_solve_brief, 'reopen_brief should be injected into reopened solve')
+        self.assertEqual(seen_solve_brief[0].get('prev_solve_answer'), '09:56:33')
+        self.assertIn('ev', (seen_solve_brief[0].get('visited_paths') or {}).get('sources') or [])
+        self.assertEqual(seen_verify_brief, [], 'reopen_brief MUST NEVER leak to verify!')
+
+        # 3. tiered mode defaults reopen_l2=False (L2 NOT reopened even when reopen_limit=1) + max_question_tokens verify grace
+        task2 = self.base / 'case_grace_l2'
+        media2 = self.base / 'media_grace_l2'
+        task2.mkdir(); media2.mkdir(); (task2 / 'questions').mkdir()
+        (media2 / 'ev.txt').write_text('A=1\nB=2\n', encoding='utf-8')
+        (task2 / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media2 / 'ev.txt')}}), encoding='utf-8')
+        (task2 / 'questions' / 'Q1.md').write_text('提取A？', encoding='utf-8')
+        (task2 / 'questions' / 'Q2.md').write_text('提取B？', encoding='utf-8')
+        atomic(task2 / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']},
+            'Q2': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']},
+        })
+        verify_ran = {'Q1': 0, 'Q2': 0}
+
+        class GraceAndNoReopenL2Model:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                q = p['spec']['qid']
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if role == 'verify':
+                    verify_ran[q] += 1
+                if not obs:
+                    ans = '1' if q == 'Q1' else '2'
+                    code = f"import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({{'answer': '{ans}'}}))\n"
+                    tok = 20000 if (q == 'Q2' and role == 'solve') else 1000
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}},
+                            'usage': {'input': tok, 'output': 50, 'totalTokens': tok + 50}, 'elapsed': 0.01}
+                if q == 'Q2' and role == 'solve' and not p['control'].get('final_only'):
+                    # Second solve step crosses max_question_tokens=50000 -> schedule cancels tool & sets closing=True + token_cap_hit=True
+                    return {'action': {'tool': 'run_python', 'args': {'code': 'print("extra")', 'files': [fid]}},
+                            'usage': {'input': 40000, 'output': 50, 'totalTokens': 40050}, 'elapsed': 0.01}
+                ans = '1' if q == 'Q1' else '2'
+                conf = 0.95 if q == 'Q1' else (0.84 if role == 'solve' else 0.92)
+                return {'action': {
+                    'answer': ans, 'confidence': conf, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                }, 'usage': {'input': 1000, 'output': 50, 'totalTokens': 1050}, 'elapsed': 0.01}
+
+        out2 = rt.Runtime(task2, media2, GraceAndNoReopenL2Model(), model_key='fake', workers=2, model_slots=2,
+                          pool_root=self.base / 'pool-grace-l2', verify_mode='tiered',
+                          reopen_limit=1, max_question_tokens=50000).run()
+        # Q1 fast L2 stays L2 and is NOT reopened because tiered defaults reopen_l2=False!
+        self.assertEqual(out2['questions']['Q1']['status'], 'verified_light')
+        self.assertEqual(verify_ran['Q1'], 0)
+        self.assertEqual(out2['metrics']['reopens'], 0)
+        # Q2 hit max_question_tokens during solve, yet verify STILL got +350k grace and verified L3!
+        self.assertEqual(out2['questions']['Q2']['status'], 'verified', out2['questions'])
+        self.assertGreaterEqual(verify_ran['Q2'], 2)
+        self.assertTrue(out2['questions']['Q2']['token_cap_hit'])
+
+    def test_unknown_tool_self_corrects_without_handoff(self):
+        task = self.base / 'case_unknown_tool'
+        media = self.base / 'media_unknown_tool'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'cap.txt').write_text('PASS=admin123\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'cap': {'kind': 'file', 'path': str(media / 'cap.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取管理员密码？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['cap']
+        }})
+        feedbacks = []
+        slips = [0]
+
+        class UnknownToolModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                fb = (p['control'].get('progress') or {}).get('feedback') or p['control'].get('feedback') or ''
+                if not fb and 'tools_index.json' in text:
+                    fb = text
+                if fb:
+                    feedbacks.append(fb)
+                if role == 'solve' and slips[0] < 2:
+                    slips[0] += 1
+                    # 2 consecutive unknown CLI tool calls must stay in-session (0 handoff) with tools_index hint
+                    return {'action': {'tool': 'tshark', 'args': {'cmd': '-r test.pcap'}},
+                            'usage': {}, 'elapsed': 0.01}
+                if not obs:
+                    code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': 'admin123'}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}},
+                            'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': 'admin123', 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        out = rt.Runtime(task, media, UnknownToolModel(), model_key='fake',
+                         pool_root=self.base / 'pool-unknown-tool', questions=['Q1']).run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        self.assertEqual(out['metrics']['handoffs'], 0, '2 unknown-tool slips must self-correct without handoff')
+        self.assertGreaterEqual(out['metrics']['replans'], 2)
+        self.assertTrue(any('tools_index.json' in fb and 'tshark' in fb for fb in feedbacks), feedbacks)
+
+    def test_carrier_first_routing_and_in_session_load_expert(self):
+        import pf_experts
+        # 1. Bare pcap -> net_traffic directly; Disk image asking about network packet -> carrier (server_db) + suggested net_traffic
+        pcap_spec = {'qid': 'Q120', 'text': '请根据参赛材料 IMG-LINUX-02 回答：分析无线网络封包侧录纪录中的 HTTP POST 密码？', 'intent': {'route': 'records'}}
+        bare_rt = pf_experts.routing(pcap_spec, context_hint='IMG-LINUX-02 网络封包 capture.pcapng', carrier_is_disk_image=False)
+        self.assertEqual(bare_rt['primary'], 'net_traffic')
+        self.assertEqual(bare_rt['suggested_load_experts'], [])
+
+        disk_rt = pf_experts.routing(pcap_spec, context_hint='IMG-LINUX-02 网络封包 IMG-LINUX-02.E01', carrier_is_disk_image=True)
+        self.assertEqual(disk_rt['primary'], 'server_db', disk_rt)
+        self.assertEqual(disk_rt['suggested_load_experts'], ['net_traffic'], disk_rt)
+
+        # 2. In-session load_expert delivers playbook ONCE without handoff or session restart, and exports PF_META_DIR/experts/index.json
+        task = self.base / 'case_load_expert'
+        media = self.base / 'media_load_expert'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('PORT=2020\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('分析无线网络封包端口？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['ev']
+        }})
+        seen_playbooks = []
+        session_ids = []
+        step = [0]
+
+        class LoadExpertModel:
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                obs = p['observations']
+                fid = p['control']['content']['files'][0]['id']
+                if role == 'solve':
+                    session_ids.append((p['control'].get('session') or {}).get('session_id'))
+                    pb = p['control'].get('loaded_expert_playbook')
+                    seen_playbooks.append(pb)
+                    step[0] += 1
+                    if step[0] == 1:
+                        return {'action': {'action': 'load_expert', 'name': 'net_traffic'},
+                                'usage': {}, 'elapsed': 0.01}
+                if not obs:
+                    code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': '2020'}))\n"
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}},
+                            'usage': {}, 'elapsed': 0.01}
+                return {'action': {
+                    'answer': '2020', 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                }, 'usage': {}, 'elapsed': 0.01}
+
+        runtime = rt.Runtime(task, media, LoadExpertModel(), model_key='fake',
+                             pool_root=self.base / 'pool-load-expert', questions=['Q1'])
+        out = runtime.run()
+        self.assertEqual(out['questions']['Q1']['status'], 'verified', out['questions'])
+        self.assertEqual(out['metrics']['handoffs'], 0, 'load_expert must NOT trigger handoff')
+        self.assertEqual(out['metrics']['expert_loads'], 1)
+        # Same session_id before and after load_expert!
+        self.assertEqual(len(set(session_ids)), 1, session_ids)
+        # Playbook delivered ONCE on turn 2, then cleared on turn 3 (zero repeat bloat)!
+        self.assertIsNone(seen_playbooks[0])
+        self.assertIsInstance(seen_playbooks[1], dict)
+        self.assertEqual(seen_playbooks[1]['expert_id'], 'net_traffic')
+        self.assertIsNone(seen_playbooks[2], 'playbook should not be resent after delivery')
+        # PF_META_DIR/experts/index.json and net_traffic.md exported cleanly
+        self.assertTrue((runtime.meta_dir / 'experts' / 'index.json').is_file())
+        self.assertTrue((runtime.meta_dir / 'experts' / 'net_traffic.md').is_file())
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--fake-rpc']:
+        sys.exit(fake_rpc_cli())
+    unittest.main(verbosity=2)

@@ -1,0 +1,2962 @@
+"""Program-owned forensic workflow. Only the coordinator commits durable state."""
+from __future__ import annotations
+
+import json
+import os
+import math
+import pf_policy as policy
+import re
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from datetime import datetime
+from pathlib import Path
+
+from pf_bridge import ContentBridge
+from pf_catalog import CapabilityBroker,CatalogError
+from pf_adapters import default_registry as adapter_registry, local_tool_paths
+import pf_experts
+import pf_formats
+from pf_content_io import ContentIO,TOOLS as CONTENT_TOOLS,CONTENT_TOOL_SPECS
+from pf_store import Journal, Pool, Permit, atomic, digest, encode
+from pf_media import MediaService
+from pf_session import PiSession, SessionError
+from pf_reason import load_specs as raw_specs, validate_graph, priority, prompt, decide, check_format as _reason_check_format, _answers_equivalent as _reason_answers_equivalent, _read_items as _reason_read_items, _values as _reason_values
+import pf_understand as understand
+
+
+def load_specs(task):
+    specs = understand.attach(raw_specs(task))
+    validate_graph(specs)
+    scope_file = Path(task) / 'evaluation-scope.json'
+    policy = scope_file
+    if policy.is_file():
+        scope = json.loads(policy.read_text(encoding='utf-8'))
+        if set(scope['questions']) != set(specs) or scope['paper'] != digest(specs):
+            raise ValueError('评测许可范围与卷面不匹配')
+        for q,spec in specs.items():
+            spec['intent']['coverage'] = scope['coverage']
+            spec['dispatch'] = scope['questions'][q] is True
+    return specs
+
+TERMINAL = {'verified', 'verified_light', 'conflict', 'insufficient', 'blocked', 'failed'}
+
+# Context budget for one model turn.  The prompt is rebuilt from a compact
+# observation window on every call; there is no conversation replay.  Limits
+# are checked as UTF-8 bytes and characters because native Pi providers count
+# tokens differently, so bytes are the conservative upper bound.
+CONTEXT_LIMIT_BYTES = 64000
+CONTEXT_LIMIT_CHARS = 42000
+CONTEXT_STAGES = ((100, 12, 1400), (40, 10, 700), (10, 8, 320), (3, 6, 160))
+CONTEXT_KEEP_TEXT = 240
+
+
+def read_status(task):
+    root = task / 'runtime'
+    try:
+        view = json.loads((root / 'status.json').read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {'state': 'idle'}
+    if view['state'] == 'running':
+        owner = Permit(root / 'owner.lock')
+        if owner.acquire():
+            owner.release()
+            view.update(state='interrupted', active=0)
+    return view
+
+
+def stop(task):
+    view = read_status(task)
+    if view['state'] != 'running':
+        return view['state']
+    atomic(task / 'runtime' / ('stop-' + view['run_id']), {'requested': time.time()})
+    return 'stop_requested'
+
+
+def harvest(task, cancel=False):
+    root = Path(task) / 'runtime'
+    flag = root / 'harvest.flag'
+    view = read_status(Path(task))
+    if cancel:
+        try:
+            flag.unlink()
+        except FileNotFoundError:
+            pass
+        return {'state': view.get('state', 'idle'), 'harvest_active': False}
+    root.mkdir(parents=True, exist_ok=True)
+    atomic(flag, {'requested': time.time()})
+    return {'state': view.get('state', 'idle'), 'harvest_active': True}
+
+
+_PARAM_SLIP_MARKERS = (
+    'code 不能为空', 'command 不能为空', '执行参数仅允许', '重复工具及参数',
+    'batch 中所有', 'batch 须为', 'batch 每项', 'batch 子调用',
+    '期待 JSON 对象', '缺答案或回执引用', 'evidence 含不存在', 'invalid_action',
+    'args only allow', 'schema fields only', 'timeout 必须', 'timeout must',
+    'lc_files', 'files 必须为', 'files 超出', 'lc_file allows',
+)
+
+
+def _is_param_slip(why: str) -> bool:
+    s = str(why or '')
+    return any(m in s for m in _PARAM_SLIP_MARKERS)
+
+
+def _is_multi_choice_spec(spec: dict) -> bool:
+    qtype = str((spec or {}).get('question_type') or '').lower()
+    if qtype in ('multi_choice', 'multiple_choice'):
+        return True
+    txt = str((spec or {}).get('text') or '')
+    return ('多选' in txt) or ('不定项' in txt)
+
+
+def select(specs, task, questions=None, blocks=None):
+    keys = set(specs)
+    if blocks:
+        ids = {b.upper() for b in ([blocks] if isinstance(blocks, str) else blocks)}
+        data = json.loads((task / 'blocks.json').read_text(encoding='utf-8-sig'))['blocks']
+        matched = [b for b in data if str(b['id']).upper() in ids]
+        if {str(b['id']).upper() for b in matched} != ids:
+            raise ValueError('未知板块')
+        keys = {str(q).upper() for b in matched for q in b['questions']}
+    if questions is not None:
+        wanted = {str(q).upper() for q in questions}
+        if not wanted <= keys:
+            raise ValueError('题号不存在或不属于指定板块')
+        keys = wanted
+    if not keys or not keys <= set(specs):
+        raise ValueError('选题范围为空或含未知题号')
+    return keys
+
+
+def fresh(q, previous, fingerprint):
+    return dict(qid=q, revision=previous.get('revision', 0), version=previous.get('version', 0) + 1,
+                fingerprint=fingerprint, role='solve', status='pending', reason='', solve={}, verify={},
+                receipts={'solve': [], 'verify': []}, turn=0, attempt=0, next_call=None, metrics={})
+
+
+class Runtime:
+    def __init__(self, task, media_root, session, *, model_key, workers=4, model_slots=2,
+                 tool_slots=4, timeout=120, budget=3600, turns=10, retries=2,
+                 max_calls=0, reserve_mb=128, cost_budget=0, disk_slots=2, disk_group=None, pool_root=None, mode='all', rerun=False, questions=None, blocks=None,
+                 session_mode='legacy', question_window=0, session_slots=0, verify_slots=0,
+                 pi_max_live=0, idle_seconds=180, idle_turns=2, rpc_factory=None,
+                 model_mode='online', schedule_policy='pipelined', reopen_limit=0,
+                 context_limit_tokens=0, compact_soft_tokens=0, compact_turn_interval=0,
+                 block_sessions=False, block_max_questions=6, verify_mode='directed',
+                 max_question_tokens=0, reopen_budget_scale=0.65, reopen_l2=None):
+        self.task = Path(task).resolve()
+        self.root = self.task / 'runtime'
+        self.media_root = Path(media_root).resolve(strict=True)
+        if not self.media_root.is_dir() or self.task.is_relative_to(self.media_root):
+            raise ValueError('必须指定独立的只读检材目录，不可包含任务目录')
+        if self.media_root.is_relative_to(self.root):
+            raise ValueError('检材与程序产物不可重叠')
+        if not (1 <= workers <= 64 and 1 <= model_slots <= 32 and 1 <= tool_slots <= 64):
+            raise ValueError('资源配额越界')
+        if not (0 < timeout <= 86400 and 0 <= budget <= 604800 and 1 <= turns <= 64 and 0 <= retries <= 8):
+            raise ValueError('运行预算越界')
+        if mode not in ('all','solve','verify'):
+            raise ValueError('未知运行模式')
+        if max_calls < 0 or reserve_mb < 0:
+            raise ValueError('资源限额不得为负数')
+        if session_mode not in ('legacy', 'rpc', 'rpc-tools'):
+            raise ValueError('未知 session_mode')
+        if schedule_policy not in ('auto', 'pipelined', 'solve_first'):
+            raise ValueError('未知 schedule_policy')
+        if not (0 <= reopen_limit <= 5):
+            raise ValueError('reopen_limit 越界')
+        if verify_mode not in ('directed', 'blind', 'tiered'):
+            raise ValueError('未知 verify_mode')
+        if not (0 <= session_slots <= 64 and 0 <= verify_slots <= 64 and 0 <= pi_max_live <= 128 and 0 <= question_window <= 10000):
+            raise ValueError('会话/题窗配额越界')
+        if session_slots and verify_slots > session_slots:
+            raise ValueError('verify_slots 不得高于 session_slots')
+        self.max_calls, self.reserve_mb = max_calls, reserve_mb
+        self.session, self.model_key = session, model_key
+        self.session_mode, self.question_window = session_mode, int(question_window or 0)
+        self.session_slots, self.verify_slots = int(session_slots or 0), int(verify_slots or 0)
+        self.pi_max_live = int(pi_max_live or 0)
+        self.idle_seconds, self.idle_turns = idle_seconds, idle_turns
+        self.model_mode = 'local' if str(model_mode or '').lower() == 'local' else 'online'
+        self.schedule_policy = schedule_policy
+        if schedule_policy == 'auto' and mode == 'all':
+            self.resolved_schedule = 'solve_first' if (self.model_mode == 'local' or model_slots <= 3) else 'pipelined'
+        elif schedule_policy == 'solve_first' and mode == 'all':
+            self.resolved_schedule = 'solve_first'
+        else:
+            self.resolved_schedule = 'pipelined'
+        self.schedule_phase = 'solve_sweep' if self.resolved_schedule == 'solve_first' else 'pipelined'
+        self.reopen_limit = int(reopen_limit or 0)
+        if context_limit_tokens and int(context_limit_tokens) > 0:
+            self.context_limit_tokens = max(4096, int(context_limit_tokens))
+        else:
+            self.context_limit_tokens = 1_000_000 if self.model_mode == 'online' else 32_768
+        if compact_soft_tokens and int(compact_soft_tokens) > 0:
+            self.compact_soft_tokens = int(compact_soft_tokens)
+        else:
+            # Cap very large windows (>=256K, e.g. online 1M or local Spark 1M)
+            # at 128k tokens (calibrated 2026-12-22: 91.9% KV-cache hit, lowest latency,
+            # full multi-turn memory continuity), while smaller local windows
+            # (16k/32k/64k/128k) use 65% dynamically.
+            self.compact_soft_tokens = 128_000 if (self.model_mode == 'online' or self.context_limit_tokens >= 256_000) else 0
+        self.compact_turn_interval = max(0, int(compact_turn_interval if compact_turn_interval is not None else 0))
+        self.block_sessions = bool(block_sessions)
+        self.block_max_questions = max(1, min(20, int(block_max_questions or 6)))
+        self.verify_mode = str(verify_mode or 'directed')
+        self.max_question_tokens = max(0, int(max_question_tokens or 0))
+        self.reopen_budget_scale = max(0.25, min(1.0, float(reopen_budget_scale if reopen_budget_scale is not None else 0.65)))
+        self.reopen_l2 = (self.verify_mode != 'tiered') if reopen_l2 is None else bool(reopen_l2)
+        self.started_at_iso = None
+        self.harvestfile = self.root / 'harvest.flag'
+        self.rpc_factory = rpc_factory
+        self.sessions = None
+        self.tool_gateway = None
+        self.meta_dir = None
+        self.subblocks = {}
+        self.question_subblock = {}
+        self._callback_contexts = {}
+        self._callback_lock = threading.Lock()
+        self._image_trees = {}
+        self._local_image_trees = self._image_trees
+        self._local_tree_lock = threading.Lock()
+        self.active_questions = set()
+        self.pool = Pool(pool_root or Path.home() / '.pi-forensics' / 'resource-locks')
+        self.workers, self.models, self.tools = workers, model_slots, tool_slots
+        self.timeout, self.budget, self.turns, self.retries = timeout, budget, turns, retries
+        self.mode, self.rerun = mode, rerun
+        self.specs = load_specs(self.task)
+        self.order = validate_graph(self.specs)
+        self.requested = select(self.specs, self.task, questions, blocks)
+        self.keys = set(self.requested)
+        self.fanout = dict.fromkeys(self.order, 0)
+        for q in reversed(self.order):
+            if q in self.keys:
+                for dep in self.specs[q]['deps']:
+                    self.keys.add(dep)
+                    self.fanout[dep] += 1
+        self.running = {}
+        self.halt = threading.Event()
+        self.state = 'running'
+        self.rows = {}
+        self.previous = {}
+        self.last_publish = 0
+        self.counters = dict(model_calls=0, tool_calls=0, retries=0, rate_limited=0,
+                             audit_calls=0, peak_audits=0, peak_models=0, peak_tools=0, peak_workers=0,
+                             first_candidate_s=None, first_verified_s=None, reused=0)
+        if not math.isfinite(cost_budget) or cost_budget < 0 or not 1 <= disk_slots <= 32:
+            raise ValueError('成本或磁盘配额不合法')
+        self.disks = dict.fromkeys(policy.devices(self.media_root,disk_group),disk_slots)
+        n = max(1,sum(self.specs[q].get('dispatch',True) for q in self.keys))
+        if not self.budget:
+            self.budget = max(3600, min(28800, n * 180))
+        per_q = max(64, turns * 8.0) if self.mode == 'all' else max(28, turns * 3.6)
+        self.cost_budget = cost_budget or n * per_q
+        self.cost_cap = self.cost_budget * max(.15, 1/n)
+        self.floor = .70*self.cost_budget/n
+        self.cap = max(1,math.floor(max(.15,1/n)*max_calls)) if max_calls else math.inf
+        self.costs = dict.fromkeys(self.keys,0.)
+        self.calls = dict.fromkeys(self.keys,0)
+        self.q_tokens = dict.fromkeys(self.keys, 0)
+        self.queued, self.estimate = {}, {}
+        self.latencies=[]
+        self.counters.update(cost=0.,tokens=0,tool_wait_s=0.,replans=0,duplicates=0,final_calls=0,
+                             physical_reads=0,read_mib=0.,model_window=self.models,candidates=0,
+                             replay_wait_s=0.,replay_s=0.,replay_bytes=0,
+                             context_trims=0,context_max_bytes=0,context_max_chars=0,
+                             context_limits=0,adapter_calls=0,format_probes=0,
+                             unsupported_formats=0,expert_selected=0,expert_loads=0,
+                             sessions_created=0,solve_sessions_created=0,verify_sessions_created=0,
+                             sessions_active_peak=0,session_prompt_tokens=0,session_completion_tokens=0,
+                             session_cache_tokens=0,session_model_calls=0,session_tool_calls=0,handoffs=0,
+                             session_compactions=0,reopens=0,
+                             tiered_fast_l2=0,tiered_light_verify=0,
+                             freeze_reused_audits=0,freeze_replayed=0,
+                             closing_nudges=0,token_cap_stops=0,
+                             sessions_by_expert={})
+        self.admitted=set()
+
+    def measure(self):
+        elapsed=max(.001,time.monotonic()-self.started)
+        self.counters.update(model_p50_s=policy.percentile(self.latencies,.5),
+                             model_p95_s=policy.percentile(self.latencies,.95),
+                             token_s=round(self.counters['tokens']/elapsed,2),
+                             calls_s=round(self.counters['model_calls']/elapsed,3),
+                             rate_429=self.counters['rate_limited']/max(1,self.counters['model_calls']),
+                             goodput=round(60*self.counters['candidates']/elapsed,3),
+                             admitted=len(self.admitted))
+
+    def adapter_capability_inventory(self):
+        if not getattr(self,'adapters',None):return {}
+        try:return self.adapters.capability_inventory()
+        except Exception:return {}
+
+    def capabilities_view(self):
+        merged=policy.capability_inventory(self.available_tools())
+        for cap,entry in self.adapter_capability_inventory().items():
+            if cap in merged:
+                merged[cap]=dict(merged[cap],adapters=entry.get('adapters',[]),
+                                 available=bool(merged[cap].get('available') or entry.get('available')))
+            else:
+                merged[cap]={'available':bool(entry.get('available')),'tools':[],
+                             'adapters':entry.get('adapters',[])}
+        return merged
+
+    def capabilities_prompt_view(self):
+        full=self.capabilities_view()
+        slim={}
+        for k,v in full.items():
+            if not isinstance(v,dict):continue
+            row={'available':bool(v.get('available'))}
+            if v.get('tools'):row['tools']=v['tools']
+            if v.get('adapters'):row['adapters']=v['adapters']
+            slim[k]=row
+        return slim
+
+    def adapters_view(self):
+        if not getattr(self,'adapters',None):return []
+        rows=[]
+        for aid in sorted(self.adapters._entries):
+            e=self.adapters.get(aid)
+            if e and e.get('available'):
+                rows.append({'capability_id':aid,'tool':e.get('tool'),
+                             'params':sorted((e.get('params') or {}).keys())})
+        return rows
+
+    def local_tools_view(self):
+        tools=getattr(self,'local_tools',{}) or {}
+        core={'tshark','capinfos','exiftool','ffprobe','ffmpeg','regipy','hayabusa','chainsaw',
+              'lovelycarve','sevenzip','7z','strings','sqlite3','fls','icat','mmls',
+              'volatility3','vol','jadx','apktool','yara','tesseract'}
+        slim={k:v.get('path') for k,v in sorted(tools.items())
+              if k.lower() in core and isinstance(v,dict) and v.get('path')}
+        if not slim:
+            slim={k:v.get('path') for k,v in sorted(tools.items())[:12] if isinstance(v,dict) and v.get('path')}
+        return slim
+
+    def capability_available(self,cap):
+        names=policy.CAPS.get(cap,[cap])
+        if any(t in self.available_tools() for t in names):return True
+        if getattr(self,'adapters',None) and self.adapters.has_capability(cap):return True
+        return False
+
+    def session_scratch_dir(self, qid, role):
+        """Return persistent cross-step scratch/ directory isolated per role (or solve sub-block)."""
+        if getattr(self, 'sessions', None) is not None:
+            rec = self.sessions.binding(qid, role)
+            if rec is not None and rec.work_dir is not None:
+                p = Path(rec.work_dir) / 'scratch'
+                p.mkdir(parents=True, exist_ok=True)
+                return p
+        p = self.run_dir / 'scratch' / str(role) / str(qid)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def _verify_source_hints(self, r):
+        """Extract read-only source/file paths visited during solve for directed verify.
+
+        Strictly excludes any answer, code, summary, or reasoning text.
+        """
+        sources = set()
+        lc_paths = {}
+        file_ids = set()
+        for card in (r.get('receipts') or {}).get('solve') or []:
+            if not isinstance(card, dict) or card.get('status') not in ('ok', 'empty'):
+                continue
+            tool = card.get('tool')
+            args = card.get('args') if isinstance(card.get('args'), dict) else {}
+            if card.get('content_source'):
+                for s in str(card['content_source']).split(','):
+                    if s.strip():
+                        sources.add(s.strip())
+            mid = card.get('media_id')
+            if isinstance(mid, str) and mid and not mid.startswith(('exec:', 'ref:')):
+                file_ids.add(mid)
+            if tool in ('lc_path', 'lc_list', 'probe_format') and isinstance(args.get('file'), str):
+                p = args.get('path')
+                if isinstance(p, str) and p.startswith('/') and p != '/':
+                    lc_paths.setdefault(args['file'], set()).add(p)
+            if tool == 'run_adapter' and isinstance(args.get('lc_file'), dict):
+                f = args['lc_file'].get('file'); p = args['lc_file'].get('path')
+                if isinstance(f, str) and isinstance(p, str) and p.startswith('/'):
+                    lc_paths.setdefault(f, set()).add(p)
+            if tool in ('run_python', 'run_command'):
+                for lf in args.get('lc_files') or []:
+                    if isinstance(lf, dict) and isinstance(lf.get('file'), str) and isinstance(lf.get('path'), str):
+                        lc_paths.setdefault(lf['file'], set()).add(lf['path'])
+                for fid in args.get('files') or []:
+                    if isinstance(fid, str):
+                        file_ids.add(fid)
+        hints = {}
+        if sources:
+            hints['sources'] = sorted(sources)[:8]
+        if file_ids:
+            hints['file_ids'] = sorted(file_ids)[:12]
+        if lc_paths:
+            hints['lc_paths'] = {k: sorted(v)[:12] for k, v in sorted(lc_paths.items())}
+        if hints:
+            hints['note'] = '以下仅列出求解阶段访问过的只读检材路径供快速定位（不含答案、代码或推理）；请独立复算并写入 result.json。'
+        return hints
+
+    def control(self, r):
+        q=r['qid']; book=policy.ledger(r)
+        remaining=min(self.cost_cap-self.costs[q],self.cost_budget-self.counters['cost'])
+        rec=self.sessions.binding(q,r['role']) if getattr(self,'sessions',None) else None
+        session=None
+        budget_warning=''
+        if rec is not None:
+            session=dict(session_id=rec.session_id, expert_id=rec.expert_id,
+                         expert_fallback=rec.expert_fallback, attempt=rec.attempt,
+                         verify_profile=rec.verify_profile,
+                         block_id=rec.block_id,
+                         missing_capabilities=list(rec.missing_capabilities),
+                         budget=dict(rec.budget_profile))
+            sb=self.sessions.budget_state(q,r['role'])
+            if sb.get('near') and not sb.get('over'):
+                budget_warning='已超过软预算(soft_cost)，请尽快收敛证据，用一次 run_python 写入 result.json 并提交最终答案'
+        ctrl=dict(role=r['role'],final_only=r.get('closing',False),remaining_cost=round(remaining,2),
+                  remaining_s=round(self.end-time.monotonic(),2),ledger=policy.facts_for_model(book),
+                  requires=self.specs[q].get('capability_requires',[]),
+                  route=self.specs[q].get('intent',{}).get('route','general'),
+                  route_capabilities=policy.ROUTES.get(self.specs[q].get('intent',{}).get('route','general'),[]),
+                  scratch_dir='scratch',
+                  session=session)
+        if self.session_mode in ('rpc', 'rpc-tools') and getattr(self, 'meta_dir', None) is not None:
+            # Module A file-pointer strategy: keep only a compact 1-line adapter ID index inline;
+            # full capabilities matrix, adapter schemas, and local_tools absolute paths live in PF_META_DIR/tools_index.json.
+            ctrl['adapters'] = [a['capability_id'] for a in self.adapters_view()]
+            ctrl['meta_index'] = str(self.meta_dir)
+            ctrl['tools_index_note'] = '完整能力表/适配器参数/local_tools本机路径见 inputs/manifest.json["meta_dir"]/tools_index.json（Python脚本可直接读取PF_META_DIR/tools_index.json，勿浪费轮次猜测路径）。'
+        else:
+            ctrl['capabilities'] = self.capabilities_prompt_view()
+            ctrl['adapters'] = self.adapters_view()
+            ctrl['local_tools'] = self.local_tools_view()
+            ctrl['docs'] = sorted(set(policy.DOCS)|set(policy.NAV))
+            if getattr(self, 'meta_dir', None) is not None:
+                ctrl['meta_index'] = str(self.meta_dir)
+        if r['role'] == 'verify' and self.verify_mode in ('directed', 'tiered'):
+            hints = self._verify_source_hints(r)
+            if hints:
+                ctrl['verify_mode'] = self.verify_mode
+                ctrl['verify_source_hints'] = hints
+            if r.get('verify_tier') == 'light_review':
+                ctrl['verify_tier'] = 'light_review'
+                ctrl['verify_notice'] = (
+                    '分层验证(Tier-B 轻复核)：请用 1~2 次最小工具调用独立核验关键检材路径并写入 result.json 提交，避免重走冗长探索。'
+                )
+        if r['role'] == 'solve' and r.get('reopen_hint'):
+            ctrl['reopen_hint'] = str(r['reopen_hint'])[:320]
+        if r['role'] == 'solve' and isinstance(r.get('reopen_brief'), dict):
+            ctrl['reopen_brief'] = r['reopen_brief']
+        spec_cur = self.specs.get(q) or {}
+        intent_cur = spec_cur.get('intent') or {}
+        if (intent_cur.get('target') == 'time' or intent_cur.get('route') == 'timeline'
+                or re.search(r'时间|日期|时区|UTC|GMT|何时|哪天|几点|上线|下线|登录|关机', str(spec_cur.get('text') or ''), re.I)):
+            ctrl['timezone_rule'] = (
+                '【时间/时区核验】1)先看题干是否指明时区(如UTC+0/UTC+8/香港时间/本地时间)；'
+                '2)未指明则必须先查检材系统时区(TimeZoneInformation、/etc/timezone、LocalTimeZone)；'
+                '3)严禁盲转UTC+8或直接提交未换算的UTC/CoreData(2001)原值，须在脚本打印UTC与换算后时间并核对是否跨天再写result.json。'
+            )
+        if r['role'] == 'solve' and self.harvestfile.exists():
+            ctrl['harvest_notice'] = (
+                '当前处于【立即收尾】保底模式：请尽快收敛并写入 result.json 提交当前最优候选答案，完成后系统将自动继续验证。'
+            )
+        if r.get('closing') and book.get('closing_nudge', 0) > 0:
+            ctrl['closing_notice'] = (
+                '预算已达上限，严禁再调用工具！请立即基于已有回执提交当前最优候选答案 JSON'
+                '（{"answer":"...","evidence":[已有call_id],"confidence":0.6,"alternatives":[]}）。'
+            )
+        if budget_warning:
+            ctrl['budget_warning']=budget_warning
+        if r.get('_pending_expert_playbook'):
+            ctrl['loaded_expert_playbook'] = r['_pending_expert_playbook']
+        return ctrl
+
+    def _image_tree(self, source_name):
+        """Pre-scan compact 2-3 level read-only directory tree once per image (online & local)."""
+        with self._local_tree_lock:
+            if source_name in self._image_trees:
+                return self._image_trees[source_name]
+        tree = {}
+        try:
+            lc = self.content._lc_sources.get(source_name)
+            if lc is None:
+                return tree
+            roots = lc.listdir('/', limit=16) or []
+            root_paths = []
+            for item in roots:
+                if str(item.get('kind') or '') not in ('dir', 'directory', 'folder'):
+                    continue
+                p = str(item.get('path') or item.get('id') or item.get('name') or '').strip()
+                if p:
+                    if not p.startswith('/'):
+                        p = '/' + p
+                    root_paths.append(p)
+            tree['/'] = root_paths[:8]
+            hot_dirs = {'users', 'home', 'etc', 'var', 'root', 'windows', 'opt', 'srv', 'mobile', 'logs'}
+            user_parents = {'users', 'home'}
+            for rp in root_paths[:4]:
+                try:
+                    entries = lc.listdir(rp, limit=80) or []
+                except Exception:
+                    continue
+                dirs_list = []
+                files_list = []
+                subdirs = []
+                for it in entries:
+                    nm = str(it.get('name') or '').strip()
+                    if not nm or nm.startswith('$') or nm in ('.', '..'):
+                        continue
+                    kind = str(it.get('kind') or '')
+                    is_dir = kind in ('dir', 'directory', 'folder')
+                    if is_dir:
+                        dirs_list.append(nm + '/')
+                        if nm.lower() in hot_dirs:
+                            subdirs.append((nm, rp.rstrip('/') + '/' + nm))
+                    else:
+                        files_list.append(nm)
+                tree[rp] = dirs_list[:20] + files_list[:8]
+                for nm, sp in subdirs[:6]:
+                    try:
+                        sub_entries = lc.listdir(sp, limit=60) or []
+                    except Exception:
+                        continue
+                    snames = []
+                    for sit in sub_entries:
+                        snm = str(sit.get('name') or '').strip()
+                        if not snm or snm.startswith('$') or snm in ('.', '..'):
+                            continue
+                        sk = str(sit.get('kind') or '')
+                        is_sdir = sk in ('dir', 'directory', 'folder')
+                        snames.append(snm + ('/' if is_sdir else ''))
+                        if is_sdir and nm.lower() in user_parents and snm.lower() not in ('public', 'default', 'default user', 'all users') and len(tree) < 16:
+                            up = sp + '/' + snm
+                            try:
+                                uent = lc.listdir(up, limit=40) or []
+                                tree[up] = [str(u.get('name') or '') + ('/' if str(u.get('kind') or '') in ('dir','directory','folder') else '')
+                                            for u in uent if str(u.get('name') or '') and not str(u.get('name') or '').startswith('$')][:20]
+                            except Exception:
+                                pass
+                    tree[sp] = snames[:25]
+                    if nm.lower() == 'windows' and len(tree) < 18:
+                        for win_sub in ('System32/config', 'System32/Tasks'):
+                            wp = sp + '/' + win_sub
+                            try:
+                                went = lc.listdir(wp, limit=30) or []
+                                if went:
+                                    tree[wp] = [str(w.get('name') or '') for w in went if str(w.get('name') or '') and not str(w.get('name') or '').startswith('$')][:16]
+                            except Exception:
+                                pass
+                    if nm.lower() == 'var' and len(tree) < 18:
+                        vp = sp + '/log'
+                        try:
+                            vent = lc.listdir(vp, limit=30) or []
+                            if vent:
+                                tree[vp] = [str(v.get('name') or '') for v in vent if str(v.get('name') or '') and not str(v.get('name') or '').startswith('$')][:20]
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        try:
+            while len(tree) > 2 and len(json.dumps(tree, ensure_ascii=False, separators=(',', ':'))) > 2200:
+                tree.pop(next(reversed(tree)))
+        except Exception:
+            pass
+        with self._local_tree_lock:
+            self._image_trees[source_name] = tree
+            snapshot = dict(self._image_trees)
+        if getattr(self, 'meta_dir', None) is not None and tree:
+            try:
+                atomic(self.meta_dir / 'image_trees.json', snapshot)
+            except OSError:
+                pass
+        return tree
+
+    _local_image_tree = _image_tree
+
+    def cancelled(self):
+        return self.halt.is_set() or self.stopfile.exists() or time.monotonic() >= self.end
+
+    def save(self, row, kind, token=None):
+        self.store.save(row, kind, token or (self.store.epoch, row['revision']))
+        self.rows[row['qid']] = row
+
+    def done(self, row):
+        return row['status'] in TERMINAL or (self.mode == 'solve' and row['status'] == 'drafted')
+
+    def publish(self, force=False):
+        if not force and time.monotonic() - self.last_publish < .5:
+            return
+        self.last_publish = time.monotonic()
+        self.counters['model_window']=self.pool.window(self.model_key,self.models)
+        self.measure()
+        questions = {}
+        for q, r in {**self.previous, **self.rows}.items():
+            dec = r.get('decision') or {}
+            questions[q] = dict(in_scope=q in self.keys, status=r['status'], reason=r['reason'], version=r['version'],
+                                answer=r['solve'].get('answer', ''), conf=dec.get('conf'),
+                                confidence_pct=dec.get('confidence_pct'), tier=dec.get('tier'),
+                                role=r['role'], turn=r['turn'], revision=r['revision'],cost=self.costs.get(q),
+                                tokens=self.q_tokens.get(q, 0), reopen_count=r.get('reopen_count', 0),
+                                token_cap_hit=bool(r.get('token_cap_hit', False)),
+                                checkpoint=r.get('checkpoint',False),gap=r.get('gap'))
+        mounts={}
+        if hasattr(self,'content') and self.content is not None:
+            for name,lc in sorted(getattr(self.content,'_lc_sources',{}).items()):
+                if lc is not None and hasattr(lc,'mount_info'):
+                    try:mounts[name]=lc.mount_info()
+                    except Exception:mounts[name]={'mode':'unknown','coverage':'unavailable'}
+        format_gaps=[]
+        try:
+            if hasattr(self,'content') and self.content is not None:
+                format_gaps=self.content.format_gaps()
+        except Exception:
+            format_gaps=[]
+        if getattr(self,'sessions',None) is not None:
+            try:
+                sm=self.sessions.summary()
+                for k,v in sm.items():
+                    if k!='mode': self.counters[k]=v
+                self.counters['sessions_active_peak']=max(int(self.counters.get('sessions_active_peak') or 0),
+                                                          int(sm.get('sessions_active') or 0))
+            except Exception:
+                pass
+        self.view = dict(run_id=self.store.epoch, state=self.state, pid=os.getpid(),
+                         total=len(self.keys), active=len(self.running), questions=questions,
+                         done=sum(self.done(r) for r in self.rows.values()),
+                         verified=sum(r['status']=='verified' for r in self.rows.values()),
+                         verified_light=sum(r['status']=='verified_light' for r in self.rows.values()),
+                         schedule_policy=self.resolved_schedule, schedule_phase=self.schedule_phase,
+                         reopen_limit=self.reopen_limit, reopen_l2=self.reopen_l2,
+                         block_sessions=self.block_sessions, verify_mode=self.verify_mode,
+                         max_question_tokens=self.max_question_tokens,
+                         reopen_budget_scale=self.reopen_budget_scale,
+                         harvest_active=bool(self.harvestfile.exists()),
+                         started_at=self.started_at_iso,
+                         elapsed_s=round(time.monotonic() - self.started, 2),
+                         metrics=self.counters, updated_at=datetime.now().isoformat(timespec='seconds'))
+        if getattr(self,'sessions',None) is not None:
+            try:
+                self.view['sessions']=self.sessions.public_state()
+            except Exception:
+                pass
+        if mounts:self.view['mounts']=mounts
+        if format_gaps:self.view['format_gaps']=format_gaps[:32]
+        try:
+            if hasattr(self,'content') and self.content is not None:
+                derived=self.content.derived_index()
+                if derived:self.view['derived']=derived[:64]
+                dstats=self.content.derived_status()
+                if dstats.get('total'):self.view['derived_status']=dstats
+        except Exception:
+            pass
+        atomic(self.root / 'status.json', self.view)
+
+    def _replay_sig(self, row):
+        """Deterministic signature of answer-bearing receipts for same-run audit replay reuse."""
+        cited = set()
+        for r0 in ('solve', 'verify'):
+            cand = row.get(r0) or {}
+            ev = cand.get('evidence') if isinstance(cand, dict) else None
+            if isinstance(ev, list):
+                cited.update(x for x in ev if isinstance(x, str))
+        cards = []
+        for role in ('solve', 'verify'):
+            for c in (row.get('receipts') or {}).get(role) or []:
+                if c.get('status') in ('ok', 'empty') and (not cited or c.get('call_id') in cited):
+                    cards.append((role, c.get('call_id'), c.get('tool'), c.get('sha256'), c.get('source_sha256')))
+        return digest([row.get('candidate_hash'), sorted(cited), cards])
+
+    def valid(self, row, verified_sources=None, replay=False, check_sources=False):
+        ctx = verified_sources if isinstance(verified_sources, dict) and isinstance(verified_sources.get('content_receipts'),dict) else None
+        sources = {} if verified_sources is None else verified_sources
+        # Only answer-bearing (cited) receipts must reproduce exactly on
+        # replay. Exploratory run_python stdout may legitimately contain
+        # cwd/timestamps; the receipt bytes are still authenticated via
+        # ContentIO.valid() and source hashes are checked for cited inputs.
+        cited=set()
+        for r0 in ('solve','verify'):
+            cand=row.get(r0) or {}
+            ev=cand.get('evidence') if isinstance(cand,dict) else None
+            if isinstance(ev,list):
+                cited.update(x for x in ev if isinstance(x,str))
+        for role in ('solve','verify'):
+            for receipt in row['receipts'][role]:
+                if receipt.get('tool') in CONTENT_TOOLS and 'role' in receipt:
+                    meta = self.readers.get((row['qid'],role))
+                    if meta is None:
+                        meta=ContentIO(self,self.content,self.run_dir,role)
+                        self.readers[(row['qid'],role)]=meta
+                    if receipt.get('status') not in ('ok','empty'):
+                        # Failed/timeout tool calls are retained for audit but never
+                        # carry evidence; they must not invalidate later verified candidates.
+                        continue
+                    ok = bool(meta) and meta.valid(receipt)
+                    if ctx is not None: ok = ok and ctx['content_receipts'].get(receipt['call_id'],{}).get('sha256')==receipt.get('sha256')
+                    if ok and receipt.get('status') in ('ok','empty') and receipt.get('call_id') in cited:
+                        if replay:
+                            # Adapter outputs are auxiliary analysis, never direct
+                            # citation evidence; verify receipt bytes only during
+                            # batch validation to avoid re-running heavy tools.
+                            if receipt.get('tool')!='run_adapter':
+                                ok = meta.replay(receipt)
+                        elif check_sources:
+                            ok = meta.sources_intact(receipt)
+                    if not ok: return False
+                elif receipt.get('status') == 'ok' and not self.media.validate(receipt, verified_sources=sources):
+                    return False
+        return True
+
+    def _source_lock_key(self, source):
+        return 'source:'+digest([str(self.media_root),'source',str(source)])
+
+
+    def _source_lock_count(self, source):
+        """Read-only content access shares the source lock; writers are rare."""
+        src=self.content.studies.sources.get(source) or {}
+        if src.get('kind')=='image' or any(
+                lc and lc.image.endswith(src.get('path','')) for lc in self.content._lc_sources.values()):
+            return max(1, self.tools)
+        return 1
+
+    def _target_lock_key(self, mid):
+        if isinstance(mid,str) and mid.startswith('content:'):
+            fid=mid[8:]
+            if fid in self.content._sources:
+                src=self.content.raw_item(fid).get('source')
+                if src:return self._source_lock_key(src)
+        return 'media:'+digest([str(self.media_root),str(mid)])
+
+    def _merge_receipt_locks(self, resources, receipts):
+        for card in receipts:
+            if card.get('status')!='ok':continue
+            srcs=set()
+            if card.get('tool') in CONTENT_TOOLS:
+                if card.get('tool') in ('run_python','run_command'):
+                    for fid in card.get('source_version') or []:
+                        if isinstance(fid,str) and fid.startswith('lc:'):
+                            mid=fid.split(':',2)[1]
+                            row=self.content._sources.get(mid)
+                            if row and row.get('source'):srcs.add(row['source'])
+                        else:
+                            row=self.content._sources.get(fid)
+                            if row and row.get('source'):srcs.add(row['source'])
+                else:
+                    row=self.content._sources.get(card.get('media_id'))
+                    if row and row.get('source'):srcs.add(row['source'])
+            if srcs:
+                for src in srcs:resources[self._source_lock_key(src)]=self._source_lock_count(src)
+            else:
+                resources[self._target_lock_key(card.get('media_id',''))]=1
+        return resources
+
+    def row_lock_resources(self, row):
+        resources={**self.disks,'tools':self.tools}
+        for cards in row.get('receipts',{}).values():
+            self._merge_receipt_locks(resources,cards)
+        return resources
+
+    def _row_replay_bytes(self, row):
+        total=0
+        for cards in row.get('receipts',{}).values():
+            for card in cards:
+                if card.get('status')!='ok':continue
+                if card.get('tool') in ('run_python','run_command'):
+                    for fid in card.get('source_version') or []:
+                        if isinstance(fid,str) and fid.startswith('lc:'):
+                            total+=int(card.get('lc_size') or 0)
+                        else:
+                            rowc=self.content._sources.get(fid)
+                            if rowc:total+=int(rowc.get('size') or 0)
+                elif card.get('tool') in CONTENT_TOOLS:
+                    if card.get('tool')=='lc_path':
+                        total+=int(card.get('lc_size') or 0)
+                    else:
+                        rowc=self.content._sources.get(card.get('media_id'))
+                        if rowc:total+=int(rowc.get('size') or 0)
+        return total
+
+    def take_wait(self, resources):
+        started=time.monotonic()
+        while not self.cancelled():
+            held=self.pool.take(resources)
+            if held:return held,time.monotonic()-started
+            time.sleep(.05)
+        raise InterruptedError('资源等待取消')
+
+    def batch_valid(self, row, sources):
+        has_content=any(r.get('tool') in CONTENT_TOOLS for cards in row.get('receipts',{}).values() for r in cards)
+        while not self.cancelled():
+            held = self.pool.take(self.row_lock_resources(row))
+            if held:
+                try:
+                    return self.valid(row, sources, replay=has_content)
+                finally:
+                    for token in held:
+                        token.release()
+            time.sleep(.05)
+        raise InterruptedError('批量复核取消')
+
+    def prepare(self):
+        self.media = MediaService(self.media_root, self.root / 'media')
+        self.media.cancelled = self.cancelled
+        project_root=Path(__file__).resolve().parents[1]
+        self.broker=CapabilityBroker(project_root)
+        try:self.adapters=adapter_registry(project_root)
+        except Exception:self.adapters=None
+        try:self.local_tools=local_tool_paths(project_root)
+        except Exception:self.local_tools={}
+        self.registry_paths={}
+        if self.adapters is not None:
+            for aid in sorted(self.adapters._entries):
+                item=self.adapters.get(aid) or {}
+                if item.get('available'):
+                    self.registry_paths[aid]={'path':item['path'],'version':item.get('version',''),
+                                              'sha256':item.get('sha256','')}
+            try:
+                atomic(self.run_dir/'adapters.json',
+                       {'schema':'pf-adapters-manifest-v1','adapters':self.registry_paths,
+                        'expert_packages':sorted(pf_experts.load_packages(project_root))})
+            except OSError:pass
+        self.content=ContentBridge(self)
+        self.readers={};self.content_sources={k:self.content.fingerprint(k) for k in self.content._sources}
+        self.catalog = self.media.catalog()
+        self.by_id = {str(item['id']): item for item in self.catalog}
+        self.identity = digest([str(self.media_root), self.catalog, self.media.tools, self.model_key,
+                                [digest(Path(__file__).with_name(f).read_bytes().hex()) for f in
+                                 ('pf_runtime.py','pf_session.py','pf_reason.py','pf_media.py','pf_understand.py','pf_misc.py','pf_policy.py','pf_analysis.py','pf_content.py','pf_content_io.py','pf_bridge.py','pf_workbench.py','lc_bridge.py','pf_exec.py','pf_formats.py','pf_derive.py','pf_adapters.py','pf_experts.py','pf_session_manager.py','pf_rpc.py','pf_tool_gateway.py')]])
+        self.expert_routing={}
+        block_hints={}
+        try:
+            blocks_path=self.task/'blocks.json'
+            if blocks_path.is_file():
+                bdata=json.loads(blocks_path.read_text(encoding='utf-8-sig'))
+                brows=bdata.get('blocks',bdata) if isinstance(bdata,dict) else bdata
+                if isinstance(brows,list):
+                    for blk in brows:
+                        if not isinstance(blk,dict): continue
+                        bt=' '.join(str(blk.get(k) or '') for k in ('title','expert'))
+                        for bq in (blk.get('questions') or []):
+                            block_hints[str(bq).upper()]=bt
+        except Exception:
+            pass
+        try:
+            for q,s in self.specs.items():
+                scoped_ids = [mid for mid in sorted(self.content_scope({'qid': q}))[:12] if mid in self.content._sources]
+                scoped_paths=' '.join(
+                    str(self.content.raw_item(mid).get('path') or '') + ' ' + str(self.content.raw_item(mid).get('source') or '')
+                    for mid in scoped_ids
+                )
+                has_disk_image = any(
+                    str(self.content.raw_item(mid).get('kind') or '').lower() in ('lc_image', 'disk_image', 'image', 'e01', 'raw_image')
+                    or str(self.content.raw_item(mid).get('path') or '').lower().endswith(('.e01', '.ex01', '.dd', '.raw', '.img', '.vmdk', '.vhd', '.vhdx', '.aff4'))
+                    for mid in scoped_ids
+                )
+                has_bare_pcap = any(
+                    str(self.content.raw_item(mid).get('path') or '').lower().endswith(('.pcap', '.pcapng', '.cap'))
+                    for mid in scoped_ids
+                )
+                carrier_is_disk = bool(has_disk_image and not has_bare_pcap)
+                ctx_hint=(block_hints.get(q,'') + ' ' + scoped_paths).strip()
+                item=pf_experts.routing(s,kinds=s.get('artifact_kinds'),capability_inventory=self.capabilities_view(),
+                                        context_hint=ctx_hint,carrier_is_disk_image=carrier_is_disk)
+                self.expert_routing[q]=item
+            atomic(self.run_dir / 'expert-routing.json', self.expert_routing)
+        except Exception:
+            self.expert_routing={}
+        self.question_group={}
+        self.question_heavy={}
+        self.subblocks={}
+        self.question_subblock={}
+        raw_blocks=[]
+        try:
+            blocks_path=self.task/'blocks.json'
+            if blocks_path.is_file():
+                bdata=json.loads(blocks_path.read_text(encoding='utf-8-sig'))
+                brows=bdata.get('blocks',bdata) if isinstance(bdata,dict) else bdata
+                if isinstance(brows,list):
+                    for blk in brows:
+                        if not isinstance(blk,dict): continue
+                        bid=str(blk.get('id') or '').strip().upper()
+                        root_bid=bid.split('-',1)[0] if bid else ''
+                        bexp=str(blk.get('expert') or '').lower()
+                        bqs=[str(bq).upper() for bq in (blk.get('questions') or []) if str(bq).upper() in self.specs]
+                        if bid and bqs:
+                            raw_blocks.append((bid, bqs))
+                        for qkey in bqs:
+                            if root_bid: self.question_group[qkey]=root_bid
+                            if bexp in ('media','video','ocr'): self.question_heavy[qkey]=1
+        except Exception:
+            pass
+        for q in self.specs:
+            if q not in self.question_group:
+                rt_info=self.expert_routing.get(q) or {}
+                sel=rt_info.get('selected') or []
+                self.question_group[q]=str(sel[0]) if sel else ('m:' + ','.join(self.specs[q].get('media_ids') or ()))
+            if q not in self.question_heavy:
+                rt_info=self.expert_routing.get(q) or {}
+                sel=[str(x).lower() for x in (rt_info.get('selected') or [])]
+                self.question_heavy[q]=1 if (sel and sel[0] in ('media','video','ocr')) else 0
+        # Build sub-blocks for Module C block sessions. Cap chunk size so a
+        # single-block slice or small task never starves parallel workers.
+        auto_cap = max(2, math.ceil(len(self.keys) / max(1, self.workers)))
+        cap = min(self.block_max_questions, auto_cap) if self.workers > 1 else self.block_max_questions
+        assigned_sb = set()
+        for bid, bqs in raw_blocks:
+            in_scope = [q for q in bqs if q in self.keys]
+            if not in_scope:
+                continue
+            if len(in_scope) <= cap:
+                self.subblocks[bid] = in_scope
+                for q in in_scope:
+                    self.question_subblock[q] = bid
+                    assigned_sb.add(q)
+            else:
+                for idx in range(0, len(in_scope), cap):
+                    chunk = in_scope[idx:idx + cap]
+                    sb_id = f'{bid}#{idx // cap + 1}'
+                    self.subblocks[sb_id] = chunk
+                    for q in chunk:
+                        self.question_subblock[q] = sb_id
+                        assigned_sb.add(q)
+        # Fallback grouping by question_group for unassigned questions (e.g. cases without blocks.json)
+        unassigned = [q for q in self.order if q in self.keys and q not in assigned_sb]
+        if unassigned:
+            by_grp = {}
+            for q in unassigned:
+                gk = re.sub(r'[^A-Za-z0-9_-]+', '_', str(self.question_group.get(q) or 'G0'))[:24] or 'G0'
+                by_grp.setdefault(gk, []).append(q)
+            for gk, qs in by_grp.items():
+                for idx in range(0, len(qs), cap):
+                    chunk = qs[idx:idx + cap]
+                    sb_id = f'G_{gk}' if len(qs) <= cap else f'G_{gk}#{idx // cap + 1}'
+                    self.subblocks[sb_id] = chunk
+                    for q in chunk:
+                        self.question_subblock[q] = sb_id
+        # Module A: write read-only run-level metadata directory for out-of-band tool/tree lookup.
+        self.meta_dir = self.run_dir / 'meta'
+        try:
+            self.meta_dir.mkdir(parents=True, exist_ok=True)
+            atomic(self.meta_dir / 'tools_index.json', dict(
+                schema='pf-tools-index-v1',
+                adapters=self.adapters_view(),
+                local_tools=self.local_tools or {},
+                content_tools=CONTENT_TOOL_SPECS,
+                capabilities=self.capabilities_view(),
+            ))
+            pf_experts.export_playbooks(self.meta_dir / 'experts', project_root)
+        except OSError:
+            pass
+        adapters_meta={}
+        if self.adapters is not None:
+            for aid,item in sorted(self.registry_paths.items()):
+                adapters_meta[aid]={'version':item.get('version',''),'sha256':item.get('sha256','')}
+        # P0: bind one session worker per (question, role), with the expert
+        # package's knowledge/budget/verify profile recorded durably.
+        if self.session_mode=='rpc-tools' and self.tool_gateway is None:
+            try:
+                from pf_tool_gateway import ToolGateway
+                self.tool_gateway=ToolGateway(self.handle_tool_callback)
+                self.tool_gateway.start()
+            except Exception:
+                self.tool_gateway=None
+        try:
+            from pf_session_manager import SessionManager
+            self.sessions=SessionManager(
+                self, self.specs, self.expert_routing, mode=self.session_mode,
+                backend=self.session,
+                binary=getattr(self.session,'binary','') or '',
+                model=getattr(self.session,'model','') or '',
+                provider=getattr(self.session,'provider','') or '',
+                use_pi_profile=bool(getattr(self.session,'use_pi_profile',True)),
+                session_slots=self.session_slots, verify_slots=self.verify_slots,
+                pi_max_live=self.pi_max_live, idle_seconds=self.idle_seconds,
+                idle_turns=self.idle_turns, tool_gateway=self.tool_gateway,
+                rpc_factory=self.rpc_factory,
+                context_limit_tokens=self.context_limit_tokens,
+                compact_soft_tokens=self.compact_soft_tokens,
+                compact_turn_interval=self.compact_turn_interval,
+                block_sessions=self.block_sessions,
+                question_subblock=self.question_subblock)
+        except Exception:
+            self.sessions=None
+        session_meta={}
+        if self.sessions is not None:
+            for (q,role),rec in sorted(self.sessions.records.items()):
+                session_meta.setdefault(q,{})[role]=dict(
+                    session_id=rec.session_id, expert_id=rec.expert_id,
+                    route=rec.route, verify_profile=rec.verify_profile,
+                    budget_profile=dict(rec.budget_profile))
+        manifest = dict(schema=2, cost_budget=self.cost_budget,disks=self.disks, content=[self.content.fingerprint(k) for k in self.content._sources], run_id=self.store.epoch, input=self.identity, specs=self.specs,
+                        catalog=self.catalog, model=self.model_key, selected=sorted(self.requested),
+                        paper=digest(self.specs), mode=self.mode, budget=self.budget, turns=self.turns,
+                        timeout=self.timeout, retries=self.retries, workers=self.workers,
+                        max_calls=self.max_calls, reserve_mb=self.reserve_mb,
+                        model_slots=self.models, tool_slots=self.tools, media_root=str(self.media_root),
+                        adapters=adapters_meta, local_tools=self.local_tools,
+                        expert_packages=sorted(pf_experts.load_packages() or {}),
+                        expert_routing={q:(self.expert_routing.get(q) or {}).get('selected',[]) for q in sorted(self.specs)},
+                        session_policy=dict(mode=self.session_mode, question_window=self.question_window,
+                                            session_slots=self.session_slots, verify_slots=self.verify_slots,
+                                            pi_max_live=self.pi_max_live, idle_seconds=self.idle_seconds,
+                                            idle_turns=self.idle_turns,
+                                            model_mode=self.model_mode,
+                                            schedule_policy=self.schedule_policy,
+                                            resolved_schedule=self.resolved_schedule,
+                                            reopen_limit=self.reopen_limit,
+                                            reopen_l2=self.reopen_l2,
+                                            context_limit_tokens=self.context_limit_tokens,
+                                            compact_soft_tokens=self.compact_soft_tokens,
+                                            compact_turn_interval=self.compact_turn_interval,
+                                            block_sessions=self.block_sessions,
+                                            block_max_questions=self.block_max_questions,
+                                            subblocks_count=len(self.subblocks),
+                                            verify_mode=self.verify_mode,
+                                            max_question_tokens=self.max_question_tokens,
+                                            reopen_budget_scale=self.reopen_budget_scale,
+                                            strategy=('persistent_rpc_block_sessions'
+                                                      if (self.session_mode!='legacy' and self.block_sessions)
+                                                      else 'persistent_rpc_expert_sessions'
+                                                      if self.session_mode!='legacy' else 'legacy_step_sessions')),
+                        sessions=session_meta,
+                        context=dict(limit_bytes=CONTEXT_LIMIT_BYTES,limit_chars=CONTEXT_LIMIT_CHARS,
+                                     stages=[dict(observations=count,keep=keep,summary_chars=cap) for count,keep,cap in CONTEXT_STAGES],
+                                     strategy=('persistent_rpc_incremental_with_structured_rebuild'
+                                               if self.session_mode!='legacy' else 'stateless_each_turn_rebuild_from_structured_state'),
+                                     text_arg_clip=CONTEXT_KEEP_TEXT,
+                                     trim_order=['observation_count','summary_bytes','catalog_count','minimal_fallback'],
+                                     overflow='context_limit'))
+        self.manifest_hash = digest(manifest)
+        atomic(self.run_dir / 'manifest.json', manifest)
+        atomic(self.run_dir / 'routing.json', {q:s['intent'] for q,s in self.specs.items()})
+        old = self.store.load()
+        sources = {}
+        for q in self.order:
+            if self.cancelled():
+                return
+            spec = self.specs[q]
+            versions = [self.rows.get(d, self.previous.get(d, {})).get('version') for d in spec['deps']]
+            fp = digest([self.identity, spec, versions])
+            r = old.get(q, {})
+            if q not in self.keys:
+                if not r:
+                    continue
+                if r['fingerprint'] != fp:
+                    r = fresh(q, r, fp)
+                    r.update(status='blocked', reason='题面、来源清单或上游版本改变，需重新求解')
+                    self.store.save(r, 'invalidate_dependency', (self.store.epoch, r['revision']))
+                self.previous[q] = r
+                continue
+            reset = not r or r.get('fingerprint') != fp or not self.batch_valid(r, sources)
+            if reset or (self.rerun and q in self.requested and self.mode != 'verify'):
+                r = fresh(q, r, fp)
+            elif self.rerun and q in self.requested and self.mode == 'verify' and r['solve']:
+                r.update(status='drafted', role='verify', verify={}, next_call=None, turn=0,
+                         attempt=0, reason='', version=r['version']+1)
+                r.pop('audit_pending',None)
+                r.pop('deferred',None)
+                r['closing']=False
+                r.get('ledgers',{}).pop('verify',None)
+                r['receipts']['verify'] = []
+                r.pop('decision', None)
+            elif r['status'] in ('failed','blocked','solving','verifying'):
+                r.update(status='drafted' if r['role']=='verify' else 'pending', reason='', attempt=0)
+            if r.pop('checkpoint',False):
+                r.update(status='drafted' if r['role']=='verify' else 'pending',reason='',attempt=0,closing=False)
+                policy.ledger(r)['switches']=0
+                if r.get('deferred'): r['next_call']=r.pop('deferred')
+                r.pop('ready',None)
+                r.pop('gap',None)
+            if self.mode == 'verify' and not r['solve']:
+                r.update(status='blocked', reason='无有效的新内核候选，请先求解')
+            requirements=spec.get('capability_requires',[])
+            missing=[cap for cap in requirements if not self.capability_available(cap)]
+            if not spec.get('dispatch', True):
+                r.update(status='blocked', reason='evaluation_scope_excluded')
+            elif missing:
+                r.update(gap='capability_missing', missing=missing)
+                self.checkpoint(r,'waiting_capability')
+            elif spec['media_ids'] and not set(spec['media_ids'])<=self.media_available():
+                r.update(gap='artifact_missing')
+                self.checkpoint(r,'waiting_evidence')
+            if r['status']=='verified':
+                self.counters['reused'] += 1
+            policy.ledger(r)
+            self.save(r, 'prepare')
+            self.publish()
+
+    def build_prompt(self, r):
+        spec = self.specs[r['qid']]
+        facts = [{'qid':d, 'status':'verified', 'answer':self.rows[d]['solve']['answer'], 'version':self.rows[d]['version']}
+                 for d in spec['deps'] if self.rows[d]['status']=='verified']
+        rec_cur = self.sessions.binding(r['qid'], r['role']) if getattr(self, 'sessions', None) is not None else None
+        folded = bool(rec_cur is not None and getattr(rec_cur, 'compactions', 0) > 0)
+        raw_cards = r['receipts'][r['role']]
+        obs = []
+        keep_tail = 6 if folded else len(raw_cards)
+        split_at = max(0, len(raw_cards) - keep_tail)
+        for idx, card in enumerate(raw_cards):
+            if folded and idx < split_at:
+                # Fold older receipts into compact 1-line digests while keeping
+                # their call_ids and compact args citable so the model never
+                # repeats an already-executed tool call after compaction.
+                raw_args = card.get('args')
+                compact_args = None
+                if isinstance(raw_args, dict):
+                    compact_args = {}
+                    for ak, av in raw_args.items():
+                        if ak in ('code', 'command') and isinstance(av, str):
+                            compact_args[ak] = av[:120] + ('...' if len(av) > 120 else '')
+                        elif isinstance(av, str):
+                            compact_args[ak] = av[:160]
+                        elif isinstance(av, list):
+                            compact_args[ak] = av[:4]
+                        else:
+                            compact_args[ak] = av
+                item = {
+                    'call_id': card.get('call_id'),
+                    'tool': card.get('tool'),
+                    'status': card.get('status'),
+                    'folded': True,
+                    'summary': str(card.get('summary') or '')[:240],
+                }
+                if compact_args:
+                    item['args'] = compact_args
+                obs.append(item)
+                continue
+            x = {k:v for k,v in card.items() if k not in ('raw_ref','stderr','command')}
+            if x.get('tool') in ('run_python','run_command') and isinstance(x.get('args'),dict):
+                a=dict(x['args'])
+                for k in ('code','command'):
+                    if isinstance(a.get(k),str) and len(a[k])>CONTEXT_KEEP_TEXT:
+                        a[k]=a[k][:CONTEXT_KEEP_TEXT]+'...'
+                if isinstance(a.get('files'),list):a['files']=a['files'][:8]
+                if isinstance(a.get('lc_files'),list):a['lc_files']=a['lc_files'][:4]
+                x['args']=a
+            if (x.get('tool')=='lc_list' or (x.get('tool')=='lc_path' and x.get('lc_path','').rstrip('/').count('/')<=1)) and x.get('status')=='ok':
+                try:
+                    doc=json.loads(x.get('summary',''))
+                    items=doc.get('items') or []
+                    brief=[{k:i[k] for k in ('id','name','kind','size','deleted','linkTarget') if k in i} for i in items]
+                    while brief:
+                        text=json.dumps({'path':doc.get('path'),'total':doc.get('total'),
+                                         'truncated':bool(doc.get('truncated')) or len(brief)<len(items),
+                                         'items':brief},ensure_ascii=False,separators=(',',':'))
+                        if len(text)<=2400:break
+                        brief=brief[:max(0,int(len(brief)*.75))]
+                    x['summary']=json.dumps({'path':doc.get('path'),'total':doc.get('total'),
+                                             'truncated':bool(doc.get('truncated')) or len(brief)<len(items),
+                                             'items':brief},ensure_ascii=False,separators=(',',':'))
+                except Exception: pass
+            obs.append(x)
+        scope = set(spec.get('media_ids') or [])
+        has_content=bool(self.content._sources)
+        scoped_content=self.content_scope(r) if has_content else set()
+        # Bug A fix: when a question is authorized via content-sources and does NOT explicitly
+        # reference legacy self.catalog media IDs, do not dump unrelated media catalog files or
+        # the 12 legacy media.tools schemas (~7k chars of dead context) into the prompt!
+        explicit_media_hit = bool(scope and any(i['id'] in scope for i in self.catalog))
+        content_only_q = bool(has_content and scoped_content and not explicit_media_hit)
+        if content_only_q:
+            catalog = []
+            tools = {'catalog_page': policy.NAV['catalog_page']}
+        else:
+            catalog = [{'id':i['id'], 'path':i['path'], 'size':i['size']} for i in self.catalog
+                       if not scope or i['id'] in scope]
+            catalog.sort(key=lambda x: understand.rank(x,spec))
+            tools = ({'catalog_page': policy.NAV['catalog_page']}
+                     if (has_content and not catalog)
+                     else {**self.media.tools, **policy.NAV})
+        formats=[]; format_gaps=[]; mount_info={}
+        if has_content: tools.update({k:CONTENT_TOOL_SPECS[k] for k in CONTENT_TOOLS})
+        control=self.control(r)
+        if folded:
+            control['folded_notice'] = (
+                f'会话已主动折叠压缩（第 {rec_cur.compactions} 次，旧回执已摘要保留 call_id）；'
+                '请基于已有发现继续收敛，不要重复已验证的探索步骤。'
+            )
+        if has_content:
+            disc=self.content.discovery()
+            scoped=self.content_scope(r)
+            if scoped and len(scoped)<len(self.content._sources):
+                disc={'files':[f for f in disc['files'] if f['id'] in scoped],'truncated':False}
+            for f in disc.get('files',[]):
+                if f.get('format'):formats.append(f.get('artifact_kind') or '')
+                if f.get('adapted') is False or f.get('format_feedback'):
+                    gap=dict(id=f.get('id'),source=f.get('source'),path=f.get('path'),
+                             artifact_kind=f.get('artifact_kind'),format=f.get('format'),
+                             head_hex=(f.get('head_hex') or '')[:64],
+                             feedback=f.get('format_feedback') or '')
+                    try:
+                        probe=self.content.probe_cached(f['id']) if f.get('id') else {}
+                        if isinstance(probe,dict) and probe:
+                            gap.update({k:probe.get(k) for k in ('artifact_kind','format','reason',
+                                       'head_hex','l3_capabilities','missing_capabilities','adapted',
+                                       'hint') if k in probe})
+                            if not gap.get('feedback'):
+                                gap['feedback']=('格式未适配: '+str(probe.get('reason') or 'capability_missing'))
+                    except Exception: pass
+                    format_gaps.append(gap)
+            images=[f for f in disc['files'] if f.get('access')=='lovelycarve']
+            if images:
+                control['image_sources']=[{'id':f['id'],'label':f.get('label') or f.get('source')} for f in images]
+                if all(f.get('access') == 'lovelycarve' for f in disc.get('files', [])) and not catalog:
+                    tools = {k: v for k, v in tools.items() if k in CONTENT_TOOLS or k == 'catalog_page'}
+                img_trees = {}
+                for f in images[:2]:
+                    sname = f.get('source')
+                    if sname:
+                        tr = self._image_tree(sname)
+                        if tr:
+                            img_trees[f['id']] = tr
+                if img_trees:
+                    control['image_tree'] = img_trees
+                control['image_rule']=(
+                    '已预扫镜像目录树见 control.image_tree（完整缓存见 meta_index/image_trees.json），勿从 / 逐层重复 lc_list；'
+                    '直接用 run_python(lc_files=[{"file":镜像ID,"path":"/part:N/..."}]) 一次批量提取目标文件、解析并写 result.json({"answer":值})，'
+                    '也可通过 inputs/manifest.json["mounted_roots"] 只读访问已挂载分区，或用 lc_analyze/run_adapter 调用专业解析器。'
+                    '同会话内 scratch/ 持久保留跨步产物；单个 lc_files 自动映射到 inputs/<源名>/<文件名> 与 inputs/<文件名>。'
+                )
+                try:
+                    lc=self.content._lc_sources.get(images[0].get('source'))
+                    if lc is not None and hasattr(lc,'mount_info'):
+                        mount_info=lc.mount_info()
+                except Exception: mount_info={}
+            try:
+                scoped_probes=self.content.probe_scoped(scoped,spec.get('text',''))
+            except Exception:
+                scoped_probes=[]
+            for rowp in scoped_probes:
+                if rowp.get('artifact_kind'):formats.append(rowp.get('artifact_kind'))
+                if not rowp.get('adapted',True):
+                    gap=dict(id=rowp.get('id'),source=rowp.get('source'),path=rowp.get('path'),
+                             artifact_kind=rowp.get('artifact_kind'),format=rowp.get('format'),
+                             head_hex=rowp.get('head_hex'),reason=rowp.get('reason'),
+                             feedback=rowp.get('feedback') or '',
+                             l3_capabilities=rowp.get('l3_capabilities') or [],
+                             missing_capabilities=rowp.get('missing_capabilities') or [])
+                    if not any(g.get('id')==gap['id'] for g in format_gaps):format_gaps.append(gap)
+            # Compact format inventory for small probeable files only (bounded
+            # context cost); it tells the model what kinds exist without
+            # forcing extraction of large or unknown files.
+            inventory=[{k:r.get(k) for k in ('id','source','path','size','artifact_kind','format','adapted','reason','head_hex','missing_capabilities') if r.get(k) is not None}
+                       for r in scoped_probes[:8] if isinstance(r.get('size'),int) and r.get('size')<=8*1024*1024]
+            if inventory:control['format_inventory']=inventory
+            if any(not r.get('adapted',True) for r in scoped_probes):
+                control.setdefault('format_notice','部分检材格式未适配/缺少本地适配器，请参考 control.format_unadapted 与 control.format_inventory。')
+            control.update(content=disc,content_mode=self.mode)
+            formats=sorted({x for x in formats if x})
+            if formats or format_gaps:
+                control['formats']=formats
+                control['format_unadapted']=format_gaps[:8]
+                if format_gaps:
+                    control['format_notice']=('部分检材格式未适配/缺少本地适配器。必须参考 control.format_unadapted：'
+                                              '其中给出 artifact_kind、前 64 字节 hex、缺失能力与建议。'
+                                              '可用 probe_format 查看任意镜像内文件；可 request_capability(name="能力组") '
+                                              '查看真实可用适配器，或用 run_adapter/run_python/run_command 自行解析；'
+                                              '若确实无法处理，abstain 的 gap 使用 unsupported_format 或 capability_missing。')
+            if mount_info:
+                control['mount_info']=mount_info
+        try:
+            rec_bound=self.sessions.binding(r['qid'],r['role']) if getattr(self,'sessions',None) else None
+            rt_info=self.expert_routing.get(r['qid']) or {}
+            expert=pf_experts.prompt_payload(spec,kinds=formats,
+                                             capability_inventory=self.capabilities_view(),
+                                             reroute=policy.ledger(r).get('route')=='open_ended',
+                                             forced_expert=rec_bound.expert_id if rec_bound is not None else None,
+                                             carrier_is_disk_image=bool(rt_info.get('carrier_is_disk_image')),
+                                             suggested_load_experts=rt_info.get('suggested_load_experts'),
+                                             loaded_experts=policy.ledger(r).get('loaded_experts'))
+            control['expert']=expert
+            if expert.get('selected'):self.counters['expert_selected']+=1
+        except Exception:
+            pass
+        if policy.ledger(r).get('route')=='open_ended':
+            spec=dict(spec,intent=dict(spec['intent'],route='open_ended',guide='换证据来源或申请新能力'))
+        last_error=None
+        for stage,(count,keep,cap) in enumerate(CONTEXT_STAGES):
+            trimmed=[]
+            for x in obs[-keep:]:
+                y=dict(x)
+                if 'summary' in y:y['summary']=str(y.get('summary',''))[:cap]
+                trimmed.append(y)
+            ctx_stats=dict(limit_bytes=CONTEXT_LIMIT_BYTES,limit_chars=CONTEXT_LIMIT_CHARS,
+                           stage=stage,observations_total=len(obs),observations_kept=len(trimmed),
+                           catalog_kept=min(len(catalog),count),trimmed=(len(trimmed)<len(obs) or
+                           any(len(str(o.get('summary','')))>cap for o in obs[-keep:])),
+                           receipt_history='full receipts remain in ledger/state; next turn rebuilds from structured state')
+            ctrl=dict(control,context=ctx_stats)
+            text = policy.command_prompt(prompt(spec, r['role'], catalog[:count], tools, trimmed, facts),ctrl)
+            size=len(text.encode('utf-8')); chars=len(text)
+            if ctx_stats['trimmed']:self.counters['context_trims']+=1
+            if size <= CONTEXT_LIMIT_BYTES and chars <= CONTEXT_LIMIT_CHARS:
+                self.counters['context_max_bytes']=max(self.counters.get('context_max_bytes',0),size)
+                self.counters['context_max_chars']=max(self.counters.get('context_max_chars',0),chars)
+                return text
+            last_error=(size,chars)
+        trimmed=[dict(x,summary=str(x.get('summary',''))[:120]) if 'summary' in x else dict(x) for x in obs[-1:]]
+        ctx_stats=dict(limit_bytes=CONTEXT_LIMIT_BYTES,limit_chars=CONTEXT_LIMIT_CHARS,
+                       stage=4,observations_total=len(obs),observations_kept=len(trimmed),
+                       catalog_kept=min(len(catalog),1),trimmed=True,minimal=True)
+        ctrl=dict(control,context=ctx_stats)
+        text = policy.command_prompt(prompt(spec, r['role'], catalog[:1], tools, trimmed, facts[:2]),ctrl)
+        size=len(text.encode('utf-8')); chars=len(text)
+        if size <= CONTEXT_LIMIT_BYTES and chars <= CONTEXT_LIMIT_CHARS:
+            self.counters['context_max_bytes']=max(self.counters.get('context_max_bytes',0),size)
+            self.counters['context_max_chars']=max(self.counters.get('context_max_chars',0),chars)
+            return text
+        self.counters['context_limits']+=1
+        raise ValueError('context_limit')
+
+    def build_incremental_prompt(self, r, rec):
+        """Compact follow-up prompt for a persistent Pi session (P1).
+
+        The static role/expert/tool contracts and old observations were already
+        sent in this Pi process's initial prompt.  Only new observations and a
+        reduced control delta are appended; full receipts remain in SQLite and
+        on disk.  On process restart SessionManager requests a full prompt.
+        """
+        spec=self.specs[r['qid']]
+        role=r['role']; cards=r['receipts'][role]
+        new=[]
+        for card in cards[rec.sent_receipts:]:
+            x={k:v for k,v in card.items() if k not in ('raw_ref','stderr','command')}
+            if x.get('tool') in ('run_python','run_command') and isinstance(x.get('args'),dict):
+                a=dict(x['args'])
+                for k in ('code','command'):
+                    if isinstance(a.get(k),str) and len(a[k])>CONTEXT_KEEP_TEXT:
+                        a[k]=a[k][:CONTEXT_KEEP_TEXT]+'...'
+                if isinstance(a.get('files'),list):a['files']=a['files'][:8]
+                if isinstance(a.get('lc_files'),list):a['lc_files']=a['lc_files'][:4]
+                x['args']=a
+            if 'summary' in x:x['summary']=str(x.get('summary',''))[:2400]
+            new.append(x)
+        rec.sent_receipts=len(cards)
+        facts=[{'qid':d,'status':'verified','answer':self.rows[d]['solve']['answer'],
+                'version':self.rows[d]['version']} for d in spec.get('deps',[])
+               if self.rows[d].get('status')=='verified']
+        ctrl=self.control(r)
+        lean={k:ctrl.get(k) for k in ('role','final_only','remaining_cost','remaining_s',
+                                      'ledger','verify_tier','verify_notice','reopen_hint',
+                                      'harvest_notice','closing_notice','budget_warning',
+                                      'loaded_expert_playbook') if k in ctrl}
+        payload=dict(session_id=rec.session_id,session_continue=True,
+                     spec={'qid':r['qid'],'role':role,
+                           'question_type':spec.get('question_type'),
+                           'answer_type':spec.get('answer_type'),
+                           'output_format':spec.get('output_format'),
+                           'media_ids':spec.get('media_ids',[]),
+                           'require_artifact':spec.get('require_artifact',False)},
+                     observations=new,facts=facts,control=lean)
+        text=('会话续接：只给出本轮新增观察与最新控制信息；前面已发送的题面、工具契约、专家知识和历史观察仍在同一会话上下文中。只输出一个 JSON 对象，不加 Markdown 或额外解释。' +
+              chr(10) + json.dumps(payload,ensure_ascii=False,separators=(',',':'),allow_nan=False))
+        # Keep the incremental frame bounded; full receipts stay in SQLite.
+        if len(text.encode('utf-8'))>CONTEXT_LIMIT_BYTES or len(text)>CONTEXT_LIMIT_CHARS:
+            for x in payload['observations']:
+                if 'summary' in x:x['summary']=str(x['summary'])[:CONTEXT_KEEP_TEXT]
+            text=('会话续接（已压缩旧观察；完整回执在状态/回执目录，可复用 call_id 引用）：' +
+                  chr(10) + json.dumps(payload,ensure_ascii=False,separators=(',',':'),allow_nan=False))
+        return text
+
+    def build_block_switch_prompt(self, r, rec):
+        """Compact continuation prompt when a shared sub-block RPC handle moves to the next sibling question."""
+        spec = self.specs[r['qid']]
+        role = r['role']
+        prev_qid = getattr(rec, 'block_switch_from', None) or ''
+        cards = r['receipts'][role]
+        rec.sent_receipts = len(cards)
+        facts = [{'qid': d, 'status': 'verified', 'answer': self.rows[d]['solve']['answer'],
+                  'version': self.rows[d]['version']} for d in spec.get('deps', [])
+                 if self.rows[d].get('status') == 'verified']
+        ctrl = self.control(r)
+        lean = {k: ctrl.get(k) for k in ('role', 'final_only', 'remaining_cost', 'remaining_s',
+                                         'ledger', 'scratch_dir', 'meta_index', 'session',
+                                         'loaded_expert_playbook') if k in ctrl}
+        if bool(self.content._sources):
+            disc = self.content.discovery()
+            scoped = self.content_scope(r)
+            if scoped and len(scoped) < len(self.content._sources):
+                disc = {'files': [f for f in disc['files'] if f['id'] in scoped], 'truncated': False}
+            lean['content'] = disc
+        payload = dict(
+            session_id=rec.session_id,
+            block_switch=True,
+            block_id=rec.block_id,
+            previous_qid=prev_qid,
+            spec={k: spec[k] for k in ('qid', 'text', 'question_type', 'answer_type', 'output_format',
+                                       'media_ids', 'require_artifact', 'evidence_mode', 'intent') if k in spec},
+            observations=[],
+            facts=facts,
+            control=lean,
+        )
+        text = (
+            f'板块共享会话切换至下一题 {r["qid"]}（同板块前题为 {prev_qid}）：'
+            '同源镜像目录树、工具契约与 scratch/ 中间产物均已保留在当前会话与工作区中，可直接复用已有发现与 scratch/ 文件。'
+            '注意：严禁引用前题的 call_id 作为本题 evidence，请为本题独立执行工具并把本题最终答案写入 result.json 后提交。'
+            '只输出一个 JSON 对象（{"tool":...} / {"batch":[...]} / 最终答案 JSON），不加 Markdown 或额外解释。\n'
+            + json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+        )
+        return text
+
+    def permits(self, row):
+        call = row['next_call']
+        if row.get('audit_pending'):
+            return self.pool.take(self.row_lock_resources(row))
+        if not call:
+            return self.pool.take_model(self.model_key,self.models)
+        resources={**self.disks,'tools':self.tools}
+        for mid in self.targets(row):
+            if mid.startswith('content:'):
+                fid=mid[8:]
+                if fid in self.content._sources:
+                    src=self.content.raw_item(fid).get('source')
+                    if src:
+                        resources[self._source_lock_key(src)]=self._source_lock_count(src)
+                        continue
+            resources[self._target_lock_key(mid)] = 1
+        return self.pool.take(resources)
+
+    def locate_page(self,row):
+        spec=self.specs[row['qid']]
+        offset=row['next_call']['args'].get('offset',0)
+        items=[c for c in self.catalog if (not spec['media_ids'] or c['id'] in spec['media_ids']) and
+               Path(c['path']).suffix.lower() in ('.json','.jsonl','.ndjson','.txt','.log','.csv')]
+        items.sort(key=lambda c:understand.rank(c,spec))
+        end=offset+4
+        return items[offset:end], end if end<len(items) else None
+
+    def is_content_call(self,call):
+        tool=call.get('tool') if isinstance(call,dict) else None
+        args=call.get('args') if isinstance(call,dict) else None
+        if tool not in CONTENT_TOOLS:return False
+        # probe_format exists in both layers; media_id selects the media layer.
+        if tool=='probe_format' and isinstance(args,dict) and 'media_id' in args:return False
+        return True
+
+    def content_targets(self,row):
+        call=row['next_call']
+        if call['tool'] in ('run_python','run_command'):
+            return ['exec:'+call['call_id']] if 'call_id' in call else ['exec']
+        if not self.is_content_call(call):
+            return [call['args']['media_id']] if isinstance(call.get('args'),dict) and 'media_id' in call['args'] else []
+        args=call.get('args') or {}
+        f=args.get('file')
+        if f is None and isinstance(args.get('lc_file'),dict):
+            f=args['lc_file'].get('file')
+        if not isinstance(f,str):return ['content:unknown']
+        entry=self.content._items.get(f)
+        if not entry:return ['content:'+f]
+        return ['content:'+entry['source']+':'+entry['path']]
+
+    def _targets_for_call(self, row, call):
+        if call['tool'] in ('run_python','run_command'):
+            files=call['args'].get('files') or sorted(self.content_scope(row))
+            return ['content:'+f for f in files]
+        if self.is_content_call(call):
+            args=call.get('args') or {}
+            if call['tool']=='read_ref':
+                return []
+            fid=args.get('file') or (args.get('lc_file') or {}).get('file') if isinstance(args.get('lc_file'),dict) else args.get('file')
+            return ['content:'+str(fid or 'unknown')]
+        if call['tool']=='locate_records':
+            page,_=self.locate_page(row)
+            return [item['id'] for item in page]
+        return [call['args']['media_id']] if 'media_id' in (call.get('args') or {}) else []
+
+    def targets(self,row):
+        call=row['next_call']
+        if isinstance(call, dict) and isinstance(call.get('batch'), list):
+            seen=[]; seen_set=set()
+            for sub in call['batch']:
+                for t in self._targets_for_call(row, sub):
+                    if t not in seen_set:
+                        seen_set.add(t); seen.append(t)
+            return seen
+        return self._targets_for_call(row, call)
+
+    def _invoke_single_call(self, row, call, directory):
+        if self.is_content_call(call):
+            self.content_authorize(row, call)
+        else:
+            policy.validate(self.media, call['tool'], call['args'], self.allowed(row))
+        if call['tool'] == 'locate_records':
+            query = call['args'].get('query')
+            row_tmp = dict(row, next_call=call)
+            sources, next_offset = self.locate_page(row_tmp)
+            hits = []; errors = 0
+            for item in sources:
+                if self.cancelled(): return None
+                card = self.media.call('search', dict(media_id=item['id'], query=query, limit=2))
+                if card['status'] == 'ok':
+                    hits.append(dict(media_id=item['id'], locator=card['locator'], call_id=card['call_id']))
+                elif card['status'] != 'empty': errors += 1
+            return dict(status='navigation', tool='locate_records', call_id=directory.name,
+                        summary=encode(dict(matches=hits, errors=errors, scanned=len(sources),
+                                            next_offset=next_offset, partial=bool(errors or next_offset))))
+        if call['tool'] == 'catalog_page':
+            args = call['args']
+            offset = args.get('offset', 0)
+            search = args.get('query', '')
+            if type(offset) is not int or offset < 0 or not isinstance(search, str):
+                raise ValueError('invalid_action')
+            scope = self.specs[row['qid']].get('media_ids')
+            matches = [x for x in self.catalog if (not scope or x['id'] in scope)
+                       and search.casefold() in x['path'].casefold()]
+            if self.content._sources:
+                for mid in sorted(self.content_scope(row)):
+                    x = self.content.raw_item(mid)
+                    hay = (str(x.get('source', '')) + '/' + str(x.get('path', ''))).casefold()
+                    if search.casefold() in hay:
+                        matches.append(dict(id=mid, path=x.get('path'), source=x.get('source'),
+                                            size=x.get('size'), kind=x.get('kind', 'content')))
+            for x in matches:
+                x.setdefault('media_id', x.get('id'))
+            return dict(status='navigation', tool='catalog_page', call_id=directory.name,
+                        summary=encode({'total': len(matches), 'page': matches[offset:offset+8]}))
+        if self.is_content_call(call):
+            return self.invoke_content(row, call, directory)
+        return self.media.call(call['tool'], call['args'])
+
+    def invoke(self, row, directory):
+        call = row['next_call']
+        if self.cancelled():
+            return None
+        if row.get('audit_pending'):
+            if digest([row['solve'],row['receipts']['solve']]) != row['candidate_hash'] or not self.valid(row, replay=True):
+                return dict(status='insufficient', reason='stale_evidence', conf=0.)
+            profile=(self.sessions.verify_profile(row['qid'],'verify')
+                     if getattr(self,'sessions',None) else None)
+            dec = decide(self.specs[row['qid']], row['solve'], row['verify'],
+                         row['receipts']['solve'], row['receipts']['verify'],
+                         verify_profile=profile)
+            return dict(dec, _audited_replay_sig=self._replay_sig(row))
+        if call:
+            if isinstance(call, dict) and isinstance(call.get('batch'), list):
+                batch_results = []
+                for idx, sub in enumerate(call['batch']):
+                    if self.cancelled():
+                        return None
+                    sub_dir = directory / f'b{idx}'
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                    card = self._invoke_single_call(row, sub, sub_dir)
+                    if card is None:
+                        return None
+                    batch_results.append((sub, card))
+                return dict(status='ok', batch_results=batch_results)
+            return self._invoke_single_call(row, call, directory)
+        timeout=min(self.timeout, max(.05, self.end-time.monotonic()))
+        if self.session_mode in ('rpc','rpc-tools') and getattr(self,'sessions',None) is not None:
+            rec=self.sessions.binding(row['qid'],row['role'])
+            if rec is None:
+                raise RuntimeError('session_binding_missing')
+            def prompt_for(full):
+                if full:
+                    text=self.build_prompt(row)
+                    rec.sent_receipts=len(row['receipts'].get(row['role'],[]))
+                    return text
+                if getattr(rec, 'block_switch_from', None):
+                    return self.build_block_switch_prompt(row, rec)
+                return self.build_incremental_prompt(row,rec)
+            cb_ctx=None
+            if self.session_mode=='rpc-tools':
+                profile=rec.budget_profile or {}
+                limit=max(1,int(profile.get('max_tool_calls') or 100)-int(rec.tool_calls))
+                cb_ctx=dict(session_id=rec.session_id,row=row,directory=directory,
+                            receipts=[],max_tools=limit,lock=threading.Lock())
+                with self._callback_lock:
+                    self._callback_contexts[rec.session_id]=cb_ctx
+            try:
+                result=self.sessions.run_for(row['qid'],row['role'],directory,timeout,
+                                             self.cancelled,prompt_for)
+            finally:
+                if cb_ctx is not None:
+                    with self._callback_lock:
+                        self._callback_contexts.pop(rec.session_id,None)
+            if cb_ctx is not None and cb_ctx['receipts']:
+                result['callbacks']=list(cb_ctx['receipts'])
+            text=result.pop('_prompt_text','')
+            return dict(result, prompt_sha256=digest(text))
+        text = self.build_prompt(row)
+        result = self.session.run(text, directory, timeout, self.cancelled)
+        if getattr(self,'sessions',None) is not None:
+            rec=self.sessions.binding(row['qid'],row['role'])
+            if rec is not None:
+                rec.sent_receipts=len(row['receipts'].get(row['role'],[]))
+                rec.prompts_sent+=1
+        return dict(result, prompt_sha256=digest(text))
+
+    def _public_receipt(self, card):
+        keep=('call_id','tool','status','summary','media_id','content_source','locator',
+              'source_sha256','sha256','artifact_kind','format_feedback','format_gap',
+              'complete','total','start','columns','tables','coverage','size',
+              'result_origin','result_sha256','lc_path','lc_size','exit_code')
+        return {k:card.get(k) for k in keep if k in card}
+
+    def execute_tool_card(self, row, tool, args, directory):
+        """Execute one authorized tool for the callback gateway (P2).
+
+        Reuses the same validation and receipt producers as the legacy action
+        path.  It does not mutate the row; the callback caller buffers the
+        returned receipt and collect() commits it before adjudication.
+        """
+        call=dict(tool=tool,args=args)
+        if self.is_content_call(call):
+            self.content_authorize(row,call)
+        else:
+            policy.validate(self.media,call['tool'],call['args'],self.allowed(row))
+        if tool=='locate_records':
+            query=call['args'].get('query')
+            sources,next_offset=self.locate_page(row)
+            hits=[]; errors=0
+            for item in sources:
+                if self.cancelled(): return None
+                card=self.media.call('search',dict(media_id=item['id'],query=query,limit=2))
+                if card['status']=='ok':
+                    hits.append(dict(media_id=item['id'],locator=card['locator'],call_id=card['call_id']))
+                elif card['status']!='empty': errors+=1
+            return dict(status='navigation',tool='locate_records',call_id=directory.name,
+                        summary=encode(dict(matches=hits,errors=errors,scanned=len(sources),
+                                            next_offset=next_offset,partial=bool(errors or next_offset))))
+        if tool=='catalog_page':
+            args=call['args']; offset=args.get('offset',0); search=args.get('query','')
+            if type(offset) is not int or offset<0 or not isinstance(search,str):
+                raise ValueError('invalid_action')
+            scope=self.specs[row['qid']].get('media_ids')
+            matches=[x for x in self.catalog if (not scope or x['id'] in scope)
+                     and search.casefold() in x['path'].casefold()]
+            if self.content._sources:
+                for mid in sorted(self.content_scope(row)):
+                    x=self.content.raw_item(mid)
+                    hay=(str(x.get('source',''))+'/'+str(x.get('path',''))).casefold()
+                    if search.casefold() in hay:
+                        matches.append(dict(id=mid,path=x.get('path'),source=x.get('source'),
+                                            size=x.get('size'),kind=x.get('kind','content')))
+            for x in matches:x.setdefault('media_id',x.get('id'))
+            return dict(status='navigation',tool='catalog_page',call_id=directory.name,
+                        summary=encode({'total':len(matches),'page':matches[offset:offset+8]}))
+        if self.is_content_call(call):
+            role=row['role']
+            engine=self.readers.setdefault((row['qid'],role),
+                                          ContentIO(self,self.content,self.run_dir,role))
+            return engine.call(tool,args,directory,allowed=self.content_scope(row),qid=row['qid'])
+        return self.media.call(tool,args)
+
+    def handle_tool_callback(self, session_id, tool, args):
+        """HTTP callback entry: execute one model tool call for an active session."""
+        with self._callback_lock:
+            ctx=self._callback_contexts.get(session_id)
+        if ctx is None:
+            raise ValueError('inactive or unknown session')
+        row=ctx['row']
+        if not isinstance(tool,str) or tool not in self.available_tools():
+            raise ValueError('unknown or unavailable tool')
+        if not isinstance(args,dict):
+            raise ValueError('tool args must be an object')
+        if tool=='catalog_page' or tool=='locate_records':
+            pass
+        else:
+            # Validation before acquiring permits keeps invalid model calls
+            # cheap and returns actionable errors to Pi.
+            call=dict(tool=tool,args=args)
+            if self.is_content_call(call):
+                self.content_authorize(row,call)
+            else:
+                policy.validate(self.media,tool,args,self.allowed(row))
+        with ctx['lock']:
+            if len(ctx['receipts'])>=ctx['max_tools']:
+                raise ValueError('tool callback budget exhausted for this session')
+        resources={**self.disks,'tools':self.tools}
+        mid=args.get('file')
+        if mid is None and isinstance(args.get('lc_file'),dict):
+            mid=args['lc_file'].get('file')
+        if isinstance(mid,str) and mid in self.content._sources:
+            src=self.content.raw_item(mid).get('source')
+            if src:
+                resources[self._source_lock_key(src)]=self._source_lock_count(src)
+        held=None
+        while not self.cancelled():
+            held=self.pool.take(resources)
+            if held: break
+            time.sleep(.05)
+        if held is None:
+            raise ValueError('cancelled')
+        try:
+            card=self.execute_tool_card(row,tool,args,ctx['directory'])
+        finally:
+            for token in held:
+                token.release()
+        if card is None:
+            raise ValueError('cancelled')
+        with ctx['lock']:
+            ctx['receipts'].append(card)
+        return self._public_receipt(card)
+
+    def invoke_content(self,row,call,directory):
+        role=row['role'];engine=self.readers.setdefault((row['qid'],role),ContentIO(self,self.content,self.run_dir,role))
+        return engine.call(call['tool'],call['args'],directory,allowed=self.content_scope(row),qid=row['qid'])
+
+    def content_scope(self,row):
+        spec=self.specs[row['qid']];ids=spec.get('media_ids',[])
+        scope=set(self.content._sources)
+        if not ids:
+            # Auto-bind by question text so a question never sees all images.
+            bound=self.content.bind_media(spec.get('text',''))
+            named={mid for mid in scope if self.content.raw_item(mid).get('source') in bound}
+            if named:return named
+        if ids:
+            named={mid for mid in scope if mid in ids or self.content.raw_item(mid).get('source') in ids}
+            if named: scope=named
+            else:
+                source=(spec.get('query') or {}).get('source') or (spec.get('script') or {}).get('source')
+                if source:
+                    scope={mid for mid in scope if self.content.raw_item(mid)['source']==source}
+        return scope
+
+    def content_authorize(self,row,call):
+        role=row['role'];engine=self.readers.setdefault((row['qid'],role),ContentIO(self,self.content,self.run_dir,role))
+        engine.authorize(call['tool'],call['args'],self.content_scope(row))
+
+    def failure(self, r, code, retry_after=0):
+        if code == 'rate_limited':
+            self.counters['rate_limited'] += 1
+        if code in ('rate_limited','invalid_result','timeout','process_error','pi_error') and r['attempt'] < self.retries:
+            r['attempt'] += 1
+            if code in ('pi_error', 'timeout', 'rate_limited'):
+                base_wait = min(30.0, 1.5 * (2 ** (r['attempt'] - 1)))
+            else:
+                base_wait = .25 * 2 ** r['attempt']
+            wait_s = max(float(retry_after or 0), base_wait)
+            r['ready'] = time.time() + wait_s
+            r['reason'] = 'retry:' + code
+            self.counters['retries'] += 1
+        else:
+            if not self._restore_light_backup(r, f'failed:{code}'):
+                self._restore_solve_backup(r, f'failed:{code}')
+                r.update(status='failed', reason=code)
+
+    def allowed(self,r):
+        return set(self.specs[r['qid']]['media_ids'] or self.by_id).intersection(self.by_id)
+
+    def media_available(self):
+        names=set(self.by_id)|set(self.content._sources)
+        names.update(row['source'] for row in self.content._sources.values())
+        return names
+
+    def _can_promote_verify_light(self, r):
+        """Module D: check if a solve candidate qualifies for L2 verified_light when verify hits budget."""
+        spec = self.specs.get(r['qid']) or {}
+        if spec.get('evidence_mode') != 'free':
+            return None
+        solve = r.get('solve')
+        if not isinstance(solve, dict) or not str(solve.get('answer') or '').strip():
+            return None
+        if solve.get('alternatives'):
+            return None
+        try:
+            conf = float(solve.get('confidence', 0.0))
+        except (TypeError, ValueError):
+            return None
+        if conf < 0.85:
+            return None
+        ans = str(solve['answer']).strip()
+        if _reason_check_format(spec, ans):
+            return None
+        cards = {c['call_id']: c for c in (r.get('receipts') or {}).get('solve') or [] if c.get('status') == 'ok'}
+        ev = solve.get('evidence') if isinstance(solve.get('evidence'), list) else []
+        if not ev or any(cid not in cards for cid in ev):
+            return None
+        vals = set()
+        for cid in ev:
+            try:
+                items = _reason_read_items(cards[cid])
+                vals.update(_reason_values(spec, cards[cid], items))
+            except Exception:
+                continue
+        if len(vals) != 1 or not _reason_answers_equivalent(spec, next(iter(vals)), ans):
+            return None
+        if not self.valid(r, replay=True):
+            return None
+        r['_audited_replay_sig'] = self._replay_sig(r)
+        pct = max(75, min(85, int(round(conf * 100)) - 12))
+        return dict(
+            status='verified_light',
+            reason='solve_replayed_verify_budget_exhausted',
+            conf=float(min(conf, 0.99)),
+            confidence_pct=pct,
+            tier='L2',
+            answer=ans,
+        )
+
+    def _can_tiered_fast_l2(self, r):
+        """Tiered verification (Tier-A): fast self-consistent replay promotion to L2 verified_light."""
+        spec = self.specs.get(r['qid']) or {}
+        if spec.get('evidence_mode') != 'free' or _is_multi_choice_spec(spec):
+            return None
+        solve = r.get('solve')
+        if not isinstance(solve, dict) or not str(solve.get('answer') or '').strip():
+            return None
+        if solve.get('alternatives'):
+            return None
+        try:
+            conf = float(solve.get('confidence', 0.0))
+        except (TypeError, ValueError):
+            return None
+        if conf < 0.90:
+            return None
+        ans = str(solve['answer']).strip()
+        if _reason_check_format(spec, ans):
+            return None
+        cards = {c['call_id']: c for c in (r.get('receipts') or {}).get('solve') or [] if c.get('status') == 'ok'}
+        ev = solve.get('evidence') if isinstance(solve.get('evidence'), list) else []
+        if not ev or any(cid not in cards for cid in ev):
+            return None
+        vals = set()
+        for cid in ev:
+            try:
+                items = _reason_read_items(cards[cid])
+                vals.update(_reason_values(spec, cards[cid], items))
+            except Exception:
+                continue
+        if len(vals) != 1 or not _reason_answers_equivalent(spec, next(iter(vals)), ans):
+            return None
+        if not self.valid(r, replay=True):
+            return None
+        r['_audited_replay_sig'] = self._replay_sig(r)
+        pct = max(82, min(89, int(round(conf * 100)) - 8))
+        return dict(
+            status='verified_light',
+            reason='tiered_fast_replayed_l2',
+            conf=float(min(conf, 0.99)),
+            confidence_pct=pct,
+            tier='L2',
+            answer=ans,
+        )
+
+    def _restore_solve_backup(self, r, failed_outcome=''):
+        """Preserve prior non-empty solve candidate if a reopen_full fails without producing a new answer."""
+        backup = r.pop('_solve_backup', None)
+        if not isinstance(backup, dict):
+            return False
+        if str((r.get('solve') or {}).get('answer') or '').strip():
+            return False
+        prev_solve = backup.get('solve') or {}
+        if not str(prev_solve.get('answer') or '').strip():
+            return False
+        r['solve'] = dict(prev_solve)
+        r['receipts']['solve'] = list(backup.get('receipts_solve') or [])
+        if backup.get('candidate_hash'):
+            r['candidate_hash'] = backup['candidate_hash']
+        hist = r.setdefault('reopen_history', [])
+        if hist:
+            hist[-1]['restored_solve_backup'] = failed_outcome or 'reopen_empty'
+        return True
+
+    def _restore_light_backup(self, r, failed_outcome=''):
+        """Never allow a verified_light (L2) reopen upgrade attempt to downgrade."""
+        backup = r.pop('_light_backup', None)
+        if not isinstance(backup, dict):
+            return False
+        r.update(
+            status='verified_light',
+            verify=backup.get('verify') or {},
+            decision=backup.get('decision') or {},
+            reason=backup.get('reason') or 'verified_light_preserved',
+            checkpoint=False,
+            closing=False,
+            next_call=None,
+        )
+        r['receipts']['verify'] = list(backup.get('receipts_verify') or [])
+        hist = r.setdefault('reopen_history', [])
+        if hist:
+            hist[-1]['rollback_to_light'] = failed_outcome or 'non_verified'
+        return True
+
+    def checkpoint(self,r,reason='budget_exhausted_checkpointed'):
+        if r.get('_light_backup'):
+            self._restore_light_backup(r, f'checkpoint:{reason}')
+            return 'verified_light'
+        if r.get('role') == 'verify' and reason == 'budget_exhausted_checkpointed' and r.get('solve'):
+            dec = self._can_promote_verify_light(r)
+            if dec is not None:
+                r.update(status='verified_light', decision=dec, reason=dec['reason'],
+                         checkpoint=False, closing=False, next_call=None)
+                return 'verified_light'
+        self._restore_solve_backup(r, f'checkpoint:{reason}')
+        r.update(status='blocked',checkpoint=True,reason=reason,closing=False)
+        return 'checkpoint'
+
+    def replan(self,r,why,*,param_slip=None):
+        book=policy.ledger(r)
+        r.update(next_call=None,attempt=0)
+        self.counters['replans']+=1
+        is_unknown_tool = '未知工具' in str(why or '')
+        if is_unknown_tool:
+            avail = ', '.join(sorted(self.available_tools())[:14])
+            book['feedback'] = (
+                f'参数或动作无效，不得原样重试：{why[:120]}。'
+                f'本机 CLI/外部软件（如 tshark/exiftool/7z/volatility 等）不能直接作为 tool 名调用；'
+                f'可用内置工具：{avail}。请用 run_python 读取 PF_META_DIR/tools_index.json 获取本地工具/适配器路径，'
+                f'并通过 run_command、run_python 或 run_adapter 执行。'
+            )
+            book['unknown_tool_bad'] = int(book.get('unknown_tool_bad', 0)) + 1
+            if book['unknown_tool_bad'] >= 3:
+                book['bad'] += 1
+                book['unknown_tool_bad'] = 0
+        else:
+            book['feedback']='参数或动作无效，不得原样重试：'+why[:200]
+            is_param = _is_param_slip(why) if param_slip is None else bool(param_slip)
+            if is_param:
+                book['param_bad'] = int(book.get('param_bad', 0)) + 1
+                if book['param_bad'] >= 4:
+                    book['bad'] += 1
+                    book['param_bad'] = 0
+            else:
+                book['bad'] += 1
+        if book['bad']>=2:
+            policy.reroute(book,book['feedback'])
+            if getattr(self,'sessions',None) is not None:
+                self.sessions.handoff(r['qid'],r['role'],'open_ended',why)
+            book['bad']=0
+            book['param_bad']=0
+            book['unknown_tool_bad']=0
+        return 'replan'
+
+    def available_tools(self):
+        names=set(self.media.tools)|set(policy.NAV)
+        if self.content._sources:names.update(CONTENT_TOOLS)
+        return names
+
+    def request(self,r,action):
+        book=policy.ledger(r)
+        kind=action['action']; name=str(action.get('name',''))[:80]
+        if kind=='request_capability':
+            if name=='lookup_docs':
+                target=(action.get('args') or {}).get('name') if isinstance(action.get('args'),dict) else ''
+                return self.request(r,dict(action,action='lookup_docs',name=str(target or '')))
+            tools=[t for t in policy.CAPS.get(name,[name]) if t in self.available_tools()]
+            adapters=[];missing=[];reason=''
+            if getattr(self,'adapters',None):
+                try:
+                    found,reason=self.adapters.resolve(name)
+                    if found:adapters.append(found)
+                    elif reason not in ('capability_missing',):missing.append(reason)
+                    for alt in [name]+list(policy.ROUTES.get(name,[])):
+                        pass
+                    if not adapters:
+                        for alt in policy.ROUTES.get(name,[]):
+                            for cand in self.adapters.adapters_for_capability(alt):
+                                if cand not in adapters:adapters.append(cand)
+                except Exception:
+                    pass
+            if not tools and not adapters:
+                r['gap']='capability_missing'
+                book['requests'].append(dict(kind=kind,name=name,
+                                             result={'available':False,'reason':reason or 'capability_missing','tools':[],'adapters':[]}))
+                return self.checkpoint(r,'waiting_capability')
+            response={'tools':tools,'adapters':adapters,'capability':name,
+                      'lease':self.store.epoch,'scope':'current question only',
+                      'mode':'registered read-only adapter',
+                      'note':'适配器只读、离线；用 run_adapter(adapter=ID, file/lc_file=...) 调用其分析辅助，结论仍应落 result.json 证据。'}
+        elif kind=='lookup_docs':
+            try:
+                hits=self.broker.search_docs(name,limit=3)
+            except CatalogError:
+                hits=[]
+            response=hits or policy.DOCS.get(name) or self.media.tools.get(name) or policy.NAV.get(name) or policy.CAPS.get(name)
+            if not response: return self.replan(r,'仅可查本地文档索引、能力或注册工具名')
+        elif kind=='request_artifact':
+            if name not in self.allowed(r):
+                r['gap']='artifact_missing'
+                return self.checkpoint(r,'waiting_evidence')
+            response=self.by_id[name]
+        elif kind=='request_context':
+            response={'dependencies':self.specs[r['qid']]['deps'],'hint':'仅使用任务卡上的已验证事实'}
+        elif kind=='load_expert':
+            target = name or str(((action.get('args') or {}).get('name') or (action.get('args') or {}).get('expert_id') or '') if isinstance(action.get('args'), dict) else '').strip()
+            target = target.strip().lower()
+            pkgs = pf_experts.load_packages()
+            valid = sorted(e for e in pkgs if e != 'open_ended')
+            if target not in pkgs:
+                response = {'loaded': False, 'reason': f'未知专家 {target!r}', 'valid_experts': valid,
+                            'note': '请使用 valid_experts 中的专家 ID 调用 load_expert，或在 PF_META_DIR/experts/index.json 查看目录。'}
+            else:
+                loaded = book.setdefault('loaded_experts', [])
+                if target in loaded:
+                    response = {'loaded': True, 'already_loaded': True, 'expert_id': target,
+                                'note': '该专家手册已在当前会话加载过，可直接继续执行工具分析。'}
+                elif len(loaded) >= 3:
+                    response = {'loaded': False, 'reason': '单会话最多按需加载 3 个专家手册', 'loaded_experts': list(loaded)}
+                else:
+                    loaded.append(target)
+                    self.counters['expert_loads'] += 1
+                    r['loaded_experts'] = list(loaded)
+                    pb = pf_experts.playbook(target, self.capabilities_view())
+                    vp = pb.get('verify_profile')
+                    if vp in ('time_normalized', 'cross_source'):
+                        r['_loaded_verify_profile'] = vp
+                    r['_pending_expert_playbook'] = pb
+                    exp_file = str((self.meta_dir / 'experts' / f'{target}.md')) if getattr(self, 'meta_dir', None) is not None else ''
+                    response = {'loaded': True, 'expert_id': target, 'verify_profile': vp, 'file': exp_file,
+                                'note': '完整专家手册已随本轮 control.loaded_expert_playbook 一次性送达，请直接继续执行工具。'}
+        elif kind=='handoff':
+            policy.reroute(book,'主动切换到无专家路径模式')
+            if getattr(self,'sessions',None) is not None:
+                self.sessions.handoff(r['qid'],r['role'],'open_ended','handoff')
+            response='open_ended'
+        elif kind=='request_budget':
+            ok=bool(book['seen']) and book['extensions']<2 and self.costs[r['qid']]<self.cost_cap*.8
+            book['extensions']+=int(ok)
+            response={'granted':ok,'extra_soft_units':self.floor*.25 if ok else 0}
+        else: return self.replan(r,'未知动作')
+        book['requests'].append(dict(kind=kind,name=name,result=response))
+        if len(book['requests'])>=3 and all(x['kind']==kind for x in book['requests'][-3:]):
+            policy.reroute(book,'反复请求未产生证据')
+        return 'request:'+kind
+
+    def _absorb_callbacks(self, r, callbacks):
+        """Commit tool receipts produced inside a P2 persistent Pi turn."""
+        role=r['role']; q=r['qid']
+        for card in callbacks:
+            if not isinstance(card,dict):
+                continue
+            tool=card.get('tool')
+            policy.observe(r, {'tool':tool, 'args':card.get('args') or {}}, card)
+            r['receipts'][role].append(card)
+            self.counters['tool_calls']+=1
+            self.counters['physical_reads']+=1
+            self.costs[q]+=0.3
+            self.counters['cost']+=0.3
+            if tool in ('run_adapter','probe_format'):
+                self.counters['adapter_calls' if tool=='run_adapter' else 'format_probes']+=1
+            if card.get('format_gap'):
+                self.counters['unsupported_formats']+=1
+                policy.ledger(r)['feedback']=str(card.get('format_feedback') or
+                    '格式未适配，可 request_capability 或改用 run_python/run_adapter')[:300]
+            if getattr(self,'sessions',None) is not None:
+                self.sessions.note_step(q,role,'tool',0.3)
+        return len(callbacks)
+
+    def accept(self, r, result):
+        role = r['role']
+        if r.pop('audit_pending',False):
+            audit_sig = result.pop('_audited_replay_sig', None) if isinstance(result, dict) else None
+            if audit_sig:
+                r['_audited_replay_sig'] = audit_sig
+            if result['status'] == 'verified':
+                r.pop('_light_backup', None)
+                r.pop('_solve_backup', None)
+                r.update(status=result['status'],decision=result,reason=result['reason'])
+                if self.counters['first_verified_s'] is None:
+                    self.counters['first_verified_s'] = round(time.monotonic()-self.started,4)
+            elif r.get('_light_backup'):
+                self._restore_light_backup(r, f"audit:{result['status']}:{result.get('reason','')}")
+            else:
+                r.update(status=result['status'],decision=result,reason=result['reason'])
+            return 'adjudicate'
+        if r['next_call']:
+            if isinstance(r['next_call'], dict) and isinstance(r['next_call'].get('batch'), list) and isinstance(result, dict) and isinstance(result.get('batch_results'), list):
+                batch_items = result['batch_results']
+                for sub_call, sub_card in batch_items:
+                    policy.observe(r, sub_call, sub_card)
+                    r['receipts'][role].append(sub_card)
+                    tool = str(sub_call.get('tool'))
+                    if tool in ('run_adapter', 'probe_format'):
+                        self.counters['adapter_calls' if tool == 'run_adapter' else 'format_probes'] += 1
+                    if sub_card.get('format_gap'):
+                        self.counters['unsupported_formats'] += 1
+                        policy.ledger(r)['feedback'] = str(sub_card.get('format_feedback') or '格式未适配，可 request_capability 或改用 run_python/run_adapter')[:300]
+                if len(batch_items) > 1:
+                    self.counters['tool_calls'] += len(batch_items) - 1
+                r.update(next_call=None, reason='', attempt=0)
+                return 'tool:batch'
+            policy.observe(r,r['next_call'],result)
+            r['receipts'][role].append(result)
+            tool=str(r['next_call'].get('tool'))
+            if tool in ('run_adapter','probe_format'):
+                self.counters['adapter_calls' if tool=='run_adapter' else 'format_probes']+=1
+            if result.get('format_gap'):
+                self.counters['unsupported_formats']+=1
+                policy.ledger(r)['feedback']=str(result.get('format_feedback') or '格式未适配，可 request_capability 或改用 run_python/run_adapter')[:300]
+            r.update(next_call=None, reason='', attempt=0)
+            return 'tool:' + str(result.get('status'))
+        action = result['action']
+        r.pop('_pending_expert_playbook', None)
+        book=policy.ledger(r)
+        r['metrics'][str(r['revision'])] = {k:result.get(k) for k in ('usage','elapsed','prompt_sha256')}
+        if not isinstance(action,dict):
+            return self.checkpoint(r) if r.get('closing') else self.replan(r,'期待 JSON 对象')
+        action=action.copy()
+        for key in ('next_planned','open_hypotheses'):
+            values=action.pop(key,None)
+            if isinstance(values,list): book[key]=[str(x)[:160] for x in values[:3]]
+        kind=action.get('action')
+        if kind=='candidate':action.pop('action')
+        if action.get('abstain') is True or kind=='abstain':
+            gap=action.get('gap') or action.get('reason_code')
+            if not isinstance(gap,str) or gap not in policy.GAPS or not isinstance(action.get('reason'),str) or not action['reason'].strip():
+                return self.checkpoint(r) if r.get('closing') else self.replan(r,'弃答须含 gap 和 reason')
+            if self._restore_light_backup(r, f'abstain:{gap}'):
+                return 'verified_light'
+            self._restore_solve_backup(r, f'abstain:{gap}')
+            r.update(status='insufficient',gap=gap,reason='abstained_'+gap,detail=str(action['reason'])[:500])
+            return 'abstain'
+        if r.get('closing') and ('answer' not in action or 'tool' in action or 'batch' in action or kind not in (None,'candidate')):
+            ok_cards = [c for c in (r.get('receipts') or {}).get(role) or [] if c.get('status') == 'ok']
+            if book.get('closing_nudge', 0) < 1 and ok_cards:
+                book['closing_nudge'] = int(book.get('closing_nudge', 0)) + 1
+                self.counters['closing_nudges'] += 1
+                r.update(next_call=None, attempt=0, closing=True)
+                book['feedback'] = (
+                    '预算已用尽，禁止再调用工具！请立即基于已有成功回执提交当前最优候选答案 JSON'
+                    '（{"answer":"...","evidence":[已有call_id],"confidence":0.6,"alternatives":[]}）。'
+                )
+                return 'replan'
+            return self.checkpoint(r)
+        if kind=='propose_analysis': action={'tool':'analyze','args':action.get('args')}
+        elif kind and kind not in ('candidate','tool'): return self.request(r,action)
+        if 'batch' in action:
+            raw_batch = action.get('batch')
+            if not isinstance(raw_batch, list) or not (1 <= len(raw_batch) <= 6):
+                return self.replan(r, 'batch 须为 1~6 项工具调用列表')
+            valid_calls = []
+            batch_sigs = set()
+            for item in raw_batch:
+                if not isinstance(item, dict) or not isinstance(item.get('tool'), str):
+                    return self.replan(r, 'batch 每项须包含 {"tool": "...", "args": {...}}')
+                sub_call = dict(tool=item['tool'], args=item.get('args') if isinstance(item.get('args'), dict) else {})
+                try:
+                    if self.is_content_call(sub_call):
+                        self.content_authorize(r, sub_call)
+                    else:
+                        policy.validate(self.media, sub_call['tool'], sub_call['args'], self.allowed(r))
+                except (TypeError, ValueError) as exc:
+                    return self.replan(r, f'batch 子调用 {sub_call["tool"]} 参数无效: {exc}')
+                sig = policy.signature(sub_call)
+                if sig in book['tried'] or sig in batch_sigs:
+                    self.counters['duplicates'] += 1
+                    continue
+                batch_sigs.add(sig)
+                valid_calls.append(sub_call)
+            if not valid_calls:
+                return self.replan(r, 'batch 中所有工具调用均已执行过，请复用已有回执或更换路径')
+            book['bad'] = 0
+            book['param_bad'] = 0
+            book['unknown_tool_bad'] = 0
+            r.update(next_call={'batch': valid_calls, 'tool': 'batch', 'args': {'count': len(valid_calls)}},
+                     turn=r['turn'] + 1, reason='', attempt=0)
+            return 'intent'
+        if 'tool' in action:
+            call=dict(tool=action['tool'],args=action.get('args'))
+            try:
+                if self.is_content_call(call):self.content_authorize(r,call)
+                else:policy.validate(self.media,call['tool'],call['args'],self.allowed(r))
+            except (TypeError,ValueError) as exc:
+                msg = str(exc)
+                if '未知工具' in msg and call.get('tool'):
+                    msg = f'未知工具 "{call["tool"]}"，请 request_capability'
+                return self.replan(r, msg)
+            if policy.signature(call) in book['tried']:
+                self.counters['duplicates']+=1
+                hint='重复工具及参数，复用已有回执或更换路径'
+                sig=policy.signature(call)
+                for prev in reversed(r['receipts'][role]):
+                    if policy.signature({'tool':prev.get('tool'),'args':prev.get('args')})==sig:
+                        hint+=f"（已有 call_id={prev.get('call_id','')}: {str(prev.get('summary',''))[:500]}）"
+                        break
+                return self.replan(r,hint)
+            book['bad']=0
+            book['param_bad']=0
+            book['unknown_tool_bad']=0
+            r.update(next_call=call,turn=r['turn']+1,reason='',attempt=0)
+            return 'intent'
+        if not str(action.get('answer') or '').strip() or not isinstance(action.get('evidence'),list):
+            return self.checkpoint(r) if r.get('closing') else self.replan(r,'缺答案或回执引用')
+        cards = {c['call_id']:c for c in r['receipts'][role] if c.get('status')=='ok'}
+        if not action['evidence'] or any(not isinstance(k,str) or k not in cards for k in action['evidence']):
+            if r.get('closing'):
+                if self._restore_light_backup(r, 'closing_without_evidence'):
+                    return 'verified_light'
+                self._restore_solve_backup(r, 'closing_without_evidence')
+                r.update(status='insufficient',gap='no_progress',reason='closing_without_evidence')
+                return 'insufficient'
+            if book.get('bad', 0) < 2:
+                return self.replan(r, 'evidence 含不存在或未成功的 call_id，请仅引用本轮已成功回执的 call_id')
+            raise ValueError('unbound_evidence')
+        confidence = float(action.get('confidence', 0.6))
+        if not 0 <= confidence <= 1:
+            raise ValueError('invalid_confidence')
+        if type(action.get('answer')) in (int, float) and not isinstance(action.get('answer'), bool):
+            action['answer'] = str(action['answer'])
+        spec = self.specs[r['qid']]
+        nudge_cap = 2
+        if spec.get('evidence_mode') == 'free' and book.get('fmt_nudge', 0) < nudge_cap:
+            def _fmt_replan(msg, allow_tool_grace=False):
+                r.update(next_call=None, attempt=0)
+                if r.get('closing'):
+                    r['closing'] = False
+                if allow_tool_grace:
+                    r['_fmt_grace'] = True
+                book['feedback'] = msg[:300]
+                book['fmt_nudge'] = book.get('fmt_nudge', 0) + 1
+                self.counters['replans'] += 1
+                return 'replan'
+            ans_str = str(action['answer']).strip()
+            qtxt = str(spec.get('text') or '')
+            is_choice = (spec.get('question_type') in ('single_choice', 'multi_choice', 'choice')
+                         or ('A.' in qtxt and 'B.' in qtxt)
+                         or ('A、' in qtxt and 'B、' in qtxt)
+                         or ('单选' in qtxt) or ('多选' in qtxt))
+            if is_choice and not re.fullmatch(r'[A-Ha-h](?:[\s,，、]*[A-Ha-h])*', ans_str):
+                m_let = re.match(r'^([A-Ha-h])[\.\、\)\s:：].+', ans_str)
+                if m_let:
+                    letter = m_let.group(1).upper()
+                    return _fmt_replan(
+                        f'本题为选择题，answer 与 result.json 中的 answer 必须只填选项字母（如 "{letter}"），'
+                        f'严禁附带选项正文（你提交了 "{ans_str[:40]}"）。请用一次 run_python 写入 {{"answer":"{letter}"}} 并重新提交。',
+                        allow_tool_grace=True,
+                    )
+                return _fmt_replan(
+                    f'本题为选择题，answer 与 result.json 必须只填对应选项字母（如 "A"/"B"/"C"/"D" 或多选 "AC"），'
+                    f'严禁直接填选项正文（你提交了 "{ans_str[:40]}"）。请核对题干选项对应字母，用一次 run_python 写入 {{"answer":"字母"}} 并重新提交。',
+                    allow_tool_grace=True,
+                )
+            if action.get('alternatives') and confidence >= 0.60:
+                return _fmt_replan(
+                    f'你的 confidence={confidence:.2f} 但 alternatives 非空（任何非空 alternatives 都会直接判 conflict）。'
+                    f'若已确定唯一答案、alternatives 仅为已排除项或说明，请将其改为空列表 [] 后重新提交。'
+                )
+            cited_recs = [cards[cid] for cid in action['evidence'] if cid in cards]
+            vals = set()
+            text_cids, good_cids = [], []
+            for rec in cited_recs:
+                try:
+                    items = _reason_read_items(rec)
+                    rv = set(_reason_values(spec, rec, items))
+                    vals.update(rv)
+                    if rv:
+                        good_cids.append(rec['call_id'])
+                    if rec.get('tool') in ('run_python', 'run_command'):
+                        raw_doc = json.loads(Path(rec['raw_ref']).read_text(encoding='utf-8'))
+                        if raw_doc.get('result_origin') not in ('result.json', 'stdout-json'):
+                            text_cids.append(rec['call_id'])
+                except Exception:
+                    pass
+            if not vals:
+                return _fmt_replan(
+                    f'所引回执缺少含 {{"answer":"{ans_str}"}} 的 result.json（无法复算）。'
+                    f'请用一次 run_python 把最终答案写入 result.json（{{"answer":"{ans_str}"}}），并仅引用该最终回执重新提交 answer。',
+                    allow_tool_grace=True,
+                )
+            if not all(_reason_answers_equivalent(spec, v, ans_str) for v in vals):
+                return _fmt_replan(
+                    f'所引回执 result.json 提取值 {sorted(vals)} 与提交 answer="{ans_str}" 不一致。'
+                    f'请核实真实答案后用一次 run_python 写入准确 result.json（{{"answer":"最终值"}}），并仅引用该新回执重新提交。',
+                    allow_tool_grace=True,
+                )
+            if text_cids and good_cids:
+                return _fmt_replan(
+                    f'请仅引用已写入 result.json 的最终回执 {good_cids}，不要夹带 stdout-text 探索回执 {text_cids}（非结构化输出可能导致重放不一致）。'
+                )
+        book['fmt_nudge'] = 0
+        book['closing_nudge'] = 0
+        book['param_bad'] = 0
+        book['unknown_tool_bad'] = 0
+        r.pop('_fmt_grace', None)
+        r[role] = action
+        r.update(turn=0, attempt=0, reason='')
+        if role == 'solve':
+            r.pop('_solve_backup', None)
+            r.pop('reopen_hint', None)
+            r.pop('reopen_brief', None)
+            r['_solve_tokens_at_submit'] = int(self.q_tokens.get(r['qid'], 0))
+            self.counters['candidates']+=1
+            r.pop('deferred',None)
+            cand_hash = digest([action, r['receipts']['solve']])
+            r['candidate_hash'] = cand_hash
+            if self.counters['first_candidate_s'] is None:
+                self.counters['first_candidate_s'] = round(time.monotonic()-self.started,4)
+            if self.verify_mode == 'tiered' and self.mode == 'all':
+                fast_dec = self._can_tiered_fast_l2(r)
+                if fast_dec is not None:
+                    self.counters['tiered_fast_l2'] += 1
+                    r.update(status='verified_light', role='verify', closing=False,
+                             candidate_hash=cand_hash, decision=fast_dec,
+                             reason=fast_dec['reason'], verify_tier='fast_l2')
+                    self.active_questions.discard(r['qid'])
+                    return 'tiered_fast_l2'
+                if (0.80 <= confidence < 0.90 and not _is_multi_choice_spec(spec) and not action.get('alternatives')) or r.get('token_cap_hit'):
+                    r['verify_tier'] = 'light_review'
+                    self.counters['tiered_light_verify'] += 1
+                    if getattr(self, 'sessions', None) is not None:
+                        self.sessions.apply_verify_tier(r['qid'], 'light_review')
+                else:
+                    r['verify_tier'] = 'full'
+            elif r.get('token_cap_hit') and self.mode == 'all':
+                r['verify_tier'] = 'light_review'
+                if getattr(self, 'sessions', None) is not None:
+                    self.sessions.apply_verify_tier(r['qid'], 'light_review')
+            r.update(status='drafted', role='verify', closing=False, candidate_hash=cand_hash)
+            if self.resolved_schedule == 'solve_first' or self.harvestfile.exists():
+                self.active_questions.discard(r['qid'])
+            return 'candidate'
+        r['audit_pending'] = True
+        return 'blind_candidate'
+
+    def step_cost(self,r,kind):
+        if kind=='model': return 1.,0
+        if kind=='audit':
+            mids={c['media_id'] for cards in r['receipts'].values() for c in cards if c['status']=='ok'}
+        else: mids=self.targets(r)
+        sizes=[]
+        for mid in mids:
+            if mid.startswith('content:'):
+                row=self.content.raw_item(mid[8:])
+                # LC image sources report the backing image size; never charge
+                # multi-GB image metadata as if it were staged bytes.
+                sizes.append(0 if row.get('lc') else row.get('size',8192))
+            else:
+                sizes.append(self.by_id.get(mid,{}).get('size',8192))
+        # Content staging is bounded; raw multi-GB image sizes must not block
+        # a question before the tool can report its bounded-read result.
+        mib=min(16.0,sum(sizes)/1048576)
+        return .3*max(1,len(mids))+.5*mib,mib
+
+    def is_reopenable(self, r):
+        if self.reopen_limit <= 0:
+            return False
+        if r.get('reopen_count', 0) >= self.reopen_limit:
+            return False
+        q = r['qid']
+        if self.max_question_tokens > 0 and self.q_tokens.get(q, 0) >= self.max_question_tokens:
+            return False
+        reason = str(r.get('reason') or '')
+        if r['status'] == 'failed':
+            if reason not in ('pi_error', 'timeout', 'rate_limited'):
+                return False
+        elif r['status'] not in ('conflict', 'insufficient', 'blocked', 'verified_light'):
+            return False
+        if r['status'] == 'verified_light' and not self.reopen_l2:
+            return False
+        if reason in ('evaluation_scope_excluded', 'waiting_capability', 'waiting_evidence'):
+            return False
+        if reason.startswith('上游事实未验证'):
+            return False
+        # ROI gating: skip reopening empty-answer abstained_no_progress questions that already burned >=1.5M tokens.
+        if (r['status'] == 'insufficient' and reason == 'abstained_no_progress'
+                and not str((r.get('solve') or {}).get('answer') or '').strip()
+                and self.q_tokens.get(q, 0) >= 1_500_000):
+            return False
+        return True
+
+    def _reopen_hint_for(self, prev_status, prev_reason):
+        rlow = str(prev_reason or '').lower()
+        if 'stale_evidence' in rlow:
+            return '上轮候选因重放不一致(stale_evidence)未通过复核，请确保脚本确定性输出 result.json，勿依赖临时路径或时间。'
+        if prev_status == 'conflict':
+            return '上轮求解与独立验证出现分歧(conflict)，请重新核实原始检材关键字段、编码及题目答案格式要求。'
+        if 'budget' in rlow:
+            return '上轮预算耗尽中断，请直奔最关键检材路径，减少探索步数并尽快写入 result.json 提交。'
+        if 'low' in rlow or 'conf' in rlow:
+            return '上轮置信度不足，请补充直接原始证据并确认唯一答案后再提交。'
+        return f'上轮状态为 {prev_status}（{prev_reason or "未收敛"}），请换路径核实原始检材并写入 result.json 提交。'
+
+    def _build_reopen_brief(self, r, prev_status, prev_reason):
+        """Deterministically compress round-1 solve exploration into a <=1.2KB handoff card for reopened solve ONLY."""
+        visited = self._verify_source_hints(r)
+        visited.pop('note', None)
+        dead_ends = []
+        for card in (r.get('receipts') or {}).get('solve') or []:
+            if not isinstance(card, dict):
+                continue
+            if card.get('status') in ('empty', 'error', 'timeout'):
+                loc = str(card.get('locator') or (card.get('args') or {}).get('path') or card.get('media_id') or '')[:80]
+                sm = str(card.get('summary') or '')[:100]
+                dead_ends.append({'tool': card.get('tool'), 'status': card.get('status'), 'locator': loc, 'note': sm})
+                if len(dead_ends) >= 5:
+                    break
+        prev_ans = str((r.get('solve') or {}).get('answer') or '').strip()
+        brief = {
+            'prev_status': prev_status,
+            'prev_reason': str(prev_reason or '')[:120],
+            'guidance': self._reopen_hint_for(prev_status, prev_reason),
+            'visited_paths': visited,
+            'dead_ends': dead_ends,
+            'note': '以下为上轮探索的确定性压缩简报（仅提供给求解参考，不可直接复用旧 call_id；请独立核验并重新写 result.json）。',
+        }
+        if prev_ans:
+            brief['prev_solve_answer'] = prev_ans[:120]
+        return brief
+
+    def reopen_row(self, r):
+        q = r['qid']
+        prev_status = r['status']
+        prev_reason = str(r.get('reason') or '')
+        hist = r.setdefault('reopen_history', [])
+        hist.append({
+            'attempt': r.get('reopen_count', 0) + 1,
+            'status': prev_status,
+            'reason': prev_reason,
+            'solve_answer': (r.get('solve') or {}).get('answer'),
+            'verify_answer': (r.get('verify') or {}).get('answer'),
+        })
+        r['reopen_count'] = r.get('reopen_count', 0) + 1
+        r['version'] = r.get('version', 0) + 1
+        self.counters['reopens'] += 1
+        self.costs[q] = max(0.0, self.costs.get(q, 0.0) - self.floor)
+        if prev_status in ('blocked', 'verified_light') and r.get('solve') and r.get('candidate_hash'):
+            if prev_status == 'verified_light':
+                r['_light_backup'] = {
+                    'verify': dict(r.get('verify') or {}),
+                    'receipts_verify': list((r.get('receipts') or {}).get('verify') or []),
+                    'decision': dict(r.get('decision') or {}),
+                    'reason': prev_reason,
+                }
+            r.update(status='drafted', role='verify', verify={}, next_call=None,
+                     turn=0, attempt=0, reason='', closing=False)
+            r.pop('audit_pending', None)
+            r.pop('deferred', None)
+            r.pop('checkpoint', None)
+            r.pop('decision', None)
+            r.pop('gap', None)
+            r.pop('verify_tier', None)
+            r['receipts']['verify'] = []
+            r.get('ledgers', {}).pop('verify', None)
+            if getattr(self, 'sessions', None) is not None:
+                self.sessions.reset_for_reopen(q, roles=('verify',), reason='reopen_verify',
+                                               budget_scale=self.reopen_budget_scale)
+        else:
+            prev_solve = r.get('solve') or {}
+            if isinstance(prev_solve, dict) and str(prev_solve.get('answer') or '').strip():
+                r['_solve_backup'] = {
+                    'solve': dict(prev_solve),
+                    'receipts_solve': list((r.get('receipts') or {}).get('solve') or []),
+                    'candidate_hash': r.get('candidate_hash'),
+                    'prev_status': prev_status,
+                    'prev_reason': prev_reason,
+                }
+            reopen_brief = self._build_reopen_brief(r, prev_status, prev_reason)
+            r.update(status='pending', role='solve', solve={}, verify={},
+                     receipts={'solve': [], 'verify': []}, next_call=None,
+                     turn=0, attempt=0, reason='', closing=False,
+                     reopen_hint=self._reopen_hint_for(prev_status, prev_reason),
+                     reopen_brief=reopen_brief)
+            for k in ('audit_pending', 'deferred', 'checkpoint', 'decision', 'candidate_hash', 'gap', 'ready', 'verify_tier'):
+                r.pop(k, None)
+            r['ledgers'] = {}
+            if getattr(self, 'sessions', None) is not None:
+                self.sessions.reset_for_reopen(q, roles=('solve', 'verify'), fallback_expert='open_ended',
+                                               reason='reopen_full', budget_scale=self.reopen_budget_scale)
+        policy.ledger(r)
+        self.save(r, 'reopen')
+
+    def schedule(self, executor):
+        busy={job[0] for job in self.running.values()}
+        eligible=[]; now=time.monotonic()
+        if getattr(self,'sessions',None) is not None:
+            self.sessions.sync_with_rows(self.rows)
+            try:
+                self.sessions.reap_idle({job[0] for job in self.running.values()})
+            except Exception:
+                pass
+        global_closing=(self.budget>=600 and (
+            self.end-time.monotonic()<=self.budget*.1
+            or (self.cost_budget-self.counters['cost'])<=self.cost_budget*.1))
+        solve_only_phase = False
+        harvest_active = self.harvestfile.exists()
+        if harvest_active:
+            # Re-admit empty-answer blocked/insufficient questions once so every dispatchable question gets a shot at a best-effort answer.
+            for qh in self.order:
+                rh = self.rows.get(qh)
+                if rh is None or not self.specs[qh].get('dispatch', True):
+                    continue
+                if rh.get('_harvest_retried') or str((rh.get('solve') or {}).get('answer') or '').strip():
+                    continue
+                hreason = str(rh.get('reason') or '')
+                if rh['status'] in ('blocked', 'insufficient') and hreason not in ('evaluation_scope_excluded', 'waiting_capability', 'waiting_evidence') and not hreason.startswith('上游事实未验证'):
+                    if not any(self.rows[d]['status'] != 'verified' for d in self.specs[qh]['deps']):
+                        rh['_harvest_retried'] = True
+                        rh.update(status='pending', role='solve', next_call=None, turn=0, attempt=0,
+                                  reason='', closing=False,
+                                  reopen_hint='立即收尾保底模式：请尽快提取核心证据并提交当前最优候选答案。')
+                        rh.pop('checkpoint', None)
+                        rh.pop('deferred', None)
+                        if getattr(self, 'sessions', None) is not None:
+                            self.sessions.reset_for_reopen(qh, roles=('solve',), fallback_expert='open_ended',
+                                                           reason='harvest_retry', budget_scale=0.5)
+                        self.save(rh, 'harvest_retry')
+            unanswered = [
+                rr for qh, rr in self.rows.items()
+                if self.specs[qh].get('dispatch', True)
+                and not self.done(rr)
+                and rr['status'] in ('pending', 'solving')
+                and not str((rr.get('solve') or {}).get('answer') or '').strip()
+                and not any(self.rows[d]['status'] != 'verified' for d in self.specs[qh]['deps'])
+            ]
+            if unanswered:
+                solve_only_phase = True
+                self.schedule_phase = 'harvest_answers'
+                for rr in unanswered:
+                    if rr['status'] == 'solving' and not rr.get('closing'):
+                        ok_cnt = sum(1 for c in (rr.get('receipts') or {}).get('solve') or [] if c.get('status') == 'ok')
+                        if rr.get('turn', 0) >= 3 or ok_cnt >= 2:
+                            rr['closing'] = True
+            else:
+                try:
+                    self.harvestfile.unlink()
+                except OSError:
+                    pass
+                harvest_active = False
+
+        if not harvest_active:
+            if self.resolved_schedule == 'solve_first' and self.mode == 'all':
+                has_unsolved = any(
+                    rr['status'] in ('pending', 'solving')
+                    for rr in self.rows.values() if not self.done(rr)
+                )
+                verify_reserve_hit = (self.budget >= 600 and (self.end - time.monotonic()) <= self.budget * 0.35)
+                if has_unsolved and not verify_reserve_hit:
+                    solve_only_phase = True
+                    self.schedule_phase = 'solve_sweep'
+                elif any(rr['status'] in ('drafted', 'verifying') or rr.get('audit_pending') for rr in self.rows.values() if not self.done(rr)):
+                    self.schedule_phase = 'verify_sweep'
+                else:
+                    self.schedule_phase = 'reopen_sweep' if self.reopen_limit > 0 else 'verify_sweep'
+            else:
+                self.schedule_phase = 'pipelined'
+
+        # Tier-2 Reopen Pool: only when no Tier-1 (pending/drafted) un-admitted
+        # work remains and concurrency slots are genuinely free.
+        if self.reopen_limit > 0 and not global_closing and not solve_only_phase:
+            win_cap = self.question_window if self.question_window > 0 else self.workers
+            active_tier1 = [q for q, rr in self.rows.items()
+                            if not self.done(rr) and q not in self.active_questions]
+            cur_in_flight = len(self.active_questions) if self.question_window > 0 else len(busy)
+            if not active_tier1 and cur_in_flight < win_cap:
+                reopen_cands = [
+                    rr for q in self.order
+                    if (rr := self.rows.get(q)) is not None and self.is_reopenable(rr)
+                    and not any(self.rows[d]['status'] != 'verified' for d in self.specs[q]['deps'])
+                ]
+                def _reopen_rank(rr):
+                    st = rr['status']
+                    if st == 'blocked' and rr.get('solve'):
+                        tier = 0
+                    elif st == 'insufficient':
+                        tier = 1
+                    elif st == 'conflict':
+                        tier = 2
+                    elif st == 'verified_light':
+                        tier = 4
+                    else:
+                        tier = 3
+                    return (tier, rr.get('reopen_count', 0), -float(self.specs[rr['qid']].get('score', 1)))
+                reopen_cands.sort(key=_reopen_rank)
+                slots_free = max(0, win_cap - cur_in_flight)
+                for rr in reopen_cands[:slots_free]:
+                    self.reopen_row(rr)
+                    self.schedule_phase = 'reopen_sweep'
+
+        if self.question_window>0:
+            for q in list(self.active_questions):
+                rr=self.rows.get(q)
+                if rr is None or self.done(rr) or (solve_only_phase and rr['status'] == 'drafted'):
+                    self.active_questions.discard(q)
+            if not global_closing and len(self.active_questions)<self.question_window:
+                if self.question_window==1:
+                    for q in self.order:
+                        if len(self.active_questions)>=self.question_window: break
+                        if q in self.active_questions: continue
+                        rr=self.rows.get(q)
+                        if not rr or self.done(rr): continue
+                        if solve_only_phase and rr['status'] == 'drafted': continue
+                        if any(self.rows[d]['status']!='verified' for d in self.specs[q]['deps']): continue
+                        self.active_questions.add(q)
+                else:
+                    order_idx={q:i for i,q in enumerate(self.order)}
+                    gmap=(self.question_subblock if self.block_sessions and self.question_subblock
+                          else getattr(self,'question_group',{}))
+                    hmap=getattr(self,'question_heavy',{})
+                    warm_blocks=set()
+                    if self.block_sessions and getattr(self,'sessions',None) is not None:
+                        for hkey in list(getattr(self.sessions,'_handles',{})):
+                            if isinstance(hkey,str) and hkey.startswith('blk:'):
+                                warm_blocks.add(hkey[4:])
+                    active_by_group={}
+                    for aq in self.active_questions:
+                        gk=gmap.get(aq,'')
+                        active_by_group[gk]=active_by_group.get(gk,0)+1
+                    candidates=[q for q in self.order
+                                if q not in self.active_questions
+                                and (rr:=self.rows.get(q)) is not None and not self.done(rr)
+                                and not (solve_only_phase and rr['status'] == 'drafted')
+                                and not any(self.rows[d]['status']!='verified' for d in self.specs[q]['deps'])]
+                    while len(self.active_questions)<self.question_window and candidates:
+                        best=min(candidates, key=lambda q:(
+                            active_by_group.get(gmap.get(q,''),0),
+                            0 if (gmap.get(q,'') in warm_blocks and active_by_group.get(gmap.get(q,''),0)==0) else 1,
+                            hmap.get(q,0),
+                            order_idx[q],
+                        ))
+                        self.active_questions.add(best)
+                        gk=gmap.get(best,'')
+                        active_by_group[gk]=active_by_group.get(gk,0)+1
+                        candidates.remove(best)
+            elif global_closing and not self.active_questions and not self.running:
+                self.end=time.monotonic()
+                return
+        for q,r in self.rows.items():
+            if q in busy or self.done(r) or time.time()<r.get('ready',0): continue
+            if self.question_window>0 and q not in self.active_questions: continue
+            if solve_only_phase and r['role'] == 'verify' and not r.get('audit_pending'): continue
+            spec=self.specs[q]
+            unmet=[self.rows[d] for d in spec['deps'] if self.rows[d]['status']!='verified']
+            if unmet:
+                if any(self.done(d) for d in unmet):
+                    r.update(status='blocked',reason='上游事实未验证: '+','.join(d['qid'] for d in unmet))
+                    self.save(r,'blocked')
+                continue
+            kind='audit' if r.get('audit_pending') else ('tool' if r['next_call'] else 'model')
+            queued=self.queued.setdefault(q,now)
+            price,mib=self.step_cost(r,kind)
+            conf=float(r['solve'].get('confidence',.6))
+            book=policy.ledger(r)
+            score=priority(spec,conf,self.fanout[q],max(.2,price+self.estimate.get(kind,0)))
+            score*=(1+sum(x['gain'] for x in book['signals'])/6)/(1+book['switches'])
+            eligible.append((kind=='audit',q not in self.admitted,self.costs[q]<self.floor,
+                             r['role']=='verify',score+(now-queued)/10,-queued,q,kind,price,mib))
+        if not eligible or self.cancelled(): return
+        disk_low = self.reserve_mb and shutil.disk_usage(self.root).free < self.reserve_mb*1024**2
+        unavailable=set()
+        for *_,q,kind,price,mib in sorted(eligible,reverse=True):
+            if len(self.running)>=self.workers or time.monotonic()>=self.end: break
+            r=self.rows[q]; book=policy.ledger(r)
+            remaining=self.cost_budget-self.counters['cost']
+            per=self.cost_cap-self.costs[q]
+            calls=self.max_calls-self.counters['model_calls'] if self.max_calls else math.inf
+            reserve=1.0 if kind=='tool' else 0.0
+            nudge_grace = bool(kind == 'model' and r.get('closing') and book.get('closing_nudge', 0) == 1 and calls > 0)
+            if (not nudge_grace) and (min(per,remaining)<price+reserve or (kind=='model' and (calls<=0 or self.calls[q]>=self.cap))):
+                if kind=='tool' and min(per,remaining)>=1 and calls>0 and self.calls[q]<self.cap:
+                    r.update(closing=True,deferred=r['next_call'],next_call=None)
+                    self.save(r,'close_budget')
+                else:
+                    self.save(r,self.checkpoint(r))
+                continue
+            if self.max_question_tokens > 0:
+                eff_tok_cap = (max(self.max_question_tokens, int(r.get('_solve_tokens_at_submit') or 0) + 350_000)
+                               if r['role'] == 'verify' else self.max_question_tokens)
+                if self.q_tokens.get(q, 0) >= eff_tok_cap:
+                    r['token_cap_hit'] = True
+                    if kind == 'tool':
+                        if r.pop('_fmt_grace', False):
+                            pass
+                        else:
+                            r.update(closing=True, deferred=r['next_call'], next_call=None)
+                            self.counters['token_cap_stops'] += 1
+                            self.save(r, 'close_token_cap')
+                            continue
+                    elif kind == 'model' and not r.get('closing') and not r.get('_fmt_grace'):
+                        r['closing'] = True
+                        self.counters['token_cap_stops'] += 1
+            if disk_low:
+                self.save(r,self.checkpoint(r,'disk_reserve')); continue
+            # A failed permit set can be skipped for this pass only. Other media
+            # and the other pool can still make progress without a lock storm.
+            if kind=='tool': key=('io',tuple(sorted(self.targets(r))))
+            elif kind=='audit': key=('io',tuple(sorted({c['media_id'] for cards in r['receipts'].values()
+                                                      for c in cards if c.get('status')=='ok'})))
+            else: key=('model',self.model_key)
+            if key in unavailable: continue
+            if self.cancelled(): break
+            role_now=r['role']
+            if getattr(self,'sessions',None) is not None:
+                sb=self.sessions.budget_state(q,role_now)
+                if sb.get('over'):
+                    if kind=='tool':
+                        if r.pop('_fmt_grace', False):
+                            pass
+                        else:
+                            r.update(closing=True,deferred=r['next_call'],next_call=None)
+                            self.save(r,'close_session_budget')
+                            continue
+                    elif kind=='model' and not r.get('closing') and not r.get('_fmt_grace'):
+                        r['closing']=True
+            held=self.permits(r)
+            if held is None:
+                unavailable.add(key)
+                continue
+            if getattr(self,'sessions',None) is not None and not self.sessions.acquire(q,role_now):
+                for t in held: t.release()
+                unavailable.add(('session',role_now))
+                continue
+            try:
+                start=time.monotonic()
+                delay=start-self.queued.pop(q)
+                if kind=='model':
+                    allowance=min(self.cost_cap,self.floor*(1+book['extensions']*.25))
+                    rec_role=self.sessions.binding(q,role_now) if getattr(self,'sessions',None) else None
+                    role_cost=rec_role.cost if rec_role is not None else self.costs[q]
+                    near=(min(per,remaining)<2 or self.calls[q]+1>=self.cap or calls<=1 or
+                          self.costs[q]>=self.cost_cap*.9 or remaining<=self.cost_budget*.1 or
+                          self.end-time.monotonic()<=self.budget*.1)
+                    if book['switches']>=2 or near or (role_cost>=allowance and not any(x['gain'] for x in book['signals'])):
+                        r['closing']=True
+                    self.calls[q]+=1; self.admitted.add(q)
+                    if r.get('closing'): self.counters['final_calls']+=1
+                elif kind=='tool':
+                    self.counters['tool_wait_s']+=delay
+                    self.counters['physical_reads']+=len(self.targets(r))
+                self.counters['read_mib']+=mib
+                self.costs[q]+=price; self.counters['cost']+=price
+                if getattr(self,'sessions',None) is not None:
+                    self.sessions.note_step(q,role_now,kind,price)
+                r.update(status='solving' if r['role']=='solve' else 'verifying',
+                         charge=price,queued_s=delay)
+                self.save(r,'lease:'+kind)
+                token=(self.store.epoch,r['revision'])
+                directory=self.run_dir / q / r['role'] / str(r['revision'])
+                f=executor.submit(self.invoke,r,directory)
+                self.running[f]=(q,token,held,kind,start)
+            except BaseException:
+                for t in held:t.release()
+                raise
+            self.counters[kind+'_calls']+=1
+            metric='peak_'+kind+'s'
+            self.counters[metric]=max(self.counters[metric],sum(j[3]==kind for j in self.running.values()))
+            self.counters['peak_workers']=max(self.counters['peak_workers'],len(self.running))
+
+    def collect(self,future):
+        q,token,held,kind,start=self.running.pop(future)
+        r=self.rows[q];event='error';outcome='error';retry_after=0
+        elapsed=time.monotonic()-start
+        self.estimate[kind]=.8*self.estimate.get(kind,elapsed)+.2*elapsed
+        self.costs[q]+=elapsed*.01; self.counters['cost']+=elapsed*.01
+        r['step_s']=elapsed
+        if getattr(self,'sessions',None) is not None:
+            self.sessions.note_step(q,r['role'],'elapsed',0.0,elapsed)
+        try:
+            result=future.result()
+            if self.cancelled(): return
+            if kind=='model':
+                outcome='ok'
+                usage=result.get('usage') or {}
+                step_toks=int(usage.get('totalTokens') or sum(usage.get(k,0) or 0 for k in ('input','output','cacheRead','cacheWrite')))
+                self.counters['tokens']+=step_toks
+                self.q_tokens[q]=self.q_tokens.get(q, 0)+step_toks
+                turns=int(result.get('model_turns') or 0)
+                if turns>1:
+                    self.counters['model_calls']+=turns-1
+                if getattr(self,'sessions',None) is not None:
+                    self.sessions.note_usage(q,r['role'],usage,turns)
+                callbacks=result.pop('callbacks',None) if isinstance(result,dict) else None
+                if callbacks:
+                    self._absorb_callbacks(r,callbacks)
+            event=self.accept(r,result)
+        except SessionError as exc:
+            if exc.code=='rate_limited': outcome='rate_limited';retry_after=exc.retry_after or 0
+            self.failure(r,exc.code,retry_after)
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+            code=str(exc) if isinstance(exc,ValueError) else type(exc).__name__
+            if code=='invalid_action':event=self.replan(r,code)
+            else:self.failure(r,code[:160])
+        finally:
+            try:
+                if kind=='model':
+                    self.latencies.append(elapsed)
+                    self.pool.model_feedback(self.model_key,self.models,outcome,retry_after)
+            finally:
+                for permit in held:permit.release()
+        self.save(r,event,token)
+        if getattr(self,'sessions',None) is not None:
+            self.sessions.sync_with_rows(self.rows)
+
+    def loop(self):
+        with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix='pf') as executor:
+            try:
+                while not self.cancelled():
+                    self.schedule(executor)
+                    self.publish()
+                    if self.running:
+                        ready, _ = wait(list(self.running), timeout=.1, return_when=FIRST_COMPLETED)
+                        if ready:
+                            with self.store.batch():
+                                for future in ready: self.collect(future)
+                    elif all(self.done(r) for r in self.rows.values()):
+                        return
+                    else:
+                        time.sleep(.05)
+            finally:
+                if self.running:
+                    self.halt.set()
+                    wait(list(self.running))
+                    for _, _, tokens, _, _ in self.running.values():
+                        for token in tokens:
+                            token.release()
+                    self.running.clear()
+
+    def freeze(self):
+        accepted, light_accepted, sources = {}, {}, {}
+        to_check = [q for q in self.order if q in self.rows and self.rows[q]['status'] in ('verified', 'verified_light')]
+        # Pre-create ContentIO readers on the coordinator thread so parallel freeze is strictly thread-safe.
+        for q in to_check:
+            for role in ('solve', 'verify'):
+                if (q, role) not in self.readers:
+                    self.readers[(q, role)] = ContentIO(self, self.content, self.run_dir, role)
+
+        def _check_one(q):
+            r = self.rows[q]
+            has_content = any(receipt.get('tool') in CONTENT_TOOLS for receipts in r['receipts'].values() for receipt in receipts)
+            same_run_audited = bool(r.get('_audited_replay_sig') and r.get('_audited_replay_sig') == self._replay_sig(r))
+            local_sources = {}
+            tokens, waited = self.take_wait(self.row_lock_resources(r))
+            started = time.monotonic()
+            replayed_full = False
+            try:
+                if same_run_audited:
+                    # Fast path: replay already succeeded in this same run; still verify receipt bytes & on-disk source hashes!
+                    ok = self.valid(r, local_sources, replay=False, check_sources=has_content)
+                else:
+                    replayed_full = bool(has_content)
+                    ok = self.valid(r, local_sources, replay=has_content)
+            finally:
+                for token in tokens:
+                    token.release()
+                elapsed = round(time.monotonic() - started, 4)
+            return q, ok, round(waited, 4), elapsed, self._row_replay_bytes(r), same_run_audited, replayed_full
+
+        validity = {}
+        freeze_workers = min(max(1, self.workers), 8, max(1, len(to_check)))
+        if freeze_workers <= 1 or len(to_check) <= 1:
+            results_list = [_check_one(q) for q in to_check]
+        else:
+            with ThreadPoolExecutor(max_workers=freeze_workers, thread_name_prefix='pf-freeze') as fexec:
+                results_list = list(fexec.map(_check_one, to_check))
+        for q, ok, waited, elapsed, rbytes, reused_audit, replayed_full in results_list:
+            validity[q] = ok
+            self.counters['replay_wait_s'] = round(self.counters['replay_wait_s'] + waited, 4)
+            self.counters['replay_s'] = round(self.counters['replay_s'] + elapsed, 4)
+            self.counters['replay_bytes'] += rbytes
+            if reused_audit:
+                self.counters['freeze_reused_audits'] += 1
+            elif replayed_full:
+                self.counters['freeze_replayed'] += 1
+
+        for q in to_check:
+            r = self.rows[q]
+            invalid = not validity.get(q, False)
+            if invalid or any(dep not in accepted for dep in self.specs[q]['deps']):
+                r.update(status='insufficient', reason='来源或依赖变化，撤销验证')
+                self.save(r, 'invalidate')
+                continue
+            entry = dict(answer=r['solve']['answer'], version=r['version'],
+                         candidate_hash=r.get('candidate_hash'), evidence=r['solve'].get('evidence', []),
+                         verification=(r.get('verify') or {}).get('evidence', []),
+                         decision=r.get('decision') or {})
+            if r['status'] == 'verified':
+                accepted[q] = entry
+            else:
+                light_accepted[q] = entry
+        self.measure()
+        frozen = dict(schema=2, run_id=self.store.epoch, selected=sorted(self.requested),
+                      manifest_sha256=self.manifest_hash, answers=accepted,
+                      light_answers=light_accepted,
+                      confidence={q: {'confidence_pct': (r.get('decision') or {}).get('confidence_pct'),
+                                      'tier': (r.get('decision') or {}).get('tier')} for q, r in self.rows.items()},
+                      metrics=self.counters,
+                      elapsed_s=round(time.monotonic()-self.started, 4),
+                      outcomes={q:dict(status=r['status'], revision=r['revision'],
+                                       candidate=r['solve'].get('answer'),
+                                       confidence=r['solve'].get('confidence')) for q,r in self.rows.items()})
+        if self.store.replay() != self.store.load():
+            raise RuntimeError('事件回放与数据库当前状态不一致')
+        if self.cancelled():
+            raise InterruptedError('冻结前已停止')
+        try:
+            ev_index=[]
+            for q in sorted(self.rows):
+                r=self.rows[q]
+                for role in ('solve','verify'):
+                    for c in r['receipts'][role]:
+                        if c.get('status') not in ('ok','empty'):continue
+                        ev_index.append({'qid':q,'role':role,'call_id':c.get('call_id'),'tool':c.get('tool'),
+                                         'status':c.get('status'),'media_id':c.get('media_id'),
+                                         'source_sha256':c.get('source_sha256'),'locator':c.get('locator'),
+                                         'sha256':c.get('sha256'),
+                                         'artifact_kind':c.get('artifact_kind')})
+            atomic(self.run_dir / 'evidence-index.json',
+                   dict(schema='pf-evidence-index-v1', run_id=self.store.epoch, entries=ev_index[:2000],
+                        total=len(ev_index),
+                        note='回执级证据索引；答案级裁决与独立性以 frozen.json 和事务日志为准'))
+        except Exception:
+            pass
+        atomic(self.run_dir / 'frozen.json', dict(frozen,sha256=digest(frozen)))
+
+    def run(self):
+        with Journal(self.root) as self.store:
+            self.run_dir = self.root / 'runs' / self.store.epoch
+            self.stopfile = self.root / ('stop-'+self.store.epoch)
+            self.started = time.monotonic()
+            self.started_at_iso = datetime.now().isoformat(timespec='seconds')
+            self.end = self.started + self.budget
+            self.store.start(dict(cost_budget=self.cost_budget,disks=self.disks,mode=self.mode, model=self.model_key, workers=self.workers,
+                                  model_slots=self.models, tool_slots=self.tools, timeout=self.timeout,
+                                  budget=self.budget, max_calls=self.max_calls, reserve_mb=self.reserve_mb, selected=sorted(self.requested)))
+            self.publish(True)
+            try:
+                self.prepare()
+                if not self.cancelled():
+                    self.loop()
+                if self.cancelled():
+                    self.state = 'expired' if time.monotonic() >= self.end else 'cancelled'
+                else:
+                    self.freeze()
+                    self.state = 'partial' if any(r['status'] not in ('verified','drafted') for r in self.rows.values()) else 'completed'
+            except InterruptedError:
+                if not self.cancelled():
+                    self.state = 'failed'
+                    raise
+                self.state = 'expired' if time.monotonic() >= self.end else 'cancelled'
+            except BaseException:
+                self.state = 'failed'
+                raise
+            finally:
+                for r in self.rows.values():
+                    if not self.done(r):
+                        started=(r.get('status')!='pending' or r.get('turn',0)>0
+                                 or bool(r.get('solve')) or bool(r.get('verify'))
+                                 or bool(r.get('next_call')) or bool(r.get('audit_pending'))
+                                 or any((r.get('receipts') or {}).values()))
+                        if started:
+                            self.checkpoint(r,self.state)
+                            self.save(r,'interrupt')
+                if getattr(self,'sessions',None) is not None:
+                    try:
+                        self.sessions.close()
+                    except Exception:
+                        pass
+                if getattr(self,'tool_gateway',None) is not None:
+                    try:
+                        self.tool_gateway.close()
+                    except Exception:
+                        pass
+                    self.tool_gateway=None
+                try:
+                    if hasattr(self,'content') and self.content is not None:
+                        for lc in getattr(self.content,'_lc_sources',{}).values():
+                            if lc is None: continue
+                            try:
+                                if hasattr(lc,'release_mounts'):
+                                    lc.release_mounts()
+                            except Exception:
+                                pass
+                            try:
+                                if hasattr(lc,'close'):
+                                    lc.close()
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                self.store.finish(self.state)
+                self.publish(True)
+            return self.view
