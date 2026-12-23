@@ -568,12 +568,13 @@ class P2ToolGatewayTests(unittest.TestCase):
         self.assertEqual(rt_local.compact_soft_tokens, 0)
         self.assertEqual(rt_local.resolved_schedule, 'solve_first')
 
-        # Local 1M model (e.g. Spark DeepSeek-V4.1-Flash-1214) caps soft compaction at 128k
+        # Local 1M model (e.g. Spark DeepSeek-V4.1-Flash-1214) caps soft compaction at 44k
+        # to avoid 4x concurrent KV-cache bloat & thinking timeouts while keeping warm scratch/.
         rt_local_1m = rt.Runtime(task, media, Model(), model_key='fake', pool_root=self.base / 'pool-loc1m',
                                  model_mode='local', schedule_policy='auto', model_slots=4, workers=8,
                                  context_limit_tokens=1_048_576)
         self.assertEqual(rt_local_1m.context_limit_tokens, 1_048_576)
-        self.assertEqual(rt_local_1m.compact_soft_tokens, 128_000)
+        self.assertEqual(rt_local_1m.compact_soft_tokens, 44_000)
 
         # Exercise active compaction by token threshold inside SessionManager
         prompts_seen = []
@@ -1571,6 +1572,243 @@ class TestModulesABCD(unittest.TestCase):
         # PF_META_DIR/experts/index.json and net_traffic.md exported cleanly
         self.assertTrue((runtime.meta_dir / 'experts' / 'index.json').is_file())
         self.assertTrue((runtime.meta_dir / 'experts' / 'net_traffic.md').is_file())
+
+    def test_natural_blocks_shared_scratch_and_dynamic_split_events(self):
+        task = self.base / 'case_dyn_block'
+        media = self.base / 'media_dyn_block'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('KEY=VALUE\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        specs = {}
+        for i in range(1, 6):
+            q = f'Q{i}'
+            (task / 'questions' / f'{q}.md').write_text(f'提取第 {i} 项值？', encoding='utf-8')
+            specs[q] = {'question_type': 'fill_blank', 'answer_type': 'text',
+                        'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']}
+        atomic(task / 'question-specs.json', specs)
+        atomic(task / 'blocks.json', {
+            'blocks': [{'id': 'B1', 'title': 'Natural Block 1', 'questions': ['Q1', 'Q2', 'Q3', 'Q4', 'Q5']}]
+        })
+
+        seen_shared = {}
+        verify_shared = []
+        handle_creations = []
+        scout_qid = [None]
+
+        class DynFakeHandle:
+            def __init__(self, rec):
+                self.key = rec.block_id or rec.session_id
+                self.role = rec.role
+                self.alive = True
+                self.work_dir = rec.work_dir
+                self.new_sessions = 0
+                handle_creations.append((rec.role, rec.block_id, str(rec.work_dir)))
+
+            def new_session(self):
+                self.new_sessions += 1
+                return True
+
+            def close(self):
+                self.alive = False
+
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                role = p['control']['role']
+                qid = p['spec']['qid']
+                obs = p['observations']
+                if role == 'verify':
+                    verify_shared.append(p['control'].get('shared_scratch_files'))
+                else:
+                    if scout_qid[0] is None:
+                        scout_qid[0] = qid
+                    if p['control'].get('shared_scratch_files'):
+                        seen_shared[qid] = p['control']['shared_scratch_files']
+                if not obs:
+                    fid = p['control']['content']['files'][0]['id'] if p['control'].get('content') else None
+                    idx = qid[1:]
+                    if role == 'solve' and qid == scout_qid[0]:
+                        # First question acts as scout: writes shared recon file into scratch/ and finishes!
+                        code = (
+                            "import json, pathlib\n"
+                            "pathlib.Path('scratch/block_index.json').write_text(json.dumps({'found': 'ok'}))\n"
+                            f"pathlib.Path('result.json').write_text(json.dumps({{'answer': 'V{idx}'}}))\n"
+                        )
+                    else:
+                        code = (
+                            "import json, pathlib\n"
+                            f"pathlib.Path('result.json').write_text(json.dumps({{'answer': 'V{idx}'}}))\n"
+                        )
+                    args = {'code': code, 'files': [fid]} if fid else {'code': code}
+                    # Simulate high context on scout so Event A clean-rotates before next sibling reuses B1
+                    usage = {'input': 90000, 'cacheRead': 0, 'output': 50, 'totalTokens': 90050} if (role == 'solve' and qid == scout_qid[0]) else {'input': 2000, 'output': 50, 'totalTokens': 2050}
+                    return {'action': {'tool': 'run_python', 'args': args}, 'usage': usage, 'elapsed': 0.01}
+                idx = qid[1:]
+                return {'action': {
+                    'answer': f'V{idx}', 'confidence': 0.95, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'ok'
+                }, 'usage': {'input': 1000, 'output': 50, 'totalTokens': 1050}, 'elapsed': 0.01}
+
+        runtime = rt.Runtime(
+            task, media, None, model_key='fake', pool_root=self.base / 'pool-dyn-blk',
+            questions=['Q1', 'Q2', 'Q3', 'Q4', 'Q5'], workers=3, model_slots=3, question_window=5,
+            session_mode='rpc', schedule_policy='pipelined', verify_mode='tiered',
+            block_sessions=True, block_max_questions=0, compact_soft_tokens=128_000,
+            rpc_factory=lambda rec, mgr: DynFakeHandle(rec),
+        )
+        out = runtime.run()
+        self.assertEqual(out['verified_light'] + out['verified'], 5, out['questions'])
+        # Startup kept natural block B1 intact; after Q1 recon, Event C work-stealing fanned out dynamic subblocks!
+        self.assertGreaterEqual(out['metrics'].get('work_steals', 0), 1, out['metrics'])
+        self.assertGreaterEqual(out['metrics'].get('dynamic_splits', 0), 1, out['metrics'])
+        self.assertEqual(out['metrics']['handoffs'], 0)
+        # All solve handles (original B1 + dynamically stolen B1#D*) shared the EXACT same block_B1/work dir!
+        solve_wdirs = {wd for role, _, wd in handle_creations if role == 'solve'}
+        self.assertEqual(len(solve_wdirs), 1, handle_creations)
+        self.assertTrue(any('block_B1' in wd for wd in solve_wdirs), solve_wdirs)
+        # Siblings saw Q1's scratch/block_index.json via control.shared_scratch_files!
+        self.assertTrue(any(any('block_index.json' in f['path'] for f in files) for files in seen_shared.values()), seen_shared)
+        # Verify never sees solve's shared_scratch_files
+        self.assertTrue(all(v is None for v in verify_shared), verify_shared)
+
+        # Direct unit check of Event B (detach_straggler): preserves live handle without closing it!
+        import pf_session_manager as psm
+        mgr2 = psm.SessionManager(
+            runtime, specs, {}, mode='rpc', session_slots=2,
+            block_sessions=True, question_subblock={'Q1': 'B1', 'Q2': 'B1'},
+            question_root_block={'Q1': 'B1', 'Q2': 'B1'},
+            rpc_factory=lambda rec, mgr: DynFakeHandle(rec),
+        )
+        self.assertTrue(mgr2.acquire('Q1', 'solve'))
+        h_before, _ = mgr2._ensure_handle(mgr2.binding('Q1', 'solve'))
+        self.assertFalse(mgr2.acquire('Q2', 'solve'))  # Q2 blocked on blk:B1 while Q1 holds it
+        self.assertTrue(mgr2.detach_straggler('Q1'))
+        self.assertTrue(h_before.alive)  # Live handle NOT closed!
+        self.assertIs(mgr2._handles.get(mgr2.binding('Q1', 'solve').session_id), h_before)
+        self.assertTrue(mgr2.acquire('Q2', 'solve'))  # Q2 immediately unblocked on blk:B1!
+        mgr2.close()
+
+    def test_shared_facts_isolation_heavy_fastpaths_and_verify_yield_ordering(self):
+        # 1. Verify heavy-forensics playbooks expose fast-path recipes and updated keywords
+        import pf_experts
+        pf_experts._CACHE.clear()
+        pkgs = pf_experts.load_packages()
+        self.assertIn('shared_facts.json', pkgs['mem_forensics']['guidance'].get('主路径', ''))
+        self.assertIn('shared_facts.json', pkgs['reverse']['guidance'].get('主路径', ''))
+        self.assertIn('shared_facts.json', pkgs['file_stego']['guidance'].get('主路径', ''))
+        self.assertIn('veracrypt', pkgs['file_stego']['route_keywords'])
+        self.assertIn('ransom', pkgs['mem_forensics']['route_keywords'])
+
+        # 2. Verify solve-only shared_facts.json propagation & strict verify isolation + tiered skip/yield ordering
+        task = self.base / 'case_dir23'
+        media = self.base / 'media_dir23'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('KEY=PASS_42\nVAL1=ALPHA\nVAL2=BETA\nVAL3=A,B\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'blocks.json').write_text(json.dumps({
+            'blocks': [{'id': 'B1', 'title': '加密链测试', 'questions': ['Q1', 'Q2', 'Q3']}]
+        }, ensure_ascii=False), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取 VAL1？', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('（多选）提取 VAL3？\nA. 一\nB. 二', encoding='utf-8')
+        (task / 'questions' / 'Q3.md').write_text('提取 VAL2？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['ev']},
+            'Q2': {'question_type': 'multi_choice', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['ev']},
+            'Q3': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['ev']},
+        })
+
+        seen_shared_facts = {}
+        verify_order = []
+
+        class Dir23Handle:
+            def __init__(self, rec):
+                self.rec = rec
+                self.alive = True
+                self.step = 0
+
+            def new_session(self):
+                return True
+
+            def close(self):
+                self.alive = False
+
+            def run(self, text, directory, timeout, cancelled):
+                self.step += 1
+                p = json.loads(text.splitlines()[-1])
+                q = p['spec']['qid']
+                role = p['control']['role']
+                if role == 'solve':
+                    if 'shared_facts' in p['control']:
+                        seen_shared_facts[(q, role)] = p['control']['shared_facts']
+                else:
+                    if 'shared_facts' in p['control'] or 'shared_scratch_files' in p['control']:
+                        seen_shared_facts[(q, role)] = 'LEAKED'
+                    if q not in verify_order:
+                        verify_order.append(q)
+                obs = p.get('observations') or []
+                fid = (p['control'].get('content') or {}).get('files', [{}])[0].get('id', '')
+                ans_map = {'Q1': 'ALPHA', 'Q2': 'A,B', 'Q3': 'BETA'}
+                ans = ans_map[q]
+                if not obs:
+                    if q == 'Q1' and role == 'solve':
+                        code = (
+                            "import json, pathlib\n"
+                            "pathlib.Path('scratch/shared_facts.json').write_text(json.dumps({'vc_pass': 'PASS_42'}))\n"
+                            "pathlib.Path('result.json').write_text(json.dumps({'answer': 'ALPHA'}))\n"
+                        )
+                    else:
+                        code = f"import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({{'answer': {ans!r}}}))\n"
+                    args = {'code': code, 'files': [fid]} if fid else {'code': code, 'files': []}
+                    return {'action': {'tool': 'run_python', 'args': args},
+                            'usage': {'input': 500, 'output': 60, 'totalTokens': 560}, 'elapsed': 0.01}
+                # Q1 conf=0.45 (<0.80 -> skip doomed blind verify, preserve solve answer for reopen)
+                # Q2 multi_choice conf=0.92 -> full verify (yield rank 2)
+                # Q3 conf=0.82 -> light_review verify (yield rank 3, must run BEFORE Q2!)
+                conf_map = {'Q1': 0.45, 'Q2': 0.92, 'Q3': 0.82}
+                conf = conf_map[q] if role == 'solve' else 0.92
+                return {'action': {
+                    'answer': ans, 'confidence': conf, 'evidence': [obs[-1]['call_id']],
+                    'artifact': {}, 'alternatives': [], 'reason': 'done'
+                }, 'usage': {'input': 500, 'output': 60, 'totalTokens': 560}, 'elapsed': 0.01}
+
+        out = rt.Runtime(
+            task, media, Model(), model_key='fake', workers=2, model_slots=1,
+            question_window=1, session_mode='rpc', block_sessions=True,
+            schedule_policy='solve_first', verify_mode='tiered', reopen_limit=0,
+            pool_root=self.base / 'pool-dir23',
+            rpc_factory=lambda rec, mgr: Dir23Handle(rec),
+        ).run()
+
+        self.assertEqual(seen_shared_facts.get(('Q2', 'solve')), {'vc_pass': 'PASS_42'}, seen_shared_facts)
+        self.assertEqual(seen_shared_facts.get(('Q3', 'solve')), {'vc_pass': 'PASS_42'}, seen_shared_facts)
+        for qk in ('Q1', 'Q2', 'Q3'):
+            self.assertNotIn((qk, 'verify'), seen_shared_facts, 'verify must never receive solve shared_facts')
+        # Q1 (<0.80) skips doomed blind verify completely; Q3 (light_review) verifies BEFORE Q2 (full)!
+        self.assertEqual(verify_order, ['Q3', 'Q2'], f'expected [Q3, Q2] (skipping Q1), got {verify_order}')
+        self.assertEqual(out['questions']['Q1']['status'], 'insufficient')
+        self.assertEqual(out['questions']['Q1']['answer'], 'ALPHA')
+        self.assertEqual(out['questions']['Q2']['status'], 'verified')
+        self.assertEqual(out['questions']['Q3']['status'], 'verified')
+
+        # 3. Verify transient pi_error gets extra retry resilience (up to 5 retries even when retries=2)
+        rt_retry = rt.Runtime(task, media, Model(), model_key='fake', retries=2, pool_root=self.base / 'pool-retry')
+        row_t = {'qid': 'Q1', 'status': 'solving', 'attempt': 0, 'reason': '', 'ready': 0}
+        for i in range(4):
+            rt_retry.failure(row_t, 'pi_error')
+            self.assertEqual(row_t['status'], 'solving', f'pi_error attempt {i+1} should retry, not fail')
+            self.assertEqual(row_t['reason'], 'retry:pi_error')
+        self.assertEqual(row_t['attempt'], 4)
+        # Normal timeout still obeys retries=2
+        row_to = {'qid': 'Q2', 'status': 'solving', 'attempt': 0, 'reason': '', 'ready': 0}
+        rt_retry.failure(row_to, 'timeout')
+        rt_retry.failure(row_to, 'timeout')
+        self.assertEqual(row_to['status'], 'solving')
+        rt_retry.failure(row_to, 'timeout')
+        self.assertEqual(row_to['status'], 'failed')
 
 
 if __name__ == '__main__':

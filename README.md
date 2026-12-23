@@ -15,7 +15,7 @@
 - **持久 Pi RPC 会话池与多维资源闸**
   - 通过常驻 `pi --mode rpc --no-session` 进程实现前缀 KV-Cache 复用，支持 `rpc`（持久增量步进）与 `rpc-tools`（本机 `127.0.0.1` 受控 HTTP 回调网关）双模式。
   - 题窗（`question_window`）、会话槽（`session_slots`）、验证保留槽（`verify_slots`）、模型请求槽（`model_slots`）、工具/磁盘锁（`tool_slots` / `disk_slots`）独立计数、全有或全无申请。
-  - **板块级共享会话（`--block-sessions`）**：同板块相邻题目共享持久 `scratch/` 中间产物与热会话，小切片自动按并发度拆分防止串行饥饿。
+  - **自然整块入场 + 共享 `scratch/` + 三事件动态拆分（`--block-max-questions 0`）**：启动时保持自然根板块完整入场（零开局盲切），同一根板块内全部 `solve` 子块共享唯一 `scratch/` 目录并通过 `control.shared_scratch_files` 自动广播落盘产物；运行期仅在三类真实事件按需动态拆分（**Event A** 切题高上下文/污点清零轮换、**Event B** `detach_straggler` 无损原位摘出慢题、**Event C** 首题开荒就绪后空闲并发 Work-Stealing）。
 - **128K 上下文治理与静态索引文件落地策略**
   - **文件指针化**：重型能力矩阵、适配器参数与本地工具路径统一落盘到 `PF_META_DIR/tools_index.json`，9 份原子专家手册落盘到 `PF_META_DIR/experts/`，将首轮 Prompt 体积控制在 `11k–12k` 字符。
   - **自适应折叠阈值**：在线大窗口模型（1M）默认 `--compact-tokens 128000` + `--compact-turns 0`（纯按 Token 阈值触发，最大化 KV-Cache 命中与跨步记忆连贯性）；离线小窗口模型自动按 `contextWindow × 65%` 动态计算软阈；单题总消耗由 `--max-question-tokens`（默认 `2,500,000`）硬封顶。
@@ -79,7 +79,7 @@ cp config/machines.example.json config/machines.json
 python -I -B -X utf8 scripts/accept_runtime.py
 ```
 
-预期输出 19 套测试套件 **263 / 263 项全部通过**。
+预期输出 19 套测试套件 **264 / 264 项全部通过**。
 
 ### 3. 启动 Web 控制台 GUI
 

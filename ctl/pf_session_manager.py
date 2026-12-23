@@ -39,13 +39,13 @@ class SessionRecord:
         'elapsed_s', 'prompt_tokens', 'completion_tokens', 'cache_tokens',
         'total_tokens', 'last_error', 'work_dir', 'handle', 'force_full',
         'prompt_tokens_last', 'state_reason', 'sent_receipts',
-        'turns_since_compact', 'compactions', 'block_id', 'block_switch_from')
+        'turns_since_compact', 'compactions', 'block_id', 'root_block_id', 'block_switch_from')
 
     def __init__(self, *, task_id, qid, role, run_id, expert_id, expert_fallback,
                  route, input_kinds, budget_profile, verify_profile,
                  capability_requires=(), satisfied_capabilities=(),
                  missing_capabilities=(), attempt=0, parent_session_id=None,
-                 work_dir=None, block_id=None):
+                 work_dir=None, block_id=None, root_block_id=None):
         self.session_id = _session_id(run_id, qid, role, expert_id, attempt)
         self.task_id = str(task_id)
         self.qid = str(qid)
@@ -84,6 +84,7 @@ class SessionRecord:
         self.turns_since_compact = 0
         self.compactions = 0
         self.block_id = str(block_id) if block_id else None
+        self.root_block_id = str(root_block_id) if root_block_id else self.block_id
         self.block_switch_from = None
 
     def public(self, include_work=False):
@@ -110,6 +111,7 @@ class SessionRecord:
             turns_since_compact=self.turns_since_compact,
             compactions=self.compactions,
             block_id=self.block_id,
+            root_block_id=self.root_block_id,
         )
         if include_work and self.work_dir:
             row['work_dir'] = str(self.work_dir)
@@ -127,6 +129,7 @@ class SessionRecord:
             satisfied_capabilities=self.satisfied_capabilities,
             missing_capabilities=self.missing_capabilities,
             block_id=self.block_id,
+            root_block_id=self.root_block_id,
             advisory=True,
         )
 
@@ -141,7 +144,8 @@ class SessionManager:
                  tool_gateway=None, rpc_factory=None,
                  context_limit_tokens=1_000_000, compact_token_ratio=0.65,
                  compact_soft_tokens=128_000, compact_turn_interval=0,
-                 block_sessions=False, question_subblock=None):
+                 block_sessions=False, question_subblock=None,
+                 question_root_block=None):
         self.runtime = runtime
         self.specs = specs
         self.expert_routing = dict(expert_routing or {})
@@ -162,6 +166,7 @@ class SessionManager:
         self.compact_turn_interval = max(0, int(compact_turn_interval or 0))
         self.block_sessions = bool(block_sessions)
         self.question_subblock = dict(question_subblock or {})
+        self.question_root_block = dict(question_root_block or {})
         self.tool_gateway = tool_gateway
         self.rpc_factory = rpc_factory
         self.records = {}
@@ -175,6 +180,9 @@ class SessionManager:
         self._closed = False
         self.handoffs = 0
         self.compactions = 0
+        self.dynamic_splits = 0
+        self.straggler_detaches = 0
+        self.work_steals = 0
         self.active_peak = 0
         self.solve_peak = 0
         self.verify_peak = 0
@@ -207,19 +215,44 @@ class SessionManager:
             profile = pf_experts.session_profile(primary, capability_inventory=inventory, spec=spec)
             for role in ('solve', 'verify'):
                 sb_id = self.question_subblock.get(q) if (self.block_sessions and role == 'solve') else None
-                work_dir = (self.root / f'block_{sb_id}' / 'work' if sb_id
+                rb_id = (self.question_root_block.get(q) or sb_id) if (self.block_sessions and role == 'solve') else None
+                work_dir = (self.root / f'block_{rb_id}' / 'work' if rb_id
                             else self.root / _session_id(run_id, q, role, primary, 0) / 'work')
+                bprof = dict(profile.get('budget_profile') or {})
+                if getattr(runtime, 'model_mode', 'online') == 'local' and role == 'solve':
+                    # Local models run ~15-25s/step; cap per-question solve budgets so
+                    # warm questions finish in 2-5 turns, multi-step chains have 8 tools & 9 min,
+                    # and stuck questions still close cleanly by ~9-10 turns.
+                    if bprof.get('soft_cost', 0):
+                        bprof['soft_cost'] = min(float(bprof['soft_cost']), 6.0)
+                    if bprof.get('hard_cost', 0):
+                        bprof['hard_cost'] = min(float(bprof['hard_cost']), 10.5)
+                    if bprof.get('max_tool_calls', 0):
+                        bprof['max_tool_calls'] = min(int(bprof['max_tool_calls']), 8)
+                    if bprof.get('max_session_minutes', 0):
+                        bprof['max_session_minutes'] = min(float(bprof['max_session_minutes']), 9.0)
+                elif getattr(runtime, 'model_mode', 'online') == 'local' and role == 'verify':
+                    # Local verify has verify_source_hints pointing to exact evidence paths;
+                    # cap verify budgets so stuck verifiers never burn 30+ turns and starve solving.
+                    if bprof.get('soft_cost', 0):
+                        bprof['soft_cost'] = min(float(bprof['soft_cost']), 5.0)
+                    if bprof.get('hard_cost', 0):
+                        bprof['hard_cost'] = min(float(bprof['hard_cost']), 9.0)
+                    if bprof.get('max_tool_calls', 0):
+                        bprof['max_tool_calls'] = min(int(bprof['max_tool_calls']), 6)
+                    if bprof.get('max_session_minutes', 0):
+                        bprof['max_session_minutes'] = min(float(bprof['max_session_minutes']), 4.0)
                 rec = SessionRecord(
                     task_id=task_id, qid=q, role=role, run_id=run_id,
                     expert_id=primary, expert_fallback=fallback,
                     route=routing.get('route', (spec.get('intent') or {}).get('route', 'general')),
                     input_kinds=kinds,
-                    budget_profile=profile.get('budget_profile') or {},
+                    budget_profile=bprof,
                     verify_profile=profile.get('verify_profile'),
                     capability_requires=profile.get('capability_requires') or [],
                     satisfied_capabilities=profile.get('satisfied_capabilities') or [],
                     missing_capabilities=profile.get('missing_capabilities') or [],
-                    attempt=0, work_dir=work_dir, block_id=sb_id)
+                    attempt=0, work_dir=work_dir, block_id=sb_id, root_block_id=rb_id)
                 self.records[(q, role)] = rec
         self._write_routing()
 
@@ -277,6 +310,9 @@ class SessionManager:
                 session_tool_calls=sum(r.tool_calls for r in recs),
                 handoffs=self.handoffs,
                 session_compactions=self.compactions,
+                dynamic_splits=self.dynamic_splits,
+                straggler_detaches=self.straggler_detaches,
+                work_steals=self.work_steals,
                 context_limit_tokens=self.context_limit_tokens,
                 compact_trigger_tokens=self.compact_trigger_tokens(),
                 pi_live_handles=live_handles,
@@ -509,6 +545,16 @@ class SessionManager:
         elif kind == 'tool':
             rec.tool_calls += 1
 
+    def refund_transient_step(self, qid, role, kind, price=0.0, elapsed=0.0):
+        """Do not let transient network/provider hiccups (pi_error/429) burn a question's budget."""
+        rec = self.records.get((qid, role))
+        if rec is None:
+            return
+        rec.cost = max(0.0, rec.cost - max(0.0, float(price or 0.0)))
+        rec.elapsed_s = max(0.0, rec.elapsed_s - max(0.0, float(elapsed or 0.0)))
+        if kind == 'model' and rec.model_turns > 0:
+            rec.model_turns -= 1
+
     def note_usage(self, qid, role, usage, model_turns=0):
         rec = self.records.get((qid, role))
         if rec is None or not isinstance(usage, dict):
@@ -558,7 +604,7 @@ class SessionManager:
             trigger = self.compact_trigger_tokens()
             turn_cap = self.compact_turn_interval
             if is_block:
-                if self.context_limit_tokens >= 256_000:
+                if getattr(self.runtime, 'model_mode', 'online') != 'local' and self.context_limit_tokens >= 256_000:
                     trigger = max(trigger, min(128_000, int(self.context_limit_tokens * self.compact_token_ratio)))
                 if turn_cap > 0:
                     turn_cap = max(turn_cap, 16)
@@ -587,6 +633,55 @@ class SessionManager:
             self.compactions += 1
             rec.state_reason = 'context_compacted_tokens' if by_tokens else 'context_compacted_turns'
             return True
+
+    def detach_straggler(self, qid, reason='straggler_detach'):
+        """Event B: detach a slow/active solve question from its shared block handle.
+
+        Transfers its live Pi RPC handle to rec.session_id with ZERO restart and ZERO
+        KV-Cache loss, keeps work_dir on the natural block's shared scratch/, and
+        immediately unblocks waiting siblings on blk:<old_block_id>.
+        """
+        with self._lock:
+            rec = self.records.get((qid, 'solve'))
+            if rec is None or not rec.block_id or rec.attempt != 0:
+                return False
+            old_sb = rec.block_id
+            old_hkey = f'blk:{old_sb}'
+            new_hkey = rec.session_id
+            if old_hkey in self._handles:
+                self._handles[new_hkey] = self._handles.pop(old_hkey)
+                self._handle_last_qid.pop(old_hkey, None)
+                self._handle_last_qid[new_hkey] = qid
+                self._handle_turns[new_hkey] = self._handle_turns.pop(old_hkey, rec.turns_since_compact)
+                self._handle_prompt_tokens_last[new_hkey] = self._handle_prompt_tokens_last.pop(
+                    old_hkey, rec.prompt_tokens_last)
+                self._handle_last_active[new_hkey] = self._handle_last_active.pop(old_hkey, time.time())
+            rec.block_id = None
+            rec.state_reason = str(reason or 'straggler_detach')
+            self.question_subblock.pop(qid, None)
+            self.straggler_detaches += 1
+            self.dynamic_splits += 1
+            return True
+
+    def steal_to_new_subblock(self, qids, new_sb_id):
+        """Event C: move untouched idle solve question(s) into a new dynamic sub-block handle.
+
+        Preserves rec.work_dir (natural root block's shared scratch/) so stolen parallel
+        workers immediately read artifacts already dumped by the block's scout question.
+        """
+        moved = []
+        with self._lock:
+            for q in qids:
+                rec = self.records.get((q, 'solve'))
+                if rec is None or rec.active or rec.attempt != 0 or rec.prompts_sent > 0 or rec.state != 'idle':
+                    continue
+                rec.block_id = str(new_sb_id)
+                self.question_subblock[q] = str(new_sb_id)
+                moved.append(q)
+            if moved:
+                self.work_steals += 1
+                self.dynamic_splits += 1
+        return moved
 
     def reset_for_reopen(self, qid, roles=('solve', 'verify'), fallback_expert='open_ended',
                          reason='reopen', budget_scale=1.0):
@@ -619,6 +714,17 @@ class SessionManager:
                         bp['max_tool_calls'] = max(8, int(round(int(bp['max_tool_calls']) * scale)))
                     if bp.get('max_session_minutes'):
                         bp['max_session_minutes'] = round(max(4.0, float(bp['max_session_minutes']) * scale), 2)
+                if getattr(self.runtime, 'model_mode', 'online') == 'local' and bp:
+                    if role == 'solve':
+                        if bp.get('soft_cost'): bp['soft_cost'] = min(float(bp['soft_cost']), 6.0)
+                        if bp.get('hard_cost'): bp['hard_cost'] = min(float(bp['hard_cost']), 10.5)
+                        if bp.get('max_tool_calls'): bp['max_tool_calls'] = min(int(bp['max_tool_calls']), 8)
+                        if bp.get('max_session_minutes'): bp['max_session_minutes'] = min(float(bp['max_session_minutes']), 9.0)
+                    elif role == 'verify':
+                        if bp.get('soft_cost'): bp['soft_cost'] = min(float(bp['soft_cost']), 5.0)
+                        if bp.get('hard_cost'): bp['hard_cost'] = min(float(bp['hard_cost']), 9.0)
+                        if bp.get('max_tool_calls'): bp['max_tool_calls'] = min(int(bp['max_tool_calls']), 6)
+                        if bp.get('max_session_minutes'): bp['max_session_minutes'] = min(float(bp['max_session_minutes']), 4.0)
                 attempt = old.attempt + 1
                 rec = SessionRecord(
                     task_id=old.task_id, qid=qid, role=role, run_id=self.run_id,
@@ -643,10 +749,11 @@ class SessionManager:
             if rec is None:
                 return
             bp = dict(rec.budget_profile or {})
-            bp['soft_cost'] = min(float(bp.get('soft_cost') or 8.0), 8.0)
-            bp['hard_cost'] = min(float(bp.get('hard_cost') or 18.0), 18.0)
-            bp['max_tool_calls'] = min(int(bp.get('max_tool_calls') or 6), 6)
-            bp['max_session_minutes'] = min(float(bp.get('max_session_minutes') or 5.0), 5.0)
+            is_local = getattr(self.runtime, 'model_mode', 'online') == 'local'
+            bp['soft_cost'] = min(float(bp.get('soft_cost') or (4.0 if is_local else 8.0)), 4.0 if is_local else 8.0)
+            bp['hard_cost'] = min(float(bp.get('hard_cost') or (7.0 if is_local else 18.0)), 7.0 if is_local else 18.0)
+            bp['max_tool_calls'] = min(int(bp.get('max_tool_calls') or (4 if is_local else 6)), 4 if is_local else 6)
+            bp['max_session_minutes'] = min(float(bp.get('max_session_minutes') or (3.0 if is_local else 5.0)), 3.0 if is_local else 5.0)
             rec.budget_profile = bp
 
     def budget_state(self, qid, role):
@@ -753,6 +860,43 @@ class SessionManager:
         handle, started = self._ensure_handle(rec)
         prev_qid = self._handle_last_qid.get(hkey) if hkey.startswith('blk:') else None
         is_block_switch = bool(not started and not rec.force_full and hkey.startswith('blk:') and prev_qid not in (None, qid))
+        # Event A: on block-switch to the next sibling, if the warm handle is already
+        # bloated (>=60% of compact trigger) OR the previous sibling failed/reopened,
+        # cleanly rotate context so the new sibling starts fresh while keeping shared scratch/.
+        if is_block_switch:
+            tokens_cur = int(self._handle_prompt_tokens_last.get(hkey, 0) or 0)
+            trigger = self.compact_trigger_tokens()
+            if getattr(self.runtime, 'model_mode', 'online') != 'local' and self.context_limit_tokens >= 256_000:
+                trigger = max(trigger, min(128_000, int(self.context_limit_tokens * self.compact_token_ratio)))
+            prev_rec = self.records.get((prev_qid, role))
+            prev_polluted = (
+                prev_rec is None
+                or prev_rec.state in ('reopened', 'failed', 'dead')
+                or 'reopen' in str(prev_rec.state_reason or '')
+                or str(prev_rec.state_reason or '') in ('insufficient', 'blocked', 'failed')
+            )
+            if (trigger > 0 and tokens_cur >= int(trigger * 0.60)) or prev_polluted:
+                reused_proc = False
+                if handle is not None and getattr(handle, 'alive', False) and callable(getattr(handle, 'new_session', None)):
+                    try:
+                        reused_proc = bool(handle.new_session())
+                    except Exception:
+                        reused_proc = False
+                if not reused_proc:
+                    self._close_handle(hkey)
+                    rec.handle = None
+                    handle, started = self._ensure_handle(rec)
+                self._handle_last_qid.pop(hkey, None)
+                self._handle_turns[hkey] = 0
+                self._handle_prompt_tokens_last[hkey] = 0
+                rec.force_full = True
+                rec.turns_since_compact = 0
+                rec.prompt_tokens_last = 0
+                rec.state_reason = 'dynamic_split_context'
+                self.dynamic_splits += 1
+                self.compactions += 1
+                compacted = True
+                is_block_switch = False
         full = bool(started or rec.force_full or (rec.prompts_sent == 0 and not is_block_switch))
         rec.block_switch_from = prev_qid if is_block_switch else None
         text = prompt_fn(full)

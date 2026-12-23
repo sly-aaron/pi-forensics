@@ -925,6 +925,9 @@ Agent 决定：分析方向、检材关联、工具选择、数据处理方法�
 - **未知工具会话内纠偏与 `load_expert` 动态按需加载专家链（2026-12-23）**：
   - `pf_runtime.replan()` 新增 `unknown_tool_bad` 计数——模型误将本机 CLI（如 `tshark`/`exiftool`）直接填作内置 `tool` 名时，前 2 次不计 `bad`、不触发 `handoff`，原地提示内置工具名清单与 `PF_META_DIR/tools_index.json` 读取方式，保住热会话与 KV-Cache；连续 3 次未改才计入 `bad` 触发安全阀；
   - 8 份正交原子专家链手册启动时统一落盘至 `PF_META_DIR/experts/<id>.md` + `index.json`；引入**载体优先路由（Carrier-First）**：当授权检材为整盘镜像（如 Linux `IMG-LINUX-02`）但目标涉及流量封包时，先由载体专家（`server_db`/`win_artifact`/`mobile_app_db`）定位镜像内目标文件并落盘 `scratch/`，再由模型在**同一热会话内**按需调用 `{"action":"load_expert","name":"net_traffic"}` 一次性增量获取 `control.loaded_expert_playbook`（最多叠加 3 个专家、0 冷启动、不毁 KV-Cache、后续轮自动清除防重复膨胀）。
+- **自然整块入场 + 板块级共享 `scratch/` + 三事件动态拆分（2026-12-23，在线/离线通用）**：
+  - 将 `--block-max-questions` 默认改为 **`0`**（`>0` 仅作兼容强制静态上限）：启动时按自然根板块（`B1..B9`）整块分组，**严禁开局盲目预切**；同一自然板块下所有 `solve` 会话（含动态拆分子块与摘出慢题）**解耦并共享同一份 `sessions/block_<root_id>/work/scratch/`**（`verify` 仍物理隔离），并在 `control.shared_scratch_files` 自动向后续同胞题暴露已落盘共享产物。
+  - 运行期仅在三类真实事件触发动态拆分：① **Event A（高上下文/污点清零）**：同板块切下一题时若句柄上下文 ≥60% 触发线或前题失败/回炉，平滑轮换新会话保 `scratch/`、防死路上下文滚雪球；② **Event B（长尾单题摘出 `detach_straggler`）**：单题长跑（在线 ≥12 轮/150s，离线 ≥8 轮/180s）或 ≥70% 触发线且后有等待同胞时，将慢题原位转移至独立句柄（0 重启、保热缓存），立刻放行其余同胞题；③ **Event C（首题开荒后 Work-Stealing）**：仅在自然板块达到 `recon_ready`（首题完结或共享 `scratch/` 已落盘且 ≥2 成功回执）且无未开荒自然板块时，空闲并发再窃取余题并行执行、直接读共享 `scratch/`，消除多路重复开荒。
 
 ### 12.6 未完成/边界（诚实口径）
 

@@ -178,17 +178,45 @@ class ContentIO:
             if type(t) is not int or not 1<=t<=240:raise ValueError('timeout must be 1..240')
             return True
         if tool in ('run_python','run_command'):
-            if tool=='run_python' and (not isinstance(args.get('code'),str) or not args['code'].strip()):
-                for alias in ('python_code','script','python','source','src','py','body','cmd','command'):
-                    if isinstance(args.get(alias),str) and args[alias].strip():
-                        args['code']=args.pop(alias)
-                        break
-            if tool=='run_command' and (not isinstance(args.get('command'),str) or not args['command'].strip()):
-                for alias in ('cmd','shell','bash','sh','script','code'):
-                    if isinstance(args.get(alias),str) and args[alias].strip():
-                        args['command']=args.pop(alias)
-                        break
-            for extra in ('description','reason','comment','note','purpose','explanation','title','thought'):
+            for _ in range(3):
+                if not isinstance(args.get('args'),dict):break
+                inner=dict(args.pop('args'))
+                for k,v in inner.items():args.setdefault(k,v)
+            if args.get('tool')==tool:args.pop('tool',None)
+            if 'file' in args and 'files' not in args:
+                fv=args.pop('file')
+                if isinstance(fv,str) and fv.strip():args['files']=[fv.strip()]
+                elif isinstance(fv,list):args['files']=fv
+            if 'lc_file' in args and 'lc_files' not in args:
+                lfv=args.pop('lc_file')
+                if isinstance(lfv,dict):args['lc_files']=[lfv]
+                elif isinstance(lfv,list):args['lc_files']=lfv
+            if tool=='run_python':
+                if isinstance(args.get('code'),list) and all(isinstance(x,str) for x in args['code']):
+                    args['code']='\n'.join(args['code'])
+                if not isinstance(args.get('code'),str) or not args['code'].strip():
+                    for alias in ('python_code','python_script','code_str','script','python','source','src','py','body','content','program','snippet','cmd','command','text'):
+                        val=args.get(alias)
+                        if isinstance(val,list) and all(isinstance(x,str) for x in val):
+                            val='\n'.join(val)
+                        if isinstance(val,str) and val.strip():
+                            args.pop(alias,None)
+                            args['code']=val
+                            break
+            if tool=='run_command':
+                if isinstance(args.get('command'),list) and all(isinstance(x,str) for x in args['command']):
+                    args['command']='\n'.join(args['command'])
+                if not isinstance(args.get('command'),str) or not args['command'].strip():
+                    for alias in ('cmd','shell','bash','sh','script','code','content','text'):
+                        val=args.get(alias)
+                        if isinstance(val,list) and all(isinstance(x,str) for x in val):
+                            val='\n'.join(val)
+                        if isinstance(val,str) and val.strip():
+                            args.pop(alias,None)
+                            args['command']=val
+                            break
+            for extra in ('description','reason','comment','note','purpose','explanation','title','thought',
+                          'cwd','workdir','working_dir','encoding','output','name','label','step','id','lang','language'):
                 args.pop(extra,None)
             if 'timeout' not in args:
                 for talias in ('timeout_s','timeout_sec','timeout_seconds'):
@@ -202,11 +230,12 @@ class ContentIO:
             if isinstance(args.get('files'),str) and args['files'].strip():
                 args['files']=[args['files'].strip()]
             opts={'code','files','lc_files','timeout'} if tool=='run_python' else {'command','files','lc_files','timeout'}
-            if set(args)-opts:raise ValueError('执行参数仅允许 code/command、files、lc_files、timeout')
+            extra_keys=sorted(set(args)-opts)
+            if extra_keys:raise ValueError(f'执行参数仅允许 code/command、files、lc_files、timeout（收到多余键: {extra_keys}）')
             if tool=='run_python' and (not isinstance(args.get('code'),str) or not args['code'].strip()):
-                raise ValueError('code 不能为空')
+                raise ValueError(f'code 不能为空（收到参数键: {sorted(args.keys())}，必须传非空字符串 code）')
             if tool=='run_command' and (not isinstance(args.get('command'),str) or not args['command'].strip()):
-                raise ValueError('command 不能为空')
+                raise ValueError(f'command 不能为空（收到参数键: {sorted(args.keys())}，必须传非空字符串 command）')
             files=args.get('files')
             if files is None:
                 files=[x for x in sorted(allowed) if self.bridge.stageable(x)]
@@ -924,6 +953,8 @@ class ContentIO:
                                    check=self.runtime.cancelled,lc_inputs=args.get('lc_files') or [],
                                    alias_flat=True,scratch_dir=scratch_dir,
                                    mounted_roots=mounted_roots,meta_dir=meta_dir)
+            if scratch_dir:
+                self._ensure_scratch_writable(scratch_dir)
             doc=dict(stdout=result['stdout'],stderr=result['stderr'],exit_code=result['exit_code'],
                      timed_out=result['timed_out'],duration_s=result['duration_s'],result=result['result'],
                      result_origin=result['result_origin'],result_sha256=result['result_sha256'],
@@ -1007,6 +1038,30 @@ class ContentIO:
             except (OSError,ValueError):return None
         return folder
 
+    @staticmethod
+    def _ensure_scratch_writable(scratch_dir):
+        """Clear Windows read-only bit on files copied from read-only lc-mount into scratch/."""
+        if not scratch_dir:
+            return
+        import stat
+        root = Path(scratch_dir)
+        if not root.is_dir():
+            return
+        try:
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for fn in filenames:
+                    p = os.path.join(dirpath, fn)
+                    try:
+                        if os.path.islink(p):
+                            continue
+                        st = os.stat(p)
+                        if not (st.st_mode & stat.S_IWRITE):
+                            os.chmod(p, st.st_mode | stat.S_IWRITE)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
     def _replay_exec(self,receipt):
         try:
             saved=json.loads(Path(receipt['raw_ref']).read_bytes())
@@ -1035,6 +1090,8 @@ class ContentIO:
             work=folder/('replay-'+uuid.uuid4().hex[:8])
             source=args.get('code') if receipt['tool']=='run_python' else args.get('command')
             scratch_dir=saved.get('scratch_dir') if isinstance(saved.get('scratch_dir'),str) and Path(saved['scratch_dir']).is_dir() else None
+            if scratch_dir:
+                self._ensure_scratch_writable(scratch_dir)
             mounted_roots=None
             if hasattr(self.bridge,'mounted_roots_view'):
                 saved_mr=saved.get('mounted_roots') if isinstance(saved.get('mounted_roots'),dict) else None

@@ -6978,7 +6978,16 @@ def cmd_runtime(args):
         model_slots = getattr(args, 'model_slots', 0) or min(12, max(4, worker_count))
     tool_slots = getattr(args, 'tool_slots', 0) or min(16, max(6, worker_count))
     disk_slots = getattr(args, 'disk_slots', 0) or min(8, max(4, worker_count))
-    question_window = getattr(args, 'question_window', 0) or min(24, max(8, worker_count))
+    # Decouple thread-pool workers from model_slots so short tool/audit calls never
+    # starve behind in-flight LLM requests (model_slots/tool_slots still enforce hard limits).
+    effective_workers = min(64, max(worker_count, model_slots + min(6, tool_slots)))
+    if active_mode == 'local':
+        question_window = getattr(args, 'question_window', 0) or min(6, model_slots + 1)
+    else:
+        question_window = getattr(args, 'question_window', 0) or min(24, max(8, worker_count))
+    step_timeout = getattr(args, 'timeout', 0) or (150 if active_mode == 'local' else 120)
+    block_max_q = getattr(args, 'block_max_questions', 0) or 0
+    verify_mode = getattr(args, 'verify_mode', None) or ('tiered' if active_mode == 'local' else 'directed')
     ctx_window = getattr(args, 'context_window', 0) or 0
     if not ctx_window:
         if active_mode == 'local':
@@ -7002,12 +7011,12 @@ def cmd_runtime(args):
             ctx_window = 1_000_000
     model_key = f'{provider}/{model}'
     session = rt.PiSession(find_pi_bin(getattr(args, 'pi_bin', None)), model, provider, use_pi_profile=True)
-    runtime = rt.Runtime(task, material, session, model_key=model_key, workers=worker_count,
+    runtime = rt.Runtime(task, material, session, model_key=model_key, workers=effective_workers,
                          model_slots=model_slots, tool_slots=tool_slots,
                          max_calls=getattr(args, 'max_calls', 0), reserve_mb=getattr(args, 'reserve_mb', 128),
                          cost_budget=getattr(args, 'cost_budget', 0), disk_slots=disk_slots,
                          disk_group=getattr(args, 'disk_group', None),
-                         timeout=getattr(args, 'timeout', 120), budget=getattr(args, 'budget_duration', 0) or 0,
+                         timeout=step_timeout, budget=getattr(args, 'budget_duration', 0) or 0,
                          turns=getattr(args, 'turns', 10), retries=getattr(args, 'retries', 2),
                          mode=mode or 'all', questions=getattr(args, 'questions', None),
                          blocks=getattr(args, 'block', None), rerun=getattr(args, 'rerun', False) or getattr(args, 'all', False),
@@ -7022,11 +7031,11 @@ def cmd_runtime(args):
                          schedule_policy=getattr(args, 'schedule_policy', 'auto'),
                          reopen_limit=getattr(args, 'reopen_limit', 1),
                          context_limit_tokens=ctx_window,
-                         compact_soft_tokens=(getattr(args, 'compact_tokens', 0) or (128_000 if active_mode == 'online' else 0)),
+                         compact_soft_tokens=getattr(args, 'compact_tokens', 0),
                          compact_turn_interval=getattr(args, 'compact_turns', 0),
                          block_sessions=getattr(args, 'block_sessions', True),
-                         block_max_questions=getattr(args, 'block_max_questions', 6),
-                         verify_mode=getattr(args, 'verify_mode', 'directed'),
+                         block_max_questions=block_max_q,
+                         verify_mode=verify_mode,
                          max_question_tokens=getattr(args, 'max_question_tokens', 2_500_000),
                          reopen_budget_scale=getattr(args, 'reopen_budget_scale', 0.65),
                          reopen_l2=getattr(args, 'reopen_l2', None))
@@ -7088,10 +7097,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help='启用板块级共享会话（同子板块最多 6 题共享热 Pi RPC 进程与 scratch/，verify 严格隔离，默认启用）')
     p.add_argument('--no-block-sessions', dest='block_sessions', action='store_false',
                    help='关闭板块级共享会话，退回每题独立会话')
-    p.add_argument('--block-max-questions', type=int, default=6,
-                   help='单个子板块共享会话最多包含题数（默认 6；小切片自动按 workers 拆分防串行饥饿）')
-    p.add_argument('--verify-mode', choices=['directed', 'blind', 'tiered'], default='directed',
-                   help='directed=定向复算（默认）；tiered=比赛分层验证（Tier-A 零模型重放直通L2 / Tier-B 轻复核 / Tier-C 完整定向）；blind=无路径盲验')
+    p.add_argument('--block-max-questions', type=int, default=0,
+                   help='单个子板块静态切块上限（默认 0=自然整块入场+运行期三事件动态拆分+共享 scratch/；>0 强制静态切块）')
+    p.add_argument('--verify-mode', choices=['directed', 'blind', 'tiered'], default=None,
+                   help='默认在线 directed、离线 tiered（Tier-A 零模型重放直通L2 / Tier-B 轻复核 / Tier-C 完整定向）；blind=无路径盲验')
     p.add_argument('--max-question-tokens', type=int, default=2_500_000,
                    help='单题累计 token 硬上限（跨会话/handoff/reopen 合计，0=不限，默认 2500000）')
     p.add_argument('--reopen-budget-scale', type=float, default=0.65,
@@ -7100,7 +7109,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help='允许空闲回炉尝试将 L2 轻验证升级为 L3（directed/blind 模式默认开启）')
     p.add_argument('--no-reopen-l2', dest='reopen_l2', action='store_false',
                    help='禁止回炉 L2 轻验证，仅回炉未通过题（tiered 分层模式默认关闭以加速自动 freeze）')
-    p.set_defaults(func=cmd_runtime, timeout=120)
+    p.set_defaults(func=cmd_runtime, timeout=0)
     for name in ('runtime-status', 'runtime-stop', 'runtime-check'):
         p = sub.add_parser(name)
         p.add_argument('--task', required=True)

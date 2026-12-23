@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 META = {
     'mem_forensics': {
         'route_keywords': ['内存', '内存镜像', '内存取证', 'volatility', '.raw', '.mem', '.dmp',
-                           '.vmem', 'lsass', 'malfind', 'pslist', 'pstree', 'psscan', 'hashdump'],
+                           '.vmem', 'lsass', 'malfind', 'pslist', 'pstree', 'psscan', 'hashdump',
+                           '内存转储', '勒索', 'ransom', '密钥标记'],
         'input_types': ['memory_dump'], 'capability_requires': ['memory_analysis'],
         'route_hints': ['memory'], 'budget_hint': 'medium-high',
         'verify_profile': 'independent_recompute',
@@ -37,7 +38,8 @@ META = {
         'route_keywords': ['隐写', 'lsb', '图片', '音频', '压缩包', '文件尾', '容器', 'binwalk',
                            '密码', '加密', 'stego', 'zsteg', 'steghide', 'mp3stego', 'ocr',
                            '二维码', 'qr', '频谱', '波形', '位平面', 'bitplane', 'exif',
-                           '魔数', '未知文件', '无扩展名', '压缩', '文档'],
+                           '魔数', '未知文件', '无扩展名', '压缩', '文档',
+                           'veracrypt', '隐藏卷', '加密卷', '解密', '口令'],
         'input_types': ['png_image', 'jpeg_image', 'gif_image', 'bmp_image', 'webp_image',
                         'zip_archive', 'tar_archive', 'pdf_document', 'office_document',
                         'audio_video', 'unknown_binary'],

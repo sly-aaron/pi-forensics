@@ -144,7 +144,7 @@ class Runtime:
                  pi_max_live=0, idle_seconds=180, idle_turns=2, rpc_factory=None,
                  model_mode='online', schedule_policy='pipelined', reopen_limit=0,
                  context_limit_tokens=0, compact_soft_tokens=0, compact_turn_interval=0,
-                 block_sessions=False, block_max_questions=6, verify_mode='directed',
+                 block_sessions=False, block_max_questions=0, verify_mode='directed',
                  max_question_tokens=0, reopen_budget_scale=0.65, reopen_l2=None):
         self.task = Path(task).resolve()
         self.root = self.task / 'runtime'
@@ -195,15 +195,18 @@ class Runtime:
             self.context_limit_tokens = 1_000_000 if self.model_mode == 'online' else 32_768
         if compact_soft_tokens and int(compact_soft_tokens) > 0:
             self.compact_soft_tokens = int(compact_soft_tokens)
+        elif self.model_mode == 'local' and self.context_limit_tokens >= 256_000:
+            # Local single-node servers (e.g. DGX Spark at 4 concurrency) degrade sharply
+            # above ~50k tokens/slot (4x KV-cache pressure, 240s thinking timeouts, context rot);
+            # compact at 44k while preserving 100% of warm scratch/ files & SQLite state.
+            self.compact_soft_tokens = 44_000
         else:
-            # Cap very large windows (>=256K, e.g. online 1M or local Spark 1M)
-            # at 128k tokens (calibrated 2026-12-22: 91.9% KV-cache hit, lowest latency,
-            # full multi-turn memory continuity), while smaller local windows
-            # (16k/32k/64k/128k) use 65% dynamically.
-            self.compact_soft_tokens = 128_000 if (self.model_mode == 'online' or self.context_limit_tokens >= 256_000) else 0
+            # Online 1M caps soft compaction at 128k; smaller local windows (16k/32k/64k/128k)
+            # use 65% dynamically (compact_soft_tokens=0).
+            self.compact_soft_tokens = 128_000 if self.model_mode == 'online' else 0
         self.compact_turn_interval = max(0, int(compact_turn_interval if compact_turn_interval is not None else 0))
         self.block_sessions = bool(block_sessions)
-        self.block_max_questions = max(1, min(20, int(block_max_questions or 6)))
+        self.block_max_questions = max(0, min(32, int(block_max_questions or 0)))
         self.verify_mode = str(verify_mode or 'directed')
         self.max_question_tokens = max(0, int(max_question_tokens or 0))
         self.reopen_budget_scale = max(0.25, min(1.0, float(reopen_budget_scale if reopen_budget_scale is not None else 0.65)))
@@ -216,6 +219,10 @@ class Runtime:
         self.meta_dir = None
         self.subblocks = {}
         self.question_subblock = {}
+        self.root_blocks = {}
+        self.question_root_block = {}
+        self.block_recon_ready = set()
+        self._dynamic_subblock_seq = {}
         self._callback_contexts = {}
         self._callback_lock = threading.Lock()
         self._image_trees = {}
@@ -274,6 +281,7 @@ class Runtime:
                              tiered_fast_l2=0,tiered_light_verify=0,
                              freeze_reused_audits=0,freeze_replayed=0,
                              closing_nudges=0,token_cap_stops=0,
+                             dynamic_splits=0,straggler_detaches=0,work_steals=0,
                              sessions_by_expert={})
         self.admitted=set()
 
@@ -353,6 +361,89 @@ class Runtime:
         p.mkdir(parents=True, exist_ok=True)
         return p
 
+    def _shared_scratch_files(self, qid, role='solve', limit=20):
+        """List non-empty files already present in this natural block's shared scratch/."""
+        if role != 'solve':
+            return []
+        sdir = self.session_scratch_dir(qid, role)
+        if not sdir.is_dir():
+            return []
+        items = []
+        try:
+            for p in sorted(sdir.rglob('*')):
+                if not p.is_file():
+                    continue
+                try:
+                    sz = p.stat().st_size
+                except OSError:
+                    continue
+                if sz <= 0:
+                    continue
+                rel = p.relative_to(sdir).as_posix()
+                items.append({'path': 'scratch/' + rel, 'bytes': sz})
+                if len(items) >= limit:
+                    break
+        except OSError:
+            return []
+        return items
+
+    def _shared_scratch_facts(self, qid, role='solve', max_chars=1500):
+        """Read bounded solve-only shared clues from this block's scratch/shared_facts.json.
+
+        Strictly isolated from verify: verify sessions never read solve scratch or shared_facts.
+        """
+        if role != 'solve':
+            return None
+        sdir = self.session_scratch_dir(qid, role)
+        if not sdir.is_dir():
+            return None
+        for fname in ('shared_facts.json', '_facts.json'):
+            fp = sdir / fname
+            if not fp.is_file():
+                continue
+            try:
+                raw = fp.read_text(encoding='utf-8', errors='replace').strip()
+                if not raw:
+                    continue
+                parsed = json.loads(raw)
+                compact = json.dumps(parsed, ensure_ascii=False, separators=(',', ':'))
+                if len(compact) <= max_chars:
+                    return parsed
+                if isinstance(parsed, dict):
+                    clipped = {}
+                    used = 2
+                    for k, v in parsed.items():
+                        entry = json.dumps({str(k): v}, ensure_ascii=False, separators=(',', ':'))
+                        if used + len(entry) > max_chars:
+                            clipped['_truncated'] = True
+                            break
+                        clipped[str(k)] = v
+                        used += len(entry)
+                    return clipped
+                return {'_preview': compact[:max_chars - 24] + '...', '_truncated': True}
+            except Exception:
+                continue
+        return None
+
+    def _verify_yield_rank(self, r):
+        """Rank verify candidates by expected L3 conversion yield (higher = run first)."""
+        if not isinstance(r, dict) or r.get('role') != 'verify':
+            return 0
+        tier = str(r.get('verify_tier') or '')
+        sv = r.get('solve') if isinstance(r.get('solve'), dict) else {}
+        try:
+            conf = float(sv.get('confidence', 0.6))
+        except (TypeError, ValueError):
+            conf = 0.6
+        has_alts = bool(sv.get('alternatives'))
+        if tier == 'light_review':
+            return 3
+        if tier == 'low_conf' or has_alts or conf < 0.50:
+            return 0
+        if conf >= 0.65:
+            return 2
+        return 1
+
     def _verify_source_hints(self, r):
         """Extract read-only source/file paths visited during solve for directed verify.
 
@@ -388,6 +479,16 @@ class Runtime:
                 for fid in args.get('files') or []:
                     if isinstance(fid, str):
                         file_ids.add(fid)
+                if not sources and card.get('raw_ref'):
+                    try:
+                        raw_doc = json.loads(Path(card['raw_ref']).read_text(encoding='utf-8'))
+                        mr = raw_doc.get('mounted_roots')
+                        if isinstance(mr, dict):
+                            for src_name in mr:
+                                if isinstance(src_name, str) and src_name.strip():
+                                    sources.add(src_name.strip())
+                    except Exception:
+                        pass
         hints = {}
         if sources:
             hints['sources'] = sorted(sources)[:8]
@@ -413,8 +514,10 @@ class Runtime:
                          missing_capabilities=list(rec.missing_capabilities),
                          budget=dict(rec.budget_profile))
             sb=self.sessions.budget_state(q,r['role'])
-            if sb.get('near') and not sb.get('over'):
-                budget_warning='已超过软预算(soft_cost)，请尽快收敛证据，用一次 run_python 写入 result.json 并提交最终答案'
+            max_tc=int((rec.budget_profile or {}).get('max_tool_calls') or 0)
+            last_tool_warn=(max_tc>0 and rec.tool_calls>=max_tc-1)
+            if (sb.get('near') or last_tool_warn) and not sb.get('over'):
+                budget_warning='【最后1步预警】本题即将达到预算上限，请把剩余探查与写入 result.json({"answer":值}) 合并到本轮最后一次 run_python，或直接基于已有回执提交最终答案 JSON！'
         ctrl=dict(role=r['role'],final_only=r.get('closing',False),remaining_cost=round(remaining,2),
                   remaining_s=round(self.end-time.monotonic(),2),ledger=policy.facts_for_model(book),
                   requires=self.specs[q].get('capability_requires',[]),
@@ -445,6 +548,42 @@ class Runtime:
                 ctrl['verify_notice'] = (
                     '分层验证(Tier-B 轻复核)：请用 1~2 次最小工具调用独立核验关键检材路径并写入 result.json 提交，避免重走冗长探索。'
                 )
+        if r['role'] == 'solve' and self.block_sessions and rec is not None and (rec.block_id or getattr(rec, 'root_block_id', None)):
+            rb_id = getattr(rec, 'root_block_id', None) or rec.block_id
+            sib_qids = self.root_blocks.get(rb_id) or self.subblocks.get(rec.block_id) or []
+            upcoming = [
+                {'qid': sq, 'preview': re.sub(r'\s+', ' ', str((self.specs.get(sq) or {}).get('text') or '')).strip()[:100]}
+                for sq in sib_qids
+                if sq != q and not self.done(self.rows.get(sq, {'status': 'pending'}))
+            ]
+            shared_files = self._shared_scratch_files(q, 'solve')
+            if shared_files:
+                ctrl['shared_scratch_files'] = shared_files
+                ctrl['shared_scratch_note'] = (
+                    '同自然板块前题已在共享 scratch/ 落盘上述分析产物（如目录索引/解析汇总表/vol缓存/已解压目录）；'
+                    '请首轮优先直接读取复用 scratch/ 文件，严禁重复全盘扫描镜像！'
+                )
+            shared_facts = self._shared_scratch_facts(q, 'solve')
+            if shared_facts is not None:
+                ctrl['shared_facts'] = shared_facts
+                ctrl['shared_facts_note'] = (
+                    '同板块前题已在 scratch/shared_facts.json 记录跨题共享线索（口令/容器挂载路径/内存缓存/关键数据库位置等，非本题答案）；'
+                    '请优先直接复用并独立核验本题目标。'
+                )
+            if upcoming:
+                ctrl['block_siblings'] = upcoming[:10]
+                ctrl['block_siblings_note'] = (
+                    f'本自然板块（{rb_id}）共有 {len(upcoming) + 1} 道同源题共享同一 scratch/ 工作区；'
+                    '本次只需提交当前题答案，但首轮发现跨题关键线索（密码/解密容器路径/内存vol缓存目录/核心DB路径）时，'
+                    '请顺手合并写入 scratch/shared_facts.json（JSON字典），并把通用提取表落盘到 scratch/，供同胞题直接复用免重复开荒！'
+                )
+        if r['role'] == 'solve' and self.model_mode == 'local':
+            ctrl['local_efficiency_rule'] = (
+                '【离线效率模式】当前本地模型单步约15~25秒，严禁多轮单行脚本逐个查表名/列名/单字段！'
+                '单次 run_python 必须合并探查多表多字段并提取目标数据；禁对 SOFTWARE/SYSTEM 整库递归 regipy walk（改用 get_key 精确路径或二进制关键词搜索再定位键，避免240s超时）；'
+                '大镜像文件经 lc_files 暂存或 lc-mount 读取后可顺手复制到 scratch/ 供同胞题复用；'
+                '一旦脚本已算出答案（含单选字母 A/B/C/D），务必在同一次脚本末尾直接写 result.json({"answer":值}) 或末行 print(json.dumps({"answer":值})) 走 stdout-json，严禁只 print 纯文本导致二次补跑浪费 2 轮，争取 2~5 轮收敛本题。'
+            )
         if r['role'] == 'solve' and r.get('reopen_hint'):
             ctrl['reopen_hint'] = str(r['reopen_hint'])[:320]
         if r['role'] == 'solve' and isinstance(r.get('reopen_brief'), dict):
@@ -464,8 +603,13 @@ class Runtime:
             )
         if r.get('closing') and book.get('closing_nudge', 0) > 0:
             ctrl['closing_notice'] = (
-                '预算已达上限，严禁再调用工具！请立即基于已有回执提交当前最优候选答案 JSON'
-                '（{"answer":"...","evidence":[已有call_id],"confidence":0.6,"alternatives":[]}）。'
+                '预算已达上限，严禁再调用工具！禁止长篇推演（简短思考<300字），请立即基于已有回执直接输出最终候选答案 JSON'
+                '（{"answer":"...","evidence":[已有call_id],"confidence":0.6,"alternatives":[]}）或 abstain JSON。'
+            )
+        elif r.get('closing'):
+            budget_warning = (
+                '【预算已用尽·最终提交】严禁再调用任何工具！禁止长篇推演（简短思考<300字），'
+                '请立刻基于已有成功回执直接输出最终答案 JSON 或 abstain JSON。'
             )
         if budget_warning:
             ctrl['budget_warning']=budget_warning
@@ -898,25 +1042,55 @@ class Runtime:
                 rt_info=self.expert_routing.get(q) or {}
                 sel=[str(x).lower() for x in (rt_info.get('selected') or [])]
                 self.question_heavy[q]=1 if (sel and sel[0] in ('media','video','ocr')) else 0
-        # Build sub-blocks for Module C block sessions. Cap chunk size so a
-        # single-block slice or small task never starves parallel workers.
-        auto_cap = max(2, math.ceil(len(self.keys) / max(1, self.workers)))
-        cap = min(self.block_max_questions, auto_cap) if self.workers > 1 else self.block_max_questions
-        assigned_sb = set()
+        # Build natural root blocks for Module C block sessions.
+        # Default (block_max_questions == 0): keep each natural root block (B1..B9)
+        # intact at startup (ZERO blind pre-splitting), and dynamically split ONLY on
+        # real runtime events (context pressure / straggler detach / post-recon work-stealing)
+        # while all sub-blocks of the same root block share ONE scratch/ directory.
+        self.root_blocks = {}
+        self.question_root_block = {}
+        self.block_recon_ready = set()
+        self._dynamic_subblock_seq = {}
+        by_root = {}
+        root_order = []
         for bid, bqs in raw_blocks:
             in_scope = [q for q in bqs if q in self.keys]
             if not in_scope:
                 continue
-            if len(in_scope) <= cap:
-                self.subblocks[bid] = in_scope
+            rb = bid.split('-', 1)[0] or bid
+            if rb not in by_root:
+                by_root[rb] = []
+                root_order.append(rb)
+            for q in in_scope:
+                if q not in by_root[rb]:
+                    by_root[rb].append(q)
+        for rb in root_order:
+            self.root_blocks[rb] = list(by_root[rb])
+            for q in by_root[rb]:
+                self.question_root_block[q] = rb
+        # Keep coherent natural root blocks intact unless caller explicitly specifies
+        # a static chunk cap (block_max_questions > 0).
+        if self.block_max_questions == 0 or self.model_mode == 'local' or self.block_max_questions >= 8:
+            grouped_blocks = [(rb, list(by_root[rb])) for rb in root_order]
+        else:
+            grouped_blocks = [(bid, [q for q in bqs if q in self.keys]) for bid, bqs in raw_blocks]
+        cap = self.block_max_questions  # 0 => natural whole blocks (dynamic split at runtime)
+        assigned_sb = set()
+        for bid, in_scope in grouped_blocks:
+            if not in_scope:
+                continue
+            if cap <= 0 or len(in_scope) <= cap:
+                self.subblocks[bid] = list(in_scope)
                 for q in in_scope:
                     self.question_subblock[q] = bid
                     assigned_sb.add(q)
             else:
-                for idx in range(0, len(in_scope), cap):
-                    chunk = in_scope[idx:idx + cap]
-                    sb_id = f'{bid}#{idx // cap + 1}'
-                    self.subblocks[sb_id] = chunk
+                n_chunks = math.ceil(len(in_scope) / cap)
+                chunk_sz = math.ceil(len(in_scope) / n_chunks)
+                for idx in range(0, len(in_scope), chunk_sz):
+                    chunk = in_scope[idx:idx + chunk_sz]
+                    sb_id = f'{bid}#{idx // chunk_sz + 1}'
+                    self.subblocks[sb_id] = list(chunk)
                     for q in chunk:
                         self.question_subblock[q] = sb_id
                         assigned_sb.add(q)
@@ -928,12 +1102,21 @@ class Runtime:
                 gk = re.sub(r'[^A-Za-z0-9_-]+', '_', str(self.question_group.get(q) or 'G0'))[:24] or 'G0'
                 by_grp.setdefault(gk, []).append(q)
             for gk, qs in by_grp.items():
-                for idx in range(0, len(qs), cap):
-                    chunk = qs[idx:idx + cap]
-                    sb_id = f'G_{gk}' if len(qs) <= cap else f'G_{gk}#{idx // cap + 1}'
-                    self.subblocks[sb_id] = chunk
-                    for q in chunk:
-                        self.question_subblock[q] = sb_id
+                rb = f'G_{gk}'
+                self.root_blocks[rb] = list(qs)
+                for q in qs:
+                    self.question_root_block[q] = rb
+                if cap <= 0 or len(qs) <= cap:
+                    self.subblocks[rb] = list(qs)
+                    for q in qs:
+                        self.question_subblock[q] = rb
+                else:
+                    for idx in range(0, len(qs), cap):
+                        chunk = qs[idx:idx + cap]
+                        sb_id = f'{rb}#{idx // cap + 1}'
+                        self.subblocks[sb_id] = list(chunk)
+                        for q in chunk:
+                            self.question_subblock[q] = sb_id
         # Module A: write read-only run-level metadata directory for out-of-band tool/tree lookup.
         self.meta_dir = self.run_dir / 'meta'
         try:
@@ -978,7 +1161,8 @@ class Runtime:
                 compact_soft_tokens=self.compact_soft_tokens,
                 compact_turn_interval=self.compact_turn_interval,
                 block_sessions=self.block_sessions,
-                question_subblock=self.question_subblock)
+                question_subblock=self.question_subblock,
+                question_root_block=self.question_root_block)
         except Exception:
             self.sessions=None
         session_meta={}
@@ -1372,6 +1556,8 @@ class Runtime:
         ctrl = self.control(r)
         lean = {k: ctrl.get(k) for k in ('role', 'final_only', 'remaining_cost', 'remaining_s',
                                          'ledger', 'scratch_dir', 'meta_index', 'session',
+                                         'shared_scratch_files', 'shared_scratch_note',
+                                         'shared_facts', 'shared_facts_note',
                                          'loaded_expert_playbook') if k in ctrl}
         if bool(self.content._sources):
             disc = self.content.discovery()
@@ -1393,7 +1579,7 @@ class Runtime:
         text = (
             f'板块共享会话切换至下一题 {r["qid"]}（同板块前题为 {prev_qid}）：'
             '同源镜像目录树、工具契约与 scratch/ 中间产物均已保留在当前会话与工作区中，可直接复用已有发现与 scratch/ 文件。'
-            '注意：严禁引用前题的 call_id 作为本题 evidence，请为本题独立执行工具并把本题最终答案写入 result.json 后提交。'
+            '注意：严禁引用前题的 call_id 作为本题 evidence，请为本题独立执行工具并在同一次脚本内直接写入 result.json({"answer":值})（或末行 print JSON）后提交，避免只打印纯文本再补跑。'
             '只输出一个 JSON 对象（{"tool":...} / {"batch":[...]} / 最终答案 JSON），不加 Markdown 或额外解释。\n'
             + json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
         )
@@ -1545,7 +1731,8 @@ class Runtime:
                     batch_results.append((sub, card))
                 return dict(status='ok', batch_results=batch_results)
             return self._invoke_single_call(row, call, directory)
-        timeout=min(self.timeout, max(.05, self.end-time.monotonic()))
+        step_cap = min(self.timeout, 95) if (self.model_mode == 'local' and row.get('closing')) else self.timeout
+        timeout = min(step_cap, max(.05, self.end - time.monotonic()))
         if self.session_mode in ('rpc','rpc-tools') and getattr(self,'sessions',None) is not None:
             rec=self.sessions.binding(row['qid'],row['role'])
             if rec is None:
@@ -1720,9 +1907,19 @@ class Runtime:
     def failure(self, r, code, retry_after=0):
         if code == 'rate_limited':
             self.counters['rate_limited'] += 1
-        if code in ('rate_limited','invalid_result','timeout','process_error','pi_error') and r['attempt'] < self.retries:
+        if code == 'timeout' and r.get('closing') and self.model_mode == 'local':
+            # Never burn 2x more timeouts retrying a closing thinking spiral on local GPU;
+            # checkpoint immediately so slots advance to pending questions.
+            self.checkpoint(r, reason='closing_timeout')
+            return
+        max_att = (max(self.retries, 5)
+                   if (code in ('pi_error', 'rate_limited') and self.retries > 0)
+                   else self.retries)
+        if code in ('rate_limited','invalid_result','timeout','process_error','pi_error') and r['attempt'] < max_att:
             r['attempt'] += 1
-            if code in ('pi_error', 'timeout', 'rate_limited'):
+            if code in ('pi_error', 'rate_limited'):
+                base_wait = min(25.0, 2.0 * (2 ** (r['attempt'] - 1)))
+            elif code == 'timeout':
                 base_wait = min(30.0, 1.5 * (2 ** (r['attempt'] - 1)))
             else:
                 base_wait = .25 * 2 ** r['attempt']
@@ -1802,7 +1999,7 @@ class Runtime:
             conf = float(solve.get('confidence', 0.0))
         except (TypeError, ValueError):
             return None
-        if conf < 0.90:
+        if conf < 0.85:
             return None
         ans = str(solve['answer']).strip()
         if _reason_check_format(spec, ans):
@@ -2285,11 +2482,23 @@ class Runtime:
                              reason=fast_dec['reason'], verify_tier='fast_l2')
                     self.active_questions.discard(r['qid'])
                     return 'tiered_fast_l2'
-                if (0.80 <= confidence < 0.90 and not _is_multi_choice_spec(spec) and not action.get('alternatives')) or r.get('token_cap_hit'):
+                if spec.get('evidence_mode') == 'free' and (confidence < 0.80 or bool(action.get('alternatives'))):
+                    # pf_reason.decide() strictly requires min(solve.conf, verify.conf) >= 0.80
+                    # and empty alternatives for free-mode L3 verified; skip doomed blind verify
+                    # while preserving r['solve'] so reopen_sweep can re-solve with reopen_brief.
+                    skip_reason = 'solve_alternatives_skip_verify' if action.get('alternatives') else 'solve_low_confidence_skip_verify'
+                    r.update(status='insufficient', role='solve', closing=False,
+                             candidate_hash=cand_hash, verify_tier='skip_low_conf',
+                             reason=skip_reason)
+                    self.active_questions.discard(r['qid'])
+                    return 'insufficient'
+                if (0.80 <= confidence < 0.85 and not _is_multi_choice_spec(spec) and not action.get('alternatives')) or r.get('token_cap_hit'):
                     r['verify_tier'] = 'light_review'
                     self.counters['tiered_light_verify'] += 1
                     if getattr(self, 'sessions', None) is not None:
                         self.sessions.apply_verify_tier(r['qid'], 'light_review')
+                elif confidence < 0.50 or bool(action.get('alternatives')):
+                    r['verify_tier'] = 'low_conf'
                 else:
                     r['verify_tier'] = 'full'
             elif r.get('token_cap_hit') and self.mode == 'all':
@@ -2450,6 +2659,177 @@ class Runtime:
         policy.ledger(r)
         self.save(r, 'reopen')
 
+    def _maybe_dynamic_split_blocks(self, busy, solve_only_phase):
+        """Runtime dynamic block splitting (Events B & C) on natural root blocks.
+
+        - Event B (Straggler Detach): if an active solve question in a block runs long
+          (>=12 turns, >=150s, or >=70% context trigger) while untouched siblings wait
+          behind it and worker capacity exists, detach ONLY the straggler onto its own
+          handle (keeping its live RPC process & KV-Cache intact!) so siblings unblock.
+        - Event C (Post-Recon Work-Stealing): ONLY after a natural block is recon_ready
+          (>=1 question completed solve, OR shared scratch/ has non-empty files + >=2 ok
+          tool receipts, OR a straggler detached) AND no untouched natural blocks remain,
+          steal waiting siblings into fresh dynamic sub-block handles sharing the SAME
+          natural-block scratch/ directory up to idle worker slots.
+        """
+        if not (self.block_sessions and getattr(self, 'sessions', None) is not None and self.workers > 1):
+            return
+        if self.block_max_questions > 0:
+            # Explicit static cap mode (e.g. legacy callers/unit tests) keeps fixed sub-blocks.
+            return
+        # 1. Refresh recon_ready status per natural root block.
+        for rb, qids in self.root_blocks.items():
+            if rb in self.block_recon_ready:
+                continue
+            for q in qids:
+                rr = self.rows.get(q)
+                if rr is None:
+                    continue
+                if rr.get('solve') or rr.get('status') in ('drafted', 'verified', 'verified_light', 'conflict', 'insufficient'):
+                    self.block_recon_ready.add(rb)
+                    break
+                ok_tools = sum(1 for c in (rr.get('receipts') or {}).get('solve') or [] if c.get('status') == 'ok')
+                if ok_tools >= 2 and self._shared_scratch_files(q, 'solve', limit=1):
+                    self.block_recon_ready.add(rb)
+                    break
+
+        solve_target = min(self.workers, self.models or self.workers)
+        if self.sessions.session_slots > 0:
+            s_cap, _ = self.sessions._role_limits()
+            if s_cap is not None:
+                solve_target = min(solve_target, s_cap)
+        if self.question_window > 0:
+            solve_target = min(solve_target, self.question_window)
+        active_solve_recs = [
+            rec for rec in self.sessions.records.values()
+            if rec.active and rec.role == 'solve'
+        ]
+        def _waiting_siblings(sb_id, exclude_q=None):
+            out = []
+            for sq in self.subblocks.get(sb_id) or []:
+                if sq == exclude_q:
+                    continue
+                rr = self.rows.get(sq)
+                rec = self.sessions.binding(sq, 'solve')
+                if (rr is not None and not self.done(rr) and rr.get('role') == 'solve'
+                        and rr.get('status') == 'pending' and rec is not None
+                        and not rec.active and rec.prompts_sent == 0 and rec.state == 'idle'
+                        and not any(self.rows[d]['status'] != 'verified' for d in self.specs[sq]['deps'])):
+                    out.append(sq)
+            return out
+
+        trigger = self.sessions.compact_trigger_tokens()
+        if self.model_mode != 'local' and self.context_limit_tokens >= 256_000:
+            trigger = max(trigger, min(128_000, int(self.context_limit_tokens * 0.65)))
+        straggler_turns = 12 if self.model_mode == 'online' else 8
+        straggler_s = 150.0 if self.model_mode == 'online' else 180.0
+
+        # 2. Event B: Detach long-running straggler holding up siblings when spare capacity exists.
+        if len(active_solve_recs) < solve_target:
+            for rec in list(active_solve_recs):
+                sb_id = rec.block_id
+                if not sb_id:
+                    continue
+                waiting = _waiting_siblings(sb_id, exclude_q=rec.qid)
+                if not waiting:
+                    continue
+                is_straggler = (
+                    rec.model_turns >= straggler_turns
+                    or rec.elapsed_s >= straggler_s
+                    or (trigger > 0 and rec.prompt_tokens_last >= int(trigger * 0.70))
+                )
+                if not is_straggler:
+                    continue
+                if self.sessions.detach_straggler(rec.qid):
+                    if sb_id in self.subblocks and rec.qid in self.subblocks[sb_id]:
+                        self.subblocks[sb_id] = [x for x in self.subblocks[sb_id] if x != rec.qid]
+                    self.question_subblock.pop(rec.qid, None)
+                    rb = getattr(rec, 'root_block_id', None) or self.question_root_block.get(rec.qid)
+                    if rb:
+                        self.block_recon_ready.add(rb)
+                    self.counters['straggler_detaches'] += 1
+                    self.counters['dynamic_splits'] += 1
+
+        # 3. Event C: Post-Recon Work-Stealing ONLY when all natural root blocks have started
+        #    and idle solve capacity remains.
+        active_solve_count = sum(1 for rec in self.sessions.records.values() if rec.active and rec.role == 'solve')
+        unlaunched_ready_sbs = sum(
+            1 for sb_id, members in self.subblocks.items()
+            if members and _waiting_siblings(sb_id)
+            and not any(rec.active and rec.role == 'solve' and rec.block_id == sb_id
+                        for rec in self.sessions.records.values())
+        )
+        idle_slots = max(0, solve_target - active_solve_count - unlaunched_ready_sbs)
+        if idle_slots <= 0:
+            return
+        # Never steal workers away from an untouched natural root block that hasn't started yet!
+        for rb, qids in self.root_blocks.items():
+            has_started = any(
+                (rec := self.sessions.binding(q, 'solve')) is not None and (rec.active or rec.prompts_sent > 0)
+                for q in qids
+            )
+            has_runnable = any(
+                (rr := self.rows.get(q)) is not None and not self.done(rr) and rr.get('role') == 'solve'
+                and not (solve_only_phase and rr['status'] == 'drafted')
+                and not any(self.rows[d]['status'] != 'verified' for d in self.specs[q]['deps'])
+                for q in qids
+            )
+            if has_runnable and not has_started:
+                return
+
+        max_handles_per_root = max(2, min(solve_target, 5))
+        while idle_slots > 0:
+            best_choice = None
+            for sb_id, members in list(self.subblocks.items()):
+                if not members:
+                    continue
+                rb = self.question_root_block.get(members[0]) or sb_id.split('#', 1)[0]
+                if rb not in self.block_recon_ready:
+                    continue
+                waiting = _waiting_siblings(sb_id)
+                if not waiting:
+                    continue
+                sb_busy = any(
+                    rec.active and rec.role == 'solve' and rec.block_id == sb_id
+                    for rec in self.sessions.records.values()
+                )
+                if not sb_busy and len(waiting) < 2:
+                    continue
+                steal_pool = waiting[1:] if (sb_busy and len(waiting) >= 2) else (waiting if sb_busy else waiting[1:])
+                if not steal_pool:
+                    continue
+                rb_total_live_sbs = sum(
+                    1 for s_id, mems in self.subblocks.items()
+                    if mems and (self.question_root_block.get(mems[0]) or s_id.split('#', 1)[0]) == rb
+                    and (any(rec.active and rec.role == 'solve' and rec.block_id == s_id
+                             for rec in self.sessions.records.values())
+                         or bool(_waiting_siblings(s_id)))
+                )
+                if rb_total_live_sbs >= max_handles_per_root:
+                    continue
+                cand = (len(steal_pool), -rb_total_live_sbs, sb_id, rb, steal_pool)
+                if best_choice is None or cand[:2] > best_choice[:2]:
+                    best_choice = cand
+            if best_choice is None:
+                break
+            _, _, sb_id, rb, steal_pool = best_choice
+            take_n = max(1, math.ceil(len(steal_pool) / (idle_slots + 1)))
+            chosen = steal_pool[:take_n]
+            seq = self._dynamic_subblock_seq.get(rb, 1) + 1
+            self._dynamic_subblock_seq[rb] = seq
+            new_sb = f'{rb}#D{seq}'
+            moved = self.sessions.steal_to_new_subblock(chosen, new_sb)
+            if not moved:
+                break
+            moved_set = set(moved)
+            self.subblocks[sb_id] = [q for q in self.subblocks[sb_id] if q not in moved_set]
+            self.subblocks[new_sb] = list(moved)
+            for q in moved:
+                self.question_subblock[q] = new_sb
+            self.counters['work_steals'] += 1
+            self.counters['dynamic_splits'] += 1
+            idle_slots -= 1
+
     def schedule(self, executor):
         busy={job[0] for job in self.running.values()}
         eligible=[]; now=time.monotonic()
@@ -2460,7 +2840,7 @@ class Runtime:
             except Exception:
                 pass
         global_closing=(self.budget>=600 and (
-            self.end-time.monotonic()<=self.budget*.1
+            self.end-time.monotonic()<=min(300.0, self.budget*.1)
             or (self.cost_budget-self.counters['cost'])<=self.cost_budget*.1))
         solve_only_phase = False
         harvest_active = self.harvestfile.exists()
@@ -2514,7 +2894,9 @@ class Runtime:
                     rr['status'] in ('pending', 'solving')
                     for rr in self.rows.values() if not self.done(rr)
                 )
-                verify_reserve_hit = (self.budget >= 600 and (self.end - time.monotonic()) <= self.budget * 0.35)
+                verify_reserve_ratio = (0.08 if (self.verify_mode == 'tiered' and self.model_mode == 'local')
+                                        else (0.15 if self.verify_mode == 'tiered' else 0.35))
+                verify_reserve_hit = (self.budget >= 600 and (self.end - time.monotonic()) <= self.budget * verify_reserve_ratio)
                 if has_unsolved and not verify_reserve_hit:
                     solve_only_phase = True
                     self.schedule_phase = 'solve_sweep'
@@ -2540,7 +2922,8 @@ class Runtime:
                 ]
                 def _reopen_rank(rr):
                     st = rr['status']
-                    if st == 'blocked' and rr.get('solve'):
+                    rsn = str(rr.get('reason') or '')
+                    if st == 'blocked' and (rr.get('solve') or rsn in ('closing_timeout', 'budget_exhausted_checkpointed')):
                         tier = 0
                     elif st == 'insufficient':
                         tier = 1
@@ -2557,6 +2940,9 @@ class Runtime:
                     self.reopen_row(rr)
                     self.schedule_phase = 'reopen_sweep'
 
+        if not global_closing:
+            self._maybe_dynamic_split_blocks(busy, solve_only_phase)
+
         if self.question_window>0:
             for q in list(self.active_questions):
                 rr=self.rows.get(q)
@@ -2564,14 +2950,20 @@ class Runtime:
                     self.active_questions.discard(q)
             if not global_closing and len(self.active_questions)<self.question_window:
                 if self.question_window==1:
-                    for q in self.order:
-                        if len(self.active_questions)>=self.question_window: break
-                        if q in self.active_questions: continue
-                        rr=self.rows.get(q)
-                        if not rr or self.done(rr): continue
-                        if solve_only_phase and rr['status'] == 'drafted': continue
-                        if any(self.rows[d]['status']!='verified' for d in self.specs[q]['deps']): continue
-                        self.active_questions.add(q)
+                    cands1 = [
+                        q for q in self.order
+                        if q not in self.active_questions
+                        and (rr := self.rows.get(q)) is not None and not self.done(rr)
+                        and not (solve_only_phase and rr['status'] == 'drafted')
+                        and not any(self.rows[d]['status'] != 'verified' for d in self.specs[q]['deps'])
+                    ]
+                    if cands1:
+                        order_idx1 = {q: i for i, q in enumerate(self.order)}
+                        best1 = min(cands1, key=lambda q: (
+                            -self._verify_yield_rank(self.rows[q]) if self.rows[q].get('role') == 'verify' else 0,
+                            order_idx1[q],
+                        ))
+                        self.active_questions.add(best1)
                 else:
                     order_idx={q:i for i,q in enumerate(self.order)}
                     gmap=(self.question_subblock if self.block_sessions and self.question_subblock
@@ -2593,6 +2985,7 @@ class Runtime:
                                 and not any(self.rows[d]['status']!='verified' for d in self.specs[q]['deps'])]
                     while len(self.active_questions)<self.question_window and candidates:
                         best=min(candidates, key=lambda q:(
+                            -self._verify_yield_rank(self.rows[q]) if self.rows[q].get('role') == 'verify' else 0,
                             active_by_group.get(gmap.get(q,''),0),
                             0 if (gmap.get(q,'') in warm_blocks and active_by_group.get(gmap.get(q,''),0)==0) else 1,
                             hmap.get(q,0),
@@ -2623,8 +3016,9 @@ class Runtime:
             book=policy.ledger(r)
             score=priority(spec,conf,self.fanout[q],max(.2,price+self.estimate.get(kind,0)))
             score*=(1+sum(x['gain'] for x in book['signals'])/6)/(1+book['switches'])
-            eligible.append((kind=='audit',q not in self.admitted,self.costs[q]<self.floor,
-                             r['role']=='verify',score+(now-queued)/10,-queued,q,kind,price,mib))
+            v_yield = self._verify_yield_rank(r) if r['role'] == 'verify' else 0
+            eligible.append((kind=='audit',kind=='tool',q not in self.admitted,self.costs[q]<self.floor,
+                             r['role']=='verify',v_yield,score+(now-queued)/10,-queued,q,kind,price,mib))
         if not eligible or self.cancelled(): return
         disk_low = self.reserve_mb and shutil.disk_usage(self.root).free < self.reserve_mb*1024**2
         unavailable=set()
@@ -2699,7 +3093,7 @@ class Runtime:
                     role_cost=rec_role.cost if rec_role is not None else self.costs[q]
                     near=(min(per,remaining)<2 or self.calls[q]+1>=self.cap or calls<=1 or
                           self.costs[q]>=self.cost_cap*.9 or remaining<=self.cost_budget*.1 or
-                          self.end-time.monotonic()<=self.budget*.1)
+                          self.end-time.monotonic()<=min(300.0, self.budget*.1))
                     if book['switches']>=2 or near or (role_cost>=allowance and not any(x['gain'] for x in book['signals'])):
                         r['closing']=True
                     self.calls[q]+=1; self.admitted.add(q)
@@ -2755,6 +3149,8 @@ class Runtime:
             event=self.accept(r,result)
         except SessionError as exc:
             if exc.code=='rate_limited': outcome='rate_limited';retry_after=exc.retry_after or 0
+            if exc.code in ('pi_error', 'rate_limited') and getattr(self, 'sessions', None) is not None:
+                self.sessions.refund_transient_step(q, r['role'], kind, float(r.get('charge') or 0.0), elapsed)
             self.failure(r,exc.code,retry_after)
         except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
             code=str(exc) if isinstance(exc,ValueError) else type(exc).__name__

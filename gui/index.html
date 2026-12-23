@@ -517,8 +517,9 @@ tbody tr:hover{background:rgba(56,189,248,.05)}
               <div class="hint">主扫空闲后自动重开非 L3 题（L2 失败自动保底不降级）</div>
             </div>
             <div class="field">
-              <label>子板块最大题数 <code>--block-max-questions</code></label>
-              <input id="cfg_block_max_questions" type="number" min="1" max="32" value="6" class="input-dark" />
+              <label>子板块静态切块上限 <code>--block-max-questions</code></label>
+              <input id="cfg_block_max_questions" type="number" min="0" max="32" value="0" class="input-dark" />
+              <div class="hint">0 = 自然整块入场 + 运行期动态拆分 + 共享 scratch/（推荐）</div>
             </div>
             <div class="field">
               <label>空闲进程回收（秒） <code>--idle-seconds</code></label>
@@ -1076,7 +1077,7 @@ function renderTopbar(){
   $("sbMode").textContent = pol.mode || (rt.metrics && rt.metrics.mode) || "rpc";
   $("sbSched").textContent = pol.resolved_schedule || pol.schedule_policy || "auto";
   $("sbVerify").textContent = pol.verify_mode || "directed";
-  $("sbBlock").textContent = pol.block_sessions === false ? "关闭" : (pol.block_sessions ? `开启(≤${pol.block_max_questions||6})` : "默认");
+  $("sbBlock").textContent = pol.block_sessions === false ? "关闭" : (pol.block_sessions ? (pol.block_max_questions > 0 ? `开启(≤${pol.block_max_questions})` : "自然整块+动态拆") : "默认");
   $("sbRun").textContent = (rt.run_id || "—").slice(0, 12);
   $("sbMat").textContent = (d.material_root || "—").split(/[\\/]/).filter(Boolean).pop() || "—";
   $("sbMat").title = d.material_root || "";
@@ -1582,7 +1583,7 @@ function resetCliForm(){
   $("cfg_block").value=""; $("cfg_questions").value=""; $("cfg_rerun").checked=false;
   $("cfg_session_mode").value="rpc"; $("cfg_schedule_policy").value="auto";
   $("cfg_verify_mode").value="directed"; $("cfg_block_sessions").checked=true; $("cfg_reopen_l2").checked=true;
-  $("cfg_block_max_questions").value="6"; $("cfg_reopen_limit").value="1";
+  $("cfg_block_max_questions").value="0"; $("cfg_reopen_limit").value="1";
   $("cfg_idle_seconds").value="600"; $("cfg_question_window").value="0";
   $("cfg_model_slots").value="0"; $("cfg_tool_slots").value="0"; $("cfg_disk_slots").value="0";
   $("cfg_session_slots").value="0"; $("cfg_verify_slots").value="0"; $("cfg_pi_max_live").value="0";
@@ -1598,7 +1599,7 @@ function applyPreset(kind){
   if(kind === "online_fast"){
     $("cfg_workers").value="10"; $("cfg_timeout").value="180";
     $("cfg_schedule_policy").value="pipelined"; $("cfg_verify_mode").value="tiered";
-    $("cfg_block_sessions").checked=true; $("cfg_reopen_l2").checked=false; $("cfg_block_max_questions").value="6";
+    $("cfg_block_sessions").checked=true; $("cfg_reopen_l2").checked=false; $("cfg_block_max_questions").value="0";
     $("cfg_reopen_limit").value="1"; $("cfg_compact_tokens").value="128000"; $("cfg_compact_turns").value="0";
     $("cfg_max_question_tokens").value="2500000"; $("cfg_reopen_budget_scale").value="0.65";
     toast("已套用：在线高速竞赛预设（10并发甜蜜点 · 分层验证 tiered · 128k保缓存）");

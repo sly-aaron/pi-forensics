@@ -12,6 +12,7 @@ description: 逆向与协议还原链。适用于 apk/jar/exe/dll/so/dex；从�
 
 ## 主路径
 
+0. **首轮静态 Fast-Path（必走）**：先查 `scratch/shared_facts.json` 与 `scratch/rev_*.json` 是否已有同样本静态分析缓存；若无，用一次 `run_python` 合并完成 PE/ELF/APK 结构识别（`pefile` 节区/熵值/导入导出/PDB + UTF-8/UTF-16LE 字符串正则提取 URL/IP/端口/互斥体/加解密常量 + UPX/PyInstaller/.NET 壳特征判定），全量摘要落盘 `scratch/rev_<样本名>.json` 并把关键路径/常量/脱壳目录写入 `scratch/shared_facts.json`，供同样本后续题直接复用。
 1. **包结构**：apk 用 `unzip` 看 `AndroidManifest.xml`、`classes.dex`、`lib/`；exe/dll 看导入表/节区。
    → 产出：组件与 native 库清单。
 2. **入口定位**：MainActivity / Application / `main` / `DllMain`。

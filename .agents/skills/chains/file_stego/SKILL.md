@@ -12,6 +12,7 @@ description: 隐写与容器链。适用于图片/音频/文档/压缩包/无扩
 
 ## 主路径
 
+0. **加密链 & 容器共享 Fast-Path（必走）**：先查 `scratch/shared_facts.json` 与 `scratch/unpacked/` 是否已有同板块前题解出的口令、挂载点或解压产物；一旦找到密码线索（如 `密码.txt`/二维码/LSB/备注）或成功解开加密压缩包/Office/VeraCrypt 容器（`pyzipper`/`msoffcrypto`/`7z`/`tools/vc_mount.py`），务必立刻将解压产物存到 `scratch/unpacked/<名称>/` 并把口令与路径合并写入 `scratch/shared_facts.json`，供同板块后续依赖题直接读取免重复破链。
 1. **真实类型**：`file` + 魔数比对，不信扩展名。
    → 产出：真实类型。
 2. **递归拆包**：`binwalk -e`，记录嵌套层数与每层哈希。

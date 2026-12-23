@@ -264,14 +264,27 @@ def _parse_dsml_action(text: str) -> dict | None:
     """
     raw = text or ''
     # Handle malformed mixed DSML+JSON like:
-    # <｜｜DSML｜｜ invoke name="tool":"lc_list","args":{...}}
+    # 1) <｜｜DSML｜｜ invoke name="tool":"lc_list","args":{...}}
+    # 2) <｜｜DSML｜｜ invoke name="run_python","args":{"code":"...","timeout":90}}
     mixed = re.search(r'name="tool"\s*:\s*', raw)
     if mixed and 'DSML' in raw:
         tail = '{' + raw[mixed.start() + 5:]
+        tail = re.sub(r'</[｜|]+DSML[\s\S]*$', '', tail).strip()
         try:
             parsed = _load_json_tolerant(tail)
             if isinstance(parsed, dict) and isinstance(parsed.get('tool'), str):
                 return _object(json.dumps(parsed, ensure_ascii=False, allow_nan=False))
+        except (ValueError, SessionError):
+            pass
+
+    mixed2 = re.search(r'invoke\s+name="([^"]+)"\s*,\s*"args"\s*:\s*', raw)
+    if mixed2 and 'DSML' in raw:
+        tname = mixed2.group(1).strip()
+        tail = re.sub(r'</[｜|]+DSML[\s\S]*$', '', raw[mixed2.end():]).strip()
+        try:
+            parsed_args = _load_json_tolerant(tail)
+            if isinstance(parsed_args, dict) and tname:
+                return _object(json.dumps({'tool': tname, 'args': parsed_args}, ensure_ascii=False, allow_nan=False))
         except (ValueError, SessionError):
             pass
 
@@ -332,9 +345,26 @@ def _normalize_action(obj):
     if not isinstance(obj.get('tool'), str):
         return obj
     args = obj.get('args')
+    if obj['tool'] == 'batch' and isinstance(args, dict):
+        items = args.get('batch') or args.get('calls') or args.get('tools') or args.get('items')
+        if isinstance(items, list):
+            return _normalize_action({'batch': items})
+    if obj['tool'] in ('tool', 'tool_call', 'function', 'call') and isinstance(args, dict):
+        inner_tool = args.get('tool') or args.get('name') or args.get('function')
+        if isinstance(inner_tool, str) and inner_tool.strip():
+            inner_args = args.get('args') if isinstance(args.get('args'), dict) else args.get('arguments')
+            if not isinstance(inner_args, dict):
+                inner_args = {k: v for k, v in args.items() if k not in ('tool', 'name', 'function', 'args', 'arguments')}
+            obj = {'tool': inner_tool.strip(), 'args': inner_args}
+            args = inner_args
     if args is None and len(obj) > 1:
         # Model placed tool arguments at top level alongside "tool"
         args = {k: v for k, v in obj.items() if k != 'tool'}
+        obj = {'tool': obj['tool'], 'args': args}
+    elif isinstance(args, dict) and not args and len(obj) > 2:
+        # Model emitted {"tool": "run_python", "args": {}, "code": "..."}
+        extra_top = {k: v for k, v in obj.items() if k not in ('tool', 'args')}
+        args = dict(extra_top)
         obj = {'tool': obj['tool'], 'args': args}
     if isinstance(args, str) and args.lstrip().startswith('{'):
         try:
@@ -345,13 +375,26 @@ def _normalize_action(obj):
         except ValueError:
             pass
     if isinstance(args, dict):
-        if len(args) == 1 and isinstance(args.get('args'), dict):
-            args = args['args']
+        # Recursively unwrap nested {"args": {...}} or {"tool": "...", "args": {...}} inside args
+        for _ in range(3):
+            if not isinstance(args.get('args'), dict):
+                break
+            inner = dict(args['args'])
+            outer_rest = {k: v for k, v in args.items() if k not in ('args', 'tool', 'name', 'function')}
+            for k, v in outer_rest.items():
+                inner.setdefault(k, v)
+            inner_tool = args.get('tool') or args.get('name')
+            if isinstance(inner_tool, str) and inner_tool.strip() and obj.get('tool') in ('tool', 'tool_call', 'function', 'call'):
+                obj = dict(obj, tool=inner_tool.strip())
+            args = inner
             obj = dict(obj, args=args)
         args = dict(args)
+        if args.get('tool') == obj.get('tool'):
+            args.pop('tool', None)
         tool_name = obj.get('tool')
         if tool_name in ('run_python', 'run_command', 'run_adapter'):
-            for extra in ('description', 'reason', 'comment', 'note', 'purpose', 'explanation', 'title', 'thought'):
+            for extra in ('description', 'reason', 'comment', 'note', 'purpose', 'explanation', 'title', 'thought',
+                          'cwd', 'workdir', 'working_dir', 'encoding', 'output', 'name', 'label', 'step', 'id', 'lang', 'language'):
                 args.pop(extra, None)
             if 'timeout' not in args:
                 for talias in ('timeout_s', 'timeout_sec', 'timeout_seconds'):
@@ -363,19 +406,44 @@ def _normalize_action(obj):
                 args['timeout'] = int(tval)
             elif isinstance(tval, str) and tval.strip().isdigit():
                 args['timeout'] = int(tval.strip())
+        if tool_name in ('run_python', 'run_command'):
+            if 'file' in args and 'files' not in args:
+                fv = args.pop('file')
+                if isinstance(fv, str) and fv.strip():
+                    args['files'] = [fv.strip()]
+                elif isinstance(fv, list):
+                    args['files'] = fv
+            if 'lc_file' in args and 'lc_files' not in args:
+                lfv = args.pop('lc_file')
+                if isinstance(lfv, dict):
+                    args['lc_files'] = [lfv]
+                elif isinstance(lfv, list):
+                    args['lc_files'] = lfv
         if tool_name == 'run_python':
+            if isinstance(args.get('code'), list) and all(isinstance(x, str) for x in args['code']):
+                args['code'] = '\n'.join(args['code'])
             if not (isinstance(args.get('code'), str) and args['code'].strip()):
-                for alias in ('python_code', 'script', 'python', 'source', 'src', 'py', 'body', 'cmd'):
-                    if isinstance(args.get(alias), str) and args[alias].strip():
-                        args['code'] = args.pop(alias)
+                for alias in ('python_code', 'python_script', 'code_str', 'script', 'python', 'source', 'src', 'py', 'body', 'content', 'program', 'snippet', 'cmd', 'command', 'text'):
+                    val = args.get(alias)
+                    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+                        val = '\n'.join(val)
+                    if isinstance(val, str) and val.strip():
+                        args.pop(alias, None)
+                        args['code'] = val
                         break
             if isinstance(args.get('files'), str) and args['files'].strip():
                 args['files'] = [args['files'].strip()]
         elif tool_name == 'run_command':
+            if isinstance(args.get('command'), list) and all(isinstance(x, str) for x in args['command']):
+                args['command'] = '\n'.join(args['command'])
             if not (isinstance(args.get('command'), str) and args['command'].strip()):
-                for alias in ('cmd', 'shell', 'bash', 'sh', 'script', 'code'):
-                    if isinstance(args.get(alias), str) and args[alias].strip():
-                        args['command'] = args.pop(alias)
+                for alias in ('cmd', 'shell', 'bash', 'sh', 'script', 'code', 'content', 'text'):
+                    val = args.get(alias)
+                    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+                        val = '\n'.join(val)
+                    if isinstance(val, str) and val.strip():
+                        args.pop(alias, None)
+                        args['command'] = val
                         break
             if isinstance(args.get('files'), str) and args['files'].strip():
                 args['files'] = [args['files'].strip()]
@@ -423,6 +491,15 @@ def _rpc_action_object(text: str) -> dict:
                 return _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False)))
         except ValueError:
             pass
+        if '</' in stripped and 'DSML' in stripped:
+            no_dsml_tail = re.sub(r'</[｜|]+DSML[\s\S]*$', '', stripped).strip()
+            if no_dsml_tail and no_dsml_tail != stripped:
+                try:
+                    parsed = _load_json_tolerant(no_dsml_tail)
+                    if isinstance(parsed, dict):
+                        return _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False)))
+                except ValueError:
+                    pass
         dsml = _parse_dsml_action(stripped)
         if dsml is not None:
             return _normalize_action(dsml)

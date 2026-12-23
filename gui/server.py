@@ -2234,7 +2234,7 @@ def start_runtime(task: Path, body: dict, previous: dict) -> dict:
     if "reopen_l2" in body and body.get("reopen_l2") is not None:
         cmd.append("--reopen-l2" if bool(body["reopen_l2"]) else "--no-reopen-l2")
     int_flags = {
-        "block_max_questions": ("--block-max-questions", 1, 32),
+        "block_max_questions": ("--block-max-questions", 0, 32),
         "reopen_limit": ("--reopen-limit", 0, 10),
         "question_window": ("--question-window", 0, 64),
         "model_slots": ("--model-slots", 0, 64),
