@@ -205,11 +205,11 @@ def _has_tool_call(message):
 
 
 _DSML_INVOKE = re.compile(
-    r'<[｜|]+DSML[｜|]+\s*invoke\s+name="([^"]+)"[^>]*>(.*?)(?:</[｜|]+DSML[｜|]+\s*invoke\s*>|</[｜|]+DSML[｜|]+\s*(?:function_)?calls\s*>|$)',
+    r'<[｜|]+DSML[｜|]+\s*invoke\s+[^>]*?name=["\']([^"\']+)["\'][^>]*>(.*?)(?:</[｜|]+DSML[｜|]+\s*invoke\s*>|</[｜|]+DSML[｜|]+\s*(?:function_)?calls\s*>|$)',
     re.S,
 )
 _DSML_PARAM = re.compile(
-    r'<[｜|]+DSML[｜|]+\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>(.*?)</[｜|]+DSML[｜|]+\s*parameter\s*>',
+    r'<[｜|]+DSML[｜|]+\s*parameter\s+([^>]+)>(.*?)(?:</[｜|]+DSML[｜|]+\s*parameter\s*>|(?=<[｜|]+DSML[｜|]+\s*(?:parameter|/invoke|/(?:function_)?calls))|$)',
     re.S,
 )
 
@@ -220,7 +220,7 @@ def _load_json_tolerant(raw_val: str):
     if not text:
         raise ValueError('empty')
     candidates = [text]
-    fixed_esc = re.sub(r'\\(["\\/bfnrtu])|\\', lambda m: m.group(0) if m.group(1) else r'\\\\', text)
+    fixed_esc = re.sub(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\', lambda m: m.group(0) if len(m.group(0)) > 1 else r'\\\\', text)
     if fixed_esc != text:
         candidates.append(fixed_esc)
     for cand in candidates:
@@ -306,16 +306,39 @@ def _parse_dsml_action(text: str) -> dict | None:
         return None
     params = {}
     for pm in _DSML_PARAM.finditer(body):
-        pname, is_str, raw_val = pm.group(1).strip(), pm.group(2), pm.group(3)
+        attrs_raw, raw_val = pm.group(1), pm.group(2)
+        m_name = re.search(r'name=["\']([^"\']+)["\']', attrs_raw)
+        if not m_name:
+            continue
+        pname = m_name.group(1).strip()
+        m_str = re.search(r'string=["\'](true|false)["\']', attrs_raw)
+        is_str = m_str.group(1) if m_str else None
         if is_str == 'false' or (pname == 'args' and raw_val.lstrip().startswith('{')):
             try:
                 params[pname] = _load_json_tolerant(raw_val)
             except ValueError:
-                if is_str == 'false':
+                if is_str == 'false' and pname != 'args':
                     return None
                 params[pname] = raw_val
         else:
             params[pname] = raw_val
+    # Fallback when DeepSeek emits <invoke name="run_python"> with direct JSON or raw code
+    # instead of nested <parameter> tags (root cause of empty args={} slips).
+    if not params and body.strip():
+        cleaned_body = re.sub(r'</?[｜|]+DSML[｜|]+[^>]*>', '', body).strip()
+        if cleaned_body.startswith('{'):
+            try:
+                parsed_body = _load_json_tolerant(cleaned_body)
+                if isinstance(parsed_body, dict):
+                    params = parsed_body
+            except ValueError:
+                pass
+        if not params and tool_name == 'run_python' and cleaned_body:
+            fence = re.search(r'```(?:python|py)?\s*\n(.*?)```', cleaned_body, re.S | re.I)
+            params = {'code': (fence.group(1) if fence else cleaned_body).strip()}
+        elif not params and tool_name == 'run_command' and cleaned_body:
+            fence = re.search(r'```(?:bash|sh|shell|powershell|cmd)?\s*\n(.*?)```', cleaned_body, re.S | re.I)
+            params = {'command': (fence.group(1) if fence else cleaned_body).strip()}
     if not tool_name or tool_name in ('tool_use', 'function', 'call'):
         if isinstance(params.get('args'), dict):
             if 'code' in params['args']:
@@ -463,11 +486,28 @@ def _normalize_action(obj):
     return obj
 
 
+def _rescue_fenced_code_into_empty_args(obj: dict, raw_text: str) -> dict:
+    """If model emitted {"tool":"run_python","args":{}} alongside a fenced code block, recover it."""
+    if not isinstance(obj, dict):
+        return obj
+    tool = obj.get('tool')
+    args = obj.get('args') if isinstance(obj.get('args'), dict) else {}
+    if tool == 'run_python' and not str(args.get('code') or '').strip():
+        m = re.search(r'```(?:python|py)\s*\n(.*?)```', raw_text or '', re.S | re.I)
+        if m and m.group(1).strip():
+            return dict(obj, args=dict(args, code=m.group(1).strip()))
+    elif tool == 'run_command' and not str(args.get('command') or '').strip():
+        m = re.search(r'```(?:bash|sh|shell|cmd|powershell)\s*\n(.*?)```', raw_text or '', re.S | re.I)
+        if m and m.group(1).strip():
+            return dict(obj, args=dict(args, command=m.group(1).strip()))
+    return obj
+
+
 def _rpc_action_object(text: str) -> dict:
     """Parse one JSON action object; tolerate leaked </think> prefix, a single
     markdown code fence, strict=False literal newlines, or DSML tool call."""
     try:
-        return _normalize_action(_object(text))
+        return _rescue_fenced_code_into_empty_args(_normalize_action(_object(text)), text)
     except SessionError:
         stripped = (text or '').strip()
         if '</think>' in stripped:
@@ -475,7 +515,7 @@ def _rpc_action_object(text: str) -> dict:
             if after_think:
                 stripped = after_think
                 try:
-                    return _normalize_action(_object(stripped))
+                    return _rescue_fenced_code_into_empty_args(_normalize_action(_object(stripped)), stripped)
                 except SessionError:
                     pass
         if stripped.startswith('```') and stripped.endswith('```'):
@@ -483,18 +523,24 @@ def _rpc_action_object(text: str) -> dict:
             if len(lines) >= 3 and lines[0].startswith('```') and lines[-1].strip() == '```':
                 inner = '\n'.join(lines[1:-1]).strip()
                 try:
-                    return _normalize_action(_object(inner))
+                    return _rescue_fenced_code_into_empty_args(_normalize_action(_object(inner)), stripped)
                 except SessionError:
                     try:
                         parsed = _load_json_tolerant(inner)
                         if isinstance(parsed, dict):
-                            return _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False)))
+                            return _rescue_fenced_code_into_empty_args(
+                                _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False))),
+                                stripped,
+                            )
                     except ValueError:
                         pass
         try:
             parsed = _load_json_tolerant(stripped)
             if isinstance(parsed, dict):
-                return _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False)))
+                return _rescue_fenced_code_into_empty_args(
+                    _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False))),
+                    stripped,
+                )
         except ValueError:
             pass
         if '</' in stripped and 'DSML' in stripped:
@@ -503,12 +549,29 @@ def _rpc_action_object(text: str) -> dict:
                 try:
                     parsed = _load_json_tolerant(no_dsml_tail)
                     if isinstance(parsed, dict):
-                        return _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False)))
+                        return _rescue_fenced_code_into_empty_args(
+                            _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False))),
+                            stripped,
+                        )
                 except ValueError:
                     pass
         dsml = _parse_dsml_action(stripped)
         if dsml is not None:
-            return _normalize_action(dsml)
+            return _rescue_fenced_code_into_empty_args(_normalize_action(dsml), stripped)
+        # Handle {"tool":"run_python","args":{}} followed by a fenced ```python ... ``` block
+        m_fence = re.search(r'```(?:python|py|bash|sh|shell|cmd|powershell)\s*\n(.*?)```', stripped, re.S | re.I)
+        if m_fence:
+            lead = (stripped[:m_fence.start()] + stripped[m_fence.end():]).strip()
+            if lead.startswith('{'):
+                try:
+                    parsed = _load_json_tolerant(lead)
+                    if isinstance(parsed, dict):
+                        return _rescue_fenced_code_into_empty_args(
+                            _normalize_action(_object(json.dumps(parsed, ensure_ascii=False, allow_nan=False))),
+                            stripped,
+                        )
+                except (ValueError, SessionError):
+                    pass
         raise
 
 
@@ -933,6 +996,8 @@ class PiRpcSession:
                     raise SessionError('pi_error', f'rpc process exited ({code})')
                 try:
                     text = payload.decode('utf-8')
+                    if not text.strip():
+                        continue
                     rec = _object(text)
                 except (UnicodeError, SessionError):
                     detail = payload.decode('utf-8', 'replace')

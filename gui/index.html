@@ -496,6 +496,14 @@ tbody tr:hover{background:rgba(56,189,248,.05)}
               </select>
             </div>
             <div class="field">
+              <label>模型运行形态 <code>--model-mode</code></label>
+              <select id="cfg_model_mode" class="select-dark">
+                <option value="auto" selected>auto（按配置自动识别在线/离线）</option>
+                <option value="online">online（在线高并发 + 1M 窗口）</option>
+                <option value="local">local（离线本地模型 + 动态窗口）</option>
+              </select>
+            </div>
+            <div class="field">
               <label>双模式自适应调度 <code>--schedule-policy</code></label>
               <select id="cfg_schedule_policy" class="select-dark">
                 <option value="auto" selected>auto（离线先全解 / 在线流水线）</option>
@@ -1136,7 +1144,7 @@ function renderOverview(){
     <div class="kpi-card">
       <div class="kpi-label"><span>轻验证 L2</span><span class="tier tier-L2">L2</span></div>
       <div class="kpi-val" style="color:var(--l2)">${ov.verified_light} <span style="font-size:13px;font-weight:500">合计 ${combRate}%</span></div>
-      <div class="kpi-sub"><span>空闲回炉冲刺 L3 · 保底不降级</span></div>
+      <div class="kpi-sub"><span>快通 ${ov.tiered_fast_l2||0}</span><span>轻复核 ${ov.tiered_targeted_verify||0}</span><span>直出 ${ov.zero_model_direct||0}</span></div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label"><span>Token 与费用</span><span class="mono" style="color:var(--cyan)">${fmtRmb(ov.est_rmb)}</span></div>
@@ -1146,7 +1154,7 @@ function renderOverview(){
     <div class="kpi-card">
       <div class="kpi-label"><span>上下文折叠 / 回炉</span><span class="mono">429: ${ov.rate_limited}</span></div>
       <div class="kpi-val" style="color:var(--indigo)">${ov.compactions} <span style="font-size:13px;color:var(--text-2)">/ ${ov.reopens} 回炉</span></div>
-      <div class="kpi-sub"><span>调用 ${ov.model_calls}</span><span>工具 ${ov.tool_calls}</span><span>P50 ${ov.model_p50_s ? Number(ov.model_p50_s).toFixed(2)+'s' : '—'}</span></div>
+      <div class="kpi-sub"><span>调用 ${ov.model_calls}</span><span>工具 ${ov.tool_calls}</span><span>转向 ${ov.pivot_nudges||0}</span><span>验密 ${ov.password_verify_nudges||0}</span><span>P50 ${ov.model_p50_s ? Number(ov.model_p50_s).toFixed(2)+'s' : '—'}</span></div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label"><span>解题耗时与阶段</span><span class="mono">首答 ${fmtDur(stg.first_candidate_s)}</span></div>
@@ -1480,7 +1488,7 @@ function setReceiptRole(r){ STATE.receiptRole = r; if(STATE.qDetail) renderQuest
 /* ========== VIEW 3: CLI PARITY CONSOLE ========== */
 const CLI_INPUT_IDS = [
   "cfg_mode","cfg_workers","cfg_timeout","cfg_retries","cfg_provider","cfg_model",
-  "cfg_block","cfg_questions","cfg_rerun","cfg_session_mode","cfg_schedule_policy",
+  "cfg_block","cfg_questions","cfg_rerun","cfg_session_mode","cfg_model_mode","cfg_schedule_policy",
   "cfg_verify_mode","cfg_reopen_limit","cfg_block_max_questions","cfg_idle_seconds",
   "cfg_block_sessions","cfg_reopen_l2","cfg_question_window","cfg_model_slots","cfg_tool_slots",
   "cfg_disk_slots","cfg_session_slots","cfg_verify_slots","cfg_pi_max_live",
@@ -1498,6 +1506,7 @@ function collectCliPayload(){
     timeout: num("cfg_timeout") || 180,
     retries: num("cfg_retries"),
     session_mode: str("cfg_session_mode") || "rpc",
+    model_mode: str("cfg_model_mode") || "auto",
     schedule_policy: str("cfg_schedule_policy") || "auto",
     verify_mode: str("cfg_verify_mode") || "directed",
     block_sessions: $("cfg_block_sessions").checked,
@@ -1539,6 +1548,7 @@ function buildCliCommandPreview(){
     `--workers ${b.workers}`,
     `--timeout ${b.timeout}`,
     `--session-mode ${b.session_mode}`,
+    `--model-mode ${b.model_mode}`,
     `--schedule-policy ${b.schedule_policy}`,
     `--verify-mode ${b.verify_mode}`,
     b.block_sessions ? "--block-sessions" : "--no-block-sessions",
@@ -1586,7 +1596,7 @@ function resetCliForm(){
   $("cfg_mode").value="all"; $("cfg_workers").value="10"; $("cfg_timeout").value="180";
   $("cfg_retries").value="2"; $("cfg_provider").value=""; $("cfg_model").value="";
   $("cfg_block").value=""; $("cfg_questions").value=""; $("cfg_rerun").checked=false;
-  $("cfg_session_mode").value="rpc"; $("cfg_schedule_policy").value="auto";
+  $("cfg_session_mode").value="rpc"; $("cfg_model_mode").value="auto"; $("cfg_schedule_policy").value="auto";
   $("cfg_verify_mode").value="directed"; $("cfg_block_sessions").checked=true; $("cfg_reopen_l2").checked=true;
   $("cfg_block_max_questions").value="0"; $("cfg_reopen_limit").value="1";
   $("cfg_idle_seconds").value="600"; $("cfg_question_window").value="0";
@@ -1603,6 +1613,7 @@ function applyPreset(kind){
   resetCliForm();
   if(kind === "online_fast"){
     $("cfg_workers").value="10"; $("cfg_timeout").value="180";
+    $("cfg_model_mode").value="online";
     $("cfg_schedule_policy").value="pipelined"; $("cfg_verify_mode").value="tiered";
     $("cfg_block_sessions").checked=true; $("cfg_reopen_l2").checked=false; $("cfg_block_max_questions").value="0";
     $("cfg_reopen_limit").value="1"; $("cfg_compact_tokens").value="128000"; $("cfg_compact_turns").value="0";
@@ -1610,6 +1621,7 @@ function applyPreset(kind){
     toast("已套用：在线高速竞赛预设（10并发甜蜜点 · 分层验证 tiered · 128k保缓存）");
   } else if(kind === "local_solve_first"){
     $("cfg_workers").value="2"; $("cfg_model_slots").value="2"; $("cfg_timeout").value="300";
+    $("cfg_model_mode").value="local";
     $("cfg_schedule_policy").value="solve_first"; $("cfg_verify_mode").value="directed";
     $("cfg_block_sessions").checked=true; $("cfg_reopen_limit").value="1";
     toast("已套用：离线本地模型预设（solve_first 先全卷扫完再盲验）");
@@ -1748,7 +1760,14 @@ $("btnCopyMd").onclick = () => { if(STATE.summary) copyText(STATE.summary.markdo
 $("btnFinalize").onclick = async () => {
   try{
     const res = await postAction("finalize");
-    toast(res.error || "Finalize 已触发");
+    if(res.error){
+      toast(res.error, "err");
+    } else if(res.submitted !== undefined){
+      toast(`归档完成：已写入 final-answers (${res.submitted}/${res.total}) 与 writeup.md`);
+      await loadSummary();
+    } else {
+      toast("Finalize 已触发");
+    }
   }catch(e){ toast(e.message, "err"); }
 };
 

@@ -46,6 +46,7 @@ def sql_info(path: Path, n: int) -> dict:
     years = sorted(set(re.findall(r"\b(20\d{2})[-/年]", text)))
     return {"tables": tables[:80], "insert_statements": len(inserts),
             "insert_tables": sorted(set(inserts))[:80], "years_seen": years[:20],
+            "latest_year": years[-1] if years else None,
             "head": " ".join(text[:300].split())}
 
 
@@ -54,11 +55,15 @@ def gz_info(path: Path, n: int) -> dict:
         with gzip.open(path, "rb") as f:
             raw = f.read(n)
         text = raw.decode("utf-8", errors="replace")
+        years = sorted(set(re.findall(r"\b(20\d{2})[-/年]", text)))
         return {"decompressed_bytes": len(raw),
+                "is_empty_gz": len(raw) == 0,
                 "tables": sorted(set(re.findall(r"CREATE\s+TABLE\s+`?([A-Za-z0-9_]+)`?", text, re.I)))[:80],
+                "years_seen": years[:20],
+                "latest_year": years[-1] if years else None,
                 "head": " ".join(text[:300].split())}
     except Exception as e:
-        return {"error": f"{type(e).__name__}: {e}", "note": "可能是空 gzip/损坏"}
+        return {"error": f"{type(e).__name__}: {e}", "is_empty_gz": True, "note": "可能是空 gzip/损坏"}
 
 
 def main() -> int:
@@ -79,6 +84,7 @@ def main() -> int:
         name = p.name.lower()
         suffix = p.suffix.lower()
         if not (name.startswith("ibdata") or name.startswith("mysql-bin")
+                or name.startswith("binlog.") or ".binlog" in name
                 or suffix in SQL_EXT or suffix in BIN_EXT or suffix in SQLITE_EXT
                 or name.endswith(".sql.gz")):
             continue
@@ -94,9 +100,9 @@ def main() -> int:
         elif suffix in SQL_EXT:
             item["type"] = "sql_dump"
             item.update(sql_info(p, args.max_bytes))
-        elif name.startswith("mysql-bin") or ".binlog" in name:
+        elif name.startswith("mysql-bin") or name.startswith("binlog.") or ".binlog" in name:
             item["type"] = "binlog"
-            item["hint"] = "用 mysqlbinlog --no-defaults 解析；注意 binlog 可能覆盖旧库"
+            item["hint"] = "用 mysql_ibd_reader.py binlog 或 mysqlbinlog --no-defaults 解析；注意 binlog 可能覆盖旧库"
         elif name.startswith("ibdata"):
             item["type"] = "ibdata"
         elif suffix in BIN_EXT:
@@ -105,9 +111,15 @@ def main() -> int:
             item["type"] = "sqlite"
             try:
                 import sqlite3
-                conn = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=5)
-                tabs = [r[0] for r in conn.execute(
-                    "select name from sqlite_master where type='table' limit 80")]
+                uri = p.resolve().as_uri()
+                try:
+                    conn = sqlite3.connect(uri + "?mode=ro", uri=True, timeout=5)
+                    tabs = [r[0] for r in conn.execute(
+                        "select name from sqlite_master where type='table' limit 80")]
+                except sqlite3.OperationalError:
+                    conn = sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True, timeout=5)
+                    tabs = [r[0] for r in conn.execute(
+                        "select name from sqlite_master where type='table' limit 80")]
                 item["tables"] = tabs
                 conn.close()
             except Exception as e:

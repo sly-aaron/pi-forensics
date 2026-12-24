@@ -470,10 +470,11 @@ def block_for_qid(task: Path, qid: str) -> dict | None:
 
 def finalize_blockers(task: Path) -> dict[str, int]:
     rt = runtime_status(task)
+    allowed = ("已验证", "轻验证", "用户确认不需验证") if rt is not None else ("已验证", "用户确认不需验证")
     counts: dict[str, int] = {}
     for q in qids(task):
         status = answer_status(task, q, rt)[0].get("status", "未作答")
-        if status not in ("已验证", "用户确认不需验证"):
+        if status not in allowed:
             counts[status] = counts.get(status, 0) + 1
     return counts
 
@@ -1193,9 +1194,11 @@ def experts_payload(task: Path | None = None) -> dict:
             if p.is_file():
                 try:
                     doc = json.loads(p.read_text(encoding="utf-8"))
-                    if fn == "expert-routing.json" and isinstance(doc.get("questions"), dict):
-                        for q, rinfo in doc["questions"].items():
-                            routing_map[str(q).upper()] = rinfo
+                    if fn == "expert-routing.json" and isinstance(doc, dict):
+                        qmap = doc.get("questions") if isinstance(doc.get("questions"), dict) else doc
+                        for q, rinfo in qmap.items():
+                            if isinstance(rinfo, dict):
+                                routing_map[str(q).upper()] = rinfo
                 except Exception:
                     pass
 
@@ -1908,8 +1911,14 @@ def state_payload(task: Path) -> dict:
         "harvest_active": harvest_active,
         "tiered_fast_l2": int(m.get("tiered_fast_l2") or 0),
         "tiered_light_verify": int(m.get("tiered_light_verify") or 0),
+        "tiered_targeted_verify": int(m.get("tiered_targeted_verify") or 0),
         "freeze_reused_audits": int(m.get("freeze_reused_audits") or 0),
         "freeze_replayed": int(m.get("freeze_replayed") or 0),
+        "pivot_nudges": int(m.get("pivot_nudges") or 0),
+        "password_verify_nudges": int(m.get("password_verify_nudges") or 0),
+        "zero_model_direct": int(m.get("zero_model_direct") or 0),
+        "decoy_flag_nudges": int(m.get("decoy_flag_nudges") or 0),
+        "format_gate_nudges": int(m.get("format_gate_nudges") or 0),
     }
     leader_logs = sorted((task / "logs").glob("leader-*.jsonl"), key=lambda x: x.stat().st_mtime) if (task / "logs").exists() else []
     return {
@@ -2408,6 +2417,7 @@ def start_runtime(task: Path, body: dict, previous: dict) -> dict:
     # Full CLI parity: append optional runtime flags only when explicitly supplied
     choice_flags = {
         "session_mode": ("--session-mode", ("legacy", "rpc", "rpc-tools")),
+        "model_mode": ("--model-mode", ("auto", "online", "local")),
         "schedule_policy": ("--schedule-policy", ("auto", "pipelined", "solve_first")),
         "verify_mode": ("--verify-mode", ("directed", "blind", "tiered")),
     }
@@ -2643,10 +2653,39 @@ def task_action(task: Path, body: dict) -> dict:
             raise ValueError((proc.stderr or proc.stdout or "批量提交失败")[-1600:])
         return {"ok": True, "output": proc.stdout.strip()}
     if action == "finalize":
+        rt = runtime_status(task)
+        allow_unverified = bool(body.get("allow_unverified"))
         blocked = finalize_blockers(task)
-        if blocked:
+        if blocked and not allow_unverified:
             detail = ", ".join(f"{k}={v}" for k, v in sorted(blocked.items()))
-            return {"ok": False, "error": f"还有未验证题目（{detail}），不能 finalize；请先运行验证。"}
+            return {"ok": False, "error": f"还有未验证题目（{detail}），不能 finalize；请先运行验证或传 allow_unverified=true。"}
+        if rt is not None:
+            # Modern runtime task: finalize directly from authoritative runtime/status.json + summary_payload.
+            sp = summary_payload(task)
+            fa_dir = task / "final-answers"
+            fa_dir.mkdir(parents=True, exist_ok=True)
+            included = 0
+            total = 0
+            for row in sp.get("rows") or []:
+                total += 1
+                q = str(row.get("id") or "")
+                st_label = str(row.get("status") or "未作答")
+                ans = str(row.get("answer") or "").strip()
+                tier = str(row.get("level") or row.get("tier") or "L0")
+                ok = bool(ans) and (st_label in ("已验证", "轻验证", "用户确认不需验证") or allow_unverified)
+                if ok:
+                    included += 1
+                body_md = (
+                    f"---\nquestion: {q}\nanswer: {json.dumps(ans if ok else '', ensure_ascii=False)}\n"
+                    f"status_snapshot: {st_label}\nlevel: {tier}\n"
+                    f"included: {'yes' if ok else 'no'}\n---\n\n"
+                    + ("（由 runtime/status.json 归档派生）\n" if ok else f"未进入提交区：当前状态「{st_label}」。\n")
+                )
+                (fa_dir / f"{q}.md").write_text(body_md, encoding="utf-8")
+            writeup_path = task / "writeup.md"
+            writeup_path.write_text(str(sp.get("markdown") or ""), encoding="utf-8")
+            return {"ok": True, "mode": "runtime", "submitted": included, "total": total,
+                    "writeup": str(writeup_path)}
         proc = spawn([sys.executable, "-X", "utf8", "-I", str(CTL), "finalize", "--task", str(task)],
                     task, task / "logs" / f"gui-finalize-{now}.log")
         return {"ok": True, "pid": proc.pid}

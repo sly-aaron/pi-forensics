@@ -20,8 +20,11 @@ description: Windows 痕迹链。适用于 NTUSER.DAT/SOFTWARE/SYSTEM/UsrClass/�
 
 ## Windows 加密卷与残留配置
 
-- **BitLocker**：先跑 `tools/bitlocker_keys.py --root <目录> [--protectors <文件>]`，枚举恢复密钥并匹配目标卷 protector ID（先看 MountedDevices 对应盘符），忽略桌面旧诱饵密钥。
-- **VeraCrypt 容器/隐藏卷/改密复用**：图片载体先 `image_carrier.py`，容器优先用 `keychain_unlock.py vc-info`/`vc-extract`（无管理员直解 AES-XTS，支持 `--password-file`、`--hidden`、以及用旧头导出的 64B `--master-key-hex` 直接解开已改密的新容器！）或 `vc_mount.py`。
+- **BitLocker**：先跑 `tools/bitlocker_keys.py --root <目录> [--protectors <文件>]`，枚举恢复密钥并匹配目标卷 protector ID（先看 MountedDevices 对应盘符），严禁直接拿桌面旧诱饵密钥。
+- **VeraCrypt 容器/隐藏卷/两阶段破链**：
+  1. 图片载体先 `image_carrier.py`（EXIF/LSB/尾附加/二维码）+ `view_image` 找外层/隐藏卷口令；
+  2. 盘符挂载冲突或无管理员权限时，直接用 `keychain_unlock.py vc-extract --container <卷> --password-file <口令文件> --out scratch/vc_outer.raw` 导明文 RAW（改密后可用旧头 `--master-key-hex` 直解），立刻检查外层卷内文件与主机 Timeline/注册表/聊天线索找隐藏卷口令；
+  3. 取得隐藏卷口令后再跑 `vc-extract --hidden --out scratch/vc_hidden.raw`，把解密后 RAW 路径与口令合并写入 `scratch/shared_facts.json` 供同板块下游题直接复用！
 - **残余矿工/配置**：先跑 `tools/residual_scan.py`，关键字 xmrig/monero/stratum/wallet/config.json，兼查删除项与 AppData/Temp。
 
 ## 分支

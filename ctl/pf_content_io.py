@@ -14,6 +14,8 @@ except Exception:
     _ZoneInfo = None
 _RAPIDOCR_LOCK = threading.Lock()
 _RAPIDOCR_INST = None
+_VISION_STATE_LOCK = threading.Lock()
+_VISION_AUTH_FAILED: set[tuple[str, str, str]] = set()
 from pf_store import atomic, encode
 from pf_workbench import AnalysisWorkspace, WorkbenchError, _validate_plan
 import pf_script
@@ -227,7 +229,8 @@ class ContentIO:
                 mid=item.get('file');ip=item.get('path')
                 if not isinstance(mid,str) or mid not in allowed or mid not in self.bridge._sources:raise ValueError('lc_file not in authorized read scope')
                 if not self.bridge.is_image(mid):raise ValueError('lc_file requires image content')
-                if not isinstance(ip,str) or not ip.startswith('/'):raise ValueError('lc_file path must start with /')
+                if not isinstance(ip,str) or not ip.startswith('/') or '\\' in ip or '\x00' in ip or any(s in ('.','..') for s in ip.split('/') if s):
+                    raise ValueError('lc_file path must start with / and contain no traversal segments')
             if 'key' in args:
                 if 'key' not in (found.get('params') or {}):raise ValueError('adapter does not accept key')
                 if not isinstance(args['key'],str) or len(args['key'])>256:raise ValueError('invalid key')
@@ -1218,32 +1221,69 @@ class ContentIO:
         atomic(folder/'receipt.json',receipt)
         return receipt
 
-    def _resolve_vision_endpoint(self):
-        env_url=(os.environ.get('PF_VISION_BASE_URL') or '').strip()
+    @staticmethod
+    def _vision_fail_key(burl, model, api_key):
+        kh = hashlib.sha256(str(api_key or '').encode('utf-8')).hexdigest()[:12]
+        return (str(burl or '').rstrip('/'), str(model or ''), kh)
+
+    def _resolve_vision_endpoints(self):
+        env_url=(os.environ.get('PF_VISION_BASE_URL') or '').strip().rstrip('/')
         env_model=(os.environ.get('PF_VISION_MODEL') or '').strip()
         env_key=(os.environ.get('PF_VISION_API_KEY') or '').strip()
         if env_url and env_model:
-            return {'base_url': env_url.rstrip('/'), 'model': env_model, 'api_key': env_key, 'provider': 'env'}
+            if not env_url.lower().startswith(('http://','https://')):
+                return []
+            with _VISION_STATE_LOCK:
+                if self._vision_fail_key(env_url, env_model, env_key) in _VISION_AUTH_FAILED:
+                    return []
+            return [{'base_url': env_url, 'model': env_model, 'api_key': env_key, 'provider': 'env'}]
         cfg_env=(os.environ.get('PI_MODELS_JSON') or '').strip()
         cfg_path=Path(cfg_env) if cfg_env else (Path.home()/'.pi'/'agent'/'models.json')
         if not cfg_path.is_file():
-            return None
+            return []
         try:
             data=json.loads(cfg_path.read_text(encoding='utf-8-sig'))
         except Exception:
-            return None
+            return []
         providers=data.get('providers') if isinstance(data,dict) else None
         if not isinstance(providers,dict):
-            return None
+            return []
+        auth_map={}
+        auth_path=cfg_path.with_name('auth.json')
+        if auth_path.is_file():
+            try:
+                raw_auth=json.loads(auth_path.read_text(encoding='utf-8-sig'))
+                if isinstance(raw_auth,dict):
+                    auth_map={str(k).lower(): v for k, v in raw_auth.items()}
+            except Exception:
+                pass
         preferred_prov=str(getattr(self.runtime,'provider','') or '').strip().lower()
         preferred_model=str(getattr(self.runtime,'model','') or '').strip().lower()
+        mk=str(getattr(self.runtime,'model_key','') or '').strip()
+        if mk and (not preferred_prov or not preferred_model):
+            sep='/' if '/' in mk else (':' if ':' in mk else '')
+            if sep:
+                p_part, m_part = mk.split(sep, 1)
+                if not preferred_prov: preferred_prov=p_part.strip().lower()
+                if not preferred_model: preferred_model=m_part.strip().lower()
         candidates=[]
         for pname, pcfg in providers.items():
             if not isinstance(pcfg,dict):
                 continue
             burl=str(pcfg.get('baseUrl') or pcfg.get('base_url') or '').strip().rstrip('/')
             akey_raw=str(pcfg.get('apiKey') or pcfg.get('api_key') or '').strip()
-            akey=(os.environ.get(akey_raw,'').strip() or akey_raw) if re.fullmatch(r'[A-Z][A-Z0-9_]{2,64}', akey_raw) else akey_raw
+            if akey_raw and re.fullmatch(r'[A-Z][A-Z0-9_]{2,64}', akey_raw):
+                akey=os.environ.get(akey_raw,'').strip()
+            else:
+                akey=akey_raw
+            if not akey:
+                a_entry=auth_map.get(pname.lower())
+                if isinstance(a_entry,dict):
+                    akey=str(a_entry.get('key') or a_entry.get('access') or a_entry.get('apiKey') or a_entry.get('token') or '').strip()
+                elif isinstance(a_entry,str):
+                    akey=a_entry.strip()
+            if not akey:
+                akey=os.environ.get(re.sub(r'[^A-Za-z0-9]+', '_', pname).upper() + '_API_KEY', '').strip()
             if not burl or not burl.lower().startswith(('http://','https://')):
                 continue
             for m in (pcfg.get('models') or []):
@@ -1255,20 +1295,27 @@ class ContentIO:
                 mid=str(m.get('id') or '').strip()
                 if not mid:
                     continue
+                with _VISION_STATE_LOCK:
+                    if self._vision_fail_key(burl, mid, akey) in _VISION_AUTH_FAILED:
+                        continue
                 score=0
+                if akey:
+                    score+=4
                 if preferred_prov and pname.lower()==preferred_prov:
                     score+=2
                 if preferred_model and mid.lower()==preferred_model:
                     score+=1
                 candidates.append((score, pname, {'base_url': burl, 'model': mid, 'api_key': akey, 'provider': pname}))
-        if not candidates:
-            return None
         candidates.sort(key=lambda x: (-x[0], x[1]))
-        return candidates[0][2]
+        return [c[2] for c in candidates]
+
+    def _resolve_vision_endpoint(self):
+        eps = self._resolve_vision_endpoints()
+        return eps[0] if eps else None
 
     @staticmethod
     def _prepare_image_for_vision(raw_bytes):
-        mime='image/png'
+        mime='application/octet-stream'
         if raw_bytes[:3]==b'\xff\xd8\xff':
             mime='image/jpeg'
         elif raw_bytes[:8]==b'\x89PNG\r\n\x1a\n':
@@ -1325,8 +1372,14 @@ class ContentIO:
         if endpoint.get('api_key'):
             headers['Authorization']='Bearer '+endpoint['api_key']
         req=urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            body=json.loads(resp.read().decode('utf-8','replace'))
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                body=json.loads(resp.read().decode('utf-8','replace'))
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 403):
+                with _VISION_STATE_LOCK:
+                    _VISION_AUTH_FAILED.add(self._vision_fail_key(burl, endpoint.get('model'), endpoint.get('api_key')))
+            raise
         msg=((body.get('choices') or [{}])[0].get('message') or {})
         raw_content=msg.get('content')
         if isinstance(raw_content, list):
@@ -1344,13 +1397,27 @@ class ContentIO:
         global _RAPIDOCR_INST
         from rapidocr_onnxruntime import RapidOCR
         import numpy as np
-        from PIL import Image
+        from PIL import Image, ImageOps
         im=Image.open(io.BytesIO(img_bytes)).convert('RGB')
         with _RAPIDOCR_LOCK:
             if _RAPIDOCR_INST is None:
                 _RAPIDOCR_INST=RapidOCR()
             res, _=_RAPIDOCR_INST(np.array(im))
         lines=[item[1] for item in (res or []) if isinstance(item,(list,tuple)) and len(item)>=2 and str(item[1]).strip()]
+        if len(lines) < 3 and max(im.width, im.height) <= 2200:
+            try:
+                up = ImageOps.autocontrast(im.resize((im.width * 2, im.height * 2)))
+                with _RAPIDOCR_LOCK:
+                    res2, _ = _RAPIDOCR_INST(np.array(up))
+                seen = set(lines)
+                for item in (res2 or []):
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        t = str(item[1]).strip()
+                        if t and t not in seen:
+                            seen.add(t)
+                            lines.append(t)
+            except Exception:
+                pass
         return lines
 
     def _call_view_image(self,args,folder,receipt,qid):
@@ -1410,16 +1477,21 @@ class ContentIO:
                 raise ValueError(f'图片超过 {max_img_bytes//1048576} MiB 上限')
             img_sha=hashlib.sha256(raw_bytes).hexdigest()
             send_bytes, mime, dims=self._prepare_image_for_vision(raw_bytes)
-            endpoint=self._resolve_vision_endpoint()
+            endpoints=self._resolve_vision_endpoints()
+            endpoint=endpoints[0] if endpoints else None
             mode='vision'
             answer_text=''
             ocr_lines=[]
             vision_err=''
-            if endpoint is not None:
-                try:
-                    answer_text=self._call_vision_api(endpoint, send_bytes, mime, question)
-                except Exception as vexc:
-                    vision_err=f'{type(vexc).__name__}: {str(vexc)[:240]}'
+            if endpoints:
+                for cand_ep in endpoints[:2]:
+                    try:
+                        answer_text=self._call_vision_api(cand_ep, send_bytes, mime, question)
+                        endpoint=cand_ep
+                        vision_err=''
+                        break
+                    except Exception as vexc:
+                        vision_err=f'{type(vexc).__name__}: {str(vexc)[:240]}'
             else:
                 vision_err='no vision-capable endpoint configured'
             if not answer_text:
@@ -1479,6 +1551,7 @@ class ContentIO:
             scratch_dir=self.runtime.session_scratch_dir(qid,self.role) if (qid and hasattr(self.runtime,'session_scratch_dir')) else None
             allowed_srcs={self.bridge.raw_item(x).get('source') for x in allowed if x in self.bridge._sources}
             mounted_roots=self.bridge.mounted_roots_view(allowed_srcs) if hasattr(self.bridge,'mounted_roots_view') else {}
+            image_indexes=self.bridge.image_indexes_view(allowed_srcs) if hasattr(self.bridge,'image_indexes_view') else {}
             readonly_files=[]
             for x in sorted(allowed):
                 if x not in self.bridge._sources or self.bridge.is_image(x) or self.bridge.stageable(x):
@@ -1503,7 +1576,8 @@ class ContentIO:
                                    check=self.runtime.cancelled,lc_inputs=args.get('lc_files') or [],
                                    alias_flat=True,scratch_dir=scratch_dir,
                                    mounted_roots=mounted_roots,meta_dir=meta_dir,
-                                   readonly_files=readonly_files)
+                                   readonly_files=readonly_files,
+                                   image_indexes=image_indexes)
             if scratch_dir:
                 self._ensure_scratch_writable(scratch_dir)
             doc=dict(stdout=result['stdout'],stderr=result['stderr'],exit_code=result['exit_code'],
@@ -1517,6 +1591,8 @@ class ContentIO:
                 doc['scratch_after']=result.get('scratch_after') or []
             if mounted_roots:
                 doc['mounted_roots']=mounted_roots
+            if image_indexes:
+                doc['image_indexes']=image_indexes
             if readonly_files:
                 doc['readonly_files']=readonly_files
             if meta_dir is not None:
@@ -1548,14 +1624,14 @@ class ContentIO:
             if len(stderr_text)>500:
                 stderr_text='...'+stderr_text[-497:]
             stdout_text=result['stdout'] or ''
-            if len(stdout_text)>900:
-                stdout_text=stdout_text[:900]+'...'
+            if len(stdout_text)>1500:
+                stdout_text=stdout_text[:1500]+'...'
             summary_obj={'exit_code':result['exit_code'],'result':res_preview,
                          'stdout':stdout_text,'stderr':stderr_text,
                          'outputs':[{'path':o['path'],'size':o['size']} for o in result['outputs'][:8]],
                          'inputs_total':len(inputs),
                          'inputs':[x['staged'] for x in inputs[:10]]}
-            summary_str=json.dumps(summary_obj,ensure_ascii=False,separators=(',',':'),allow_nan=False)[:2400]
+            summary_str=json.dumps(summary_obj,ensure_ascii=False,separators=(',',':'),allow_nan=False)[:3000]
             receipt.update(status=status,media_id='exec:'+digest[:20],
                            content_source=','.join(sorted({str(x.get('source')) for x in prov_items if x.get('source')})),
                            source_sha256=digest,locator='exec',source_version=[x.get('id') for x in prov_items if x.get('id')],
@@ -1650,11 +1726,13 @@ class ContentIO:
             saved_mr=saved.get('mounted_roots') if isinstance(saved.get('mounted_roots'),dict) else None
             if saved_mr:
                 # Ensure Dokan read-only mounts are initialized before cross-run replay
-                # (otherwise lazy mounts are not yet mounted during prepare() resume).
-                for src_id in saved_mr:
-                    if src_id in getattr(self.bridge, '_sources', {}) and self.bridge._sources[src_id].get('kind') == 'image':
+                # (saved_mr keys are source names in _lc_sources, not content IDs).
+                lc_map = getattr(self.bridge, '_lc_sources', {}) or {}
+                for src_name in saved_mr:
+                    lc_obj = lc_map.get(src_name)
+                    if lc_obj is not None and hasattr(lc_obj, '_ensure_mounts'):
                         try:
-                            self.bridge._lc(src_id)._ensure_mounts()
+                            lc_obj._ensure_mounts()
                         except Exception:
                             pass
                 if hasattr(self.bridge,'mounted_roots_view'):
@@ -1680,12 +1758,20 @@ class ContentIO:
             meta_dir=getattr(self.runtime,'meta_dir',None)
             if meta_dir is None and isinstance(saved.get('meta_dir'),str) and Path(saved['meta_dir']).is_dir():
                 meta_dir=Path(saved['meta_dir'])
+            image_indexes=None
+            saved_idx=saved.get('image_indexes') if isinstance(saved.get('image_indexes'),dict) else None
+            if saved_idx:
+                if all(isinstance(v, str) and Path(v).is_file() for v in saved_idx.values()):
+                    image_indexes=saved_idx
+                elif hasattr(self.bridge,'image_indexes_view'):
+                    image_indexes=self.bridge.image_indexes_view(set(saved_idx.keys())) or None
             result=pf_exec.execute(self.bridge,files,work,kind='python' if receipt['tool']=='run_python' else 'command',
                                    code=source,timeout=args.get('timeout',pf_exec.DEFAULT_TIMEOUT),
                                    check=self.runtime.cancelled,fresh=True,lc_inputs=args.get('lc_files') or [],
                                    alias_flat=True,scratch_dir=scratch_dir,
                                    mounted_roots=mounted_roots,meta_dir=meta_dir,
-                                   readonly_files=readonly_files)
+                                   readonly_files=readonly_files,
+                                   image_indexes=image_indexes)
             return (result.get('exit_code')==saved.get('exit_code') and
                     result.get('result_sha256')==saved.get('result_sha256') and
                     result.get('timed_out')==saved.get('timed_out'))
@@ -1787,15 +1873,16 @@ class ContentIO:
                 args=receipt.get('args') or {}
                 if args.get('file'):
                     mid=args['file']
-                    if mid in self.bridge._sources and not self.bridge.is_image(mid):
-                        if self.bridge.stageable(mid):
-                            e=self.bridge.extract(mid,fresh=True)
-                            cur_sha=e.get('source_hash')
-                        else:
-                            row=self.bridge.raw_item(mid)
-                            cur_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
-                        if receipt.get('source_sha256') and cur_sha and cur_sha!=receipt.get('source_sha256'):
-                            return False
+                    if mid not in self.bridge._sources or self.bridge.is_image(mid):
+                        return False
+                    if self.bridge.stageable(mid):
+                        e=self.bridge.extract(mid,fresh=True)
+                        cur_sha=e.get('source_hash')
+                    else:
+                        row=self.bridge.raw_item(mid)
+                        cur_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
+                    if receipt.get('source_sha256') and cur_sha and cur_sha!=receipt.get('source_sha256'):
+                        return False
                 elif isinstance(args.get('lc_file'),dict):
                     mid=args['lc_file'].get('file')
                     row=self.bridge._sources.get(mid)
@@ -1806,6 +1893,19 @@ class ContentIO:
                     cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
                     expected_ver=receipt.get('source_sha256') or row.get('source_hash')
                     if expected_ver and cur_ver!=expected_ver:return False
+                elif args.get('scratch_path'):
+                    qid_r = receipt.get('qid')
+                    if qid_r and hasattr(self.runtime, 'session_scratch_dir'):
+                        sroot = Path(self.runtime.session_scratch_dir(qid_r, self.role)).resolve()
+                        sp = str(args.get('scratch_path') or '').replace('\\', '/').strip()
+                        if sp.startswith('scratch/'):
+                            sp = sp[len('scratch/'):]
+                        tpath = (sroot / sp).resolve()
+                        if not tpath.is_relative_to(sroot) or not tpath.is_file():
+                            return False
+                        if receipt.get('source_sha256'):
+                            if hashlib.sha256(tpath.read_bytes()).hexdigest() != receipt['source_sha256']:
+                                return False
                 return True
             if tool in ('run_python','run_command'):
                 saved=json.loads(Path(receipt['raw_ref']).read_bytes())

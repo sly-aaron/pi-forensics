@@ -89,15 +89,17 @@ META = {
         'tools': ['hayabusa', 'chainsaw', 'plaso_log2timeline'],
     },
     'win_artifact': {
-        'route_keywords': ['注册表', 'registry', 'ntuser', 'usb', '浏览器', 'prefetch',
+        'route_keywords': ['windows', '注册表', 'registry', 'ntuser', 'usb', '浏览器', 'prefetch',
                            'amcache', 'shimcache', 'recentdocs', 'userassist', '回收站',
                            'recycle', '$recycle', 'sam', 'ntds', 'mft', '$mft',
-                           '文件系统', 'lnk', 'jumplist', '事件日志'],
+                           '文件系统', 'lnk', 'jumplist', '事件日志',
+                           'bitlocker', '恢复密钥', '加密盘', 'timeline', '剪贴板',
+                           '挖矿', '矿工', 'xmrig', '门罗', '钱包', 'metamask', '微信'],
         'input_types': ['registry_hive', 'evtx_log', 'disk_image'],
         'capability_requires': ['registry_analysis'],
         'route_hints': ['timeline', 'files'], 'budget_hint': 'medium-high',
         'verify_profile': 'cross_source',
-        'tools': ['regipy', 'hayabusa', 'chainsaw', 'mftbrowser'],
+        'tools': ['win_triage', 'regipy', 'hayabusa', 'chainsaw', 'mftbrowser'],
     },
     'open_ended': {
         'route_keywords': ['未知', '无扩展名', '混合', '其他'], 'input_types': [],
@@ -131,7 +133,8 @@ BUDGET_PROFILES = {
 }
 
 _SECTION_ORDER = ('入口判断', '主路径', '分支', '陷阱', '自检')
-_MAX_SECTION_CHARS = 1200
+# Safety guardrail only (prevents runaway >4KB single sections; never clips normal SKILL.md playbooks).
+_MAX_SECTION_CHARS = 4000
 _CACHE = {}
 
 
@@ -187,15 +190,11 @@ def load_packages(root=None):
         for name in _SECTION_ORDER:
             if name in sections:
                 guidance[name] = _clip(sections[name])
-        # Extra sections (e.g., Windows 加密卷与残留配置, 数据恢复顺序) are kept.
+        # Keep extra sections (e.g., Windows 加密卷与残留配置, 数据恢复顺序) in guidance.
         for name, text in sections.items():
             if name not in guidance and not name.startswith('退出'):
-                guidance[name] = _clip(text, 700)
-        exit_text = ''
-        for name, text in sections.items():
-            if name.startswith('退出'):
-                exit_text = _clip(text, 600)
-                break
+                guidance[name] = _clip(text, 1600)
+        exit_text = '证据不足或当前专家链路不匹配时，直接输出合法 JSON：{"action":"load_expert","name":"<其他专家>"} 或 {"abstain":true,"gap":"artifact_missing","reason":"..."}（严禁输出非 JSON 的 STATUS: EXIT 文本）。'
         packages[expert_id] = {
             'expert_id': expert_id,
             'title': title,
@@ -236,6 +235,10 @@ def _carrier_expert_for_disk_image(text: str) -> str:
 
 def _kw_in_text(kw: str, text: str) -> bool:
     k = kw.casefold()
+    # Dot-prefixed file extensions ('.raw', '.mem', '.dmp', '.vmem', '.pcap') follow
+    # alphanumeric stem characters (e.g. 'mem.raw'), so only guard the right boundary.
+    if k.startswith('.') and k.isascii():
+        return bool(re.search(re.escape(k) + r'(?![a-z0-9])', text))
     # Short/ASCII keywords (like 'so', 'dex', 'rat', 'exe', 'ida', 'sam', 'app', 'c2')
     # must match on ASCII token boundaries so 'json'/'index'/'operation'/'sample' don't misroute.
     if k.isascii():
@@ -243,7 +246,7 @@ def _kw_in_text(kw: str, text: str) -> bool:
     return k in text
 
 
-def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is_disk_image=False):
+def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is_disk_image=False, block_chain=''):
     """Rank expert packages for one QuestionSpec; advisory only."""
     if reroute:
         return ['open_ended']
@@ -253,6 +256,7 @@ def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is
     intent = spec.get('intent') or {}
     route = intent.get('route', '')
     hints = {route}
+    bchain = str(block_chain or '').strip()
     scores = {}
     for eid, pkg in packages.items():
         if eid == 'open_ended':
@@ -266,6 +270,10 @@ def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is
             score += 1
         if 'misc' in hints and eid == 'file_stego':
             score += 1
+        if bchain and bchain != 'open_ended' and eid == bchain:
+            score += 4
+        if eid == 'win_artifact' and any(tok in text for tok in ('bitlocker', '恢复密钥', 'xmrig', '门罗币', 'activitiescache')):
+            score += 4
         if eid == 'net_traffic' and any(tok in text for tok in ('.pcap', '.pcapng', '网络封包', '流量包', '抓包')):
             score += 6
         scores[eid] = score
@@ -277,7 +285,7 @@ def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is
     # yet net_traffic ranked first, enter via the disk/OS carrier expert first and keep
     # net_traffic as the secondary on-demand playbook via load_expert.
     has_bare_pcap = bool(re.search(r'\.(?:pcapng|pcap|cap)(?:$|\s|[,;)])', str(context_hint or '').casefold()))
-    if carrier_is_disk_image and not has_bare_pcap and chosen and chosen[0] == 'net_traffic':
+    if carrier_is_disk_image and not has_bare_pcap and bchain != 'net_traffic' and chosen and chosen[0] == 'net_traffic':
         carrier = _carrier_expert_for_disk_image(text)
         rest = [e for e in chosen if e != carrier]
         chosen = [carrier] + rest
@@ -305,8 +313,8 @@ def guidance(expert_id, capability_inventory=None):
 def playbook(expert_id, capability_inventory=None):
     """Compact on-demand expert playbook returned by in-session load_expert."""
     g = guidance(expert_id, capability_inventory)
-    sections = {k: v for k, v in (g.get('guidance') or {}).items()
-                if k in ('入口判断', '主路径', '分支', '陷阱', '自检')}
+    # Include extra domain sections (e.g. 数据恢复顺序, Windows 加密卷与残留配置) too!
+    sections = {k: v for k, v in (g.get('guidance') or {}).items() if v}
     return {
         'schema': 'pf-expert-playbook-v1',
         'expert_id': g['expert_id'],
@@ -352,18 +360,20 @@ def export_playbooks(target_dir, root=None):
 
 def prompt_payload(spec, kinds=None, capability_inventory=None, reroute=False,
                    forced_expert=None, context_hint='', carrier_is_disk_image=False,
-                   suggested_load_experts=None, loaded_experts=None):
+                   suggested_load_experts=None, loaded_experts=None, block_chain=''):
     """Compact guidance block injected into control.expert (bounded size)."""
     if forced_expert:
         ids = [str(forced_expert)]
     else:
         ids = select(spec, kinds=kinds, reroute=reroute, context_hint=context_hint,
-                     carrier_is_disk_image=carrier_is_disk_image)
+                     carrier_is_disk_image=carrier_is_disk_image, block_chain=block_chain)
     items = []
     for eid in ids:
         g = guidance(eid, capability_inventory)
+        # Deliver all parsed guidance sections including domain-specific sections
+        # (e.g. 数据恢复顺序, Windows 加密卷与残留配置), excluding only 自检 to save tokens.
         guidance_sections = {k: v for k, v in (g.get('guidance') or {}).items()
-                             if k in ('入口判断', '主路径', '分支', '陷阱', '退出条款（强制）')}
+                             if k != '自检' and v}
         items.append({
             'expert_id': g['expert_id'], 'title': g['title'],
             'capability_requires': g['capability_requires'],
@@ -407,13 +417,7 @@ def session_profile(expert_id, capability_inventory=None, spec=None):
         'schema': 'pf-expert-session-profile-v1',
         'expert_id': pkg['expert_id'],
         'expert_title': pkg.get('title', ''),
-        'knowledge': {
-            '入口判断': (pkg.get('guidance') or {}).get('入口判断', ''),
-            '主路径': (pkg.get('guidance') or {}).get('主路径', ''),
-            '分支': (pkg.get('guidance') or {}).get('分支', ''),
-            '陷阱': (pkg.get('guidance') or {}).get('陷阱', ''),
-            '自检': (pkg.get('guidance') or {}).get('自检', ''),
-        },
+        'knowledge': {k: v for k, v in (pkg.get('guidance') or {}).items() if v},
         'exit_conditions': pkg.get('exit_conditions', ''),
         'budget_profile': dict(pkg.get('budget_profile') or BUDGET_PROFILES['medium']),
         'verify_profile': pkg.get('verify_profile', 'independent_recompute'),
@@ -449,11 +453,12 @@ def session_profile(expert_id, capability_inventory=None, spec=None):
     return doc
 
 
-def routing(spec, kinds=None, capability_inventory=None, context_hint='', carrier_is_disk_image=False):
+def routing(spec, kinds=None, capability_inventory=None, context_hint='', carrier_is_disk_image=False, block_chain=''):
     """Deterministic routing record persisted with the run (advisory)."""
-    raw_selected = select(spec, kinds=kinds, context_hint=context_hint, carrier_is_disk_image=False)
+    raw_selected = select(spec, kinds=kinds, context_hint=context_hint, carrier_is_disk_image=False, block_chain=block_chain)
     pkg = prompt_payload(spec, kinds=kinds, capability_inventory=capability_inventory,
-                         context_hint=context_hint, carrier_is_disk_image=carrier_is_disk_image)
+                         context_hint=context_hint, carrier_is_disk_image=carrier_is_disk_image,
+                         block_chain=block_chain)
     selected = list(pkg['selected'])
     primary = selected[0] if selected else 'open_ended'
     route = (spec.get('intent') or {}).get('route', 'general')

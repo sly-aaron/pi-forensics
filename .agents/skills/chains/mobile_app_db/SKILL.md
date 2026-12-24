@@ -12,12 +12,14 @@ description: 手机与应用数据库链。适用于 iOS/Android 备份、微信
 
 ## 主路径
 
-0. **加密备份破链（iOS / MIUI / 华为）**：
-   - **iOS 加密备份（`Manifest.plist` 含 `BackupKeyBag`）**：调 `tools_index.json["local_tools"]["keychain_unlock"]`：`ios-hash --plist <Manifest.plist>` 提 `-m 14800/14700` 哈希，`ios-check --wordlist scratch/passwords.txt` 秒测同案口令，`ios-decrypt --backup-dir <目录> --password <口令> --out-dir scratch/ios_dec` 解 `Manifest.db` 并写入 `scratch/shared_facts.json`！
-   - **MIUI `.bak`**：跳过前部文本头定位 `ustar` 按 tar 解包；**华为备份**：先查 `info.xml`/`backupinfo.db` 确认加密状态与线索。
-1. **应用清单**：`packages.list` / `/data/app/` / iOS `Manifest.db`，记录包名与版本。
-2. **定位目标库**：微信 `EnMicroMsg.db`、短信 `mmssms.db`/`sms.db`、QQ `msg.db`、Telegram `cache4.db`、WhatsApp `ChatStorage.sqlite`/`msgstore.db`。
-3. **只读取样与看图**：查 `sqlite_master` 取账号/消息/时间；聊天截图直接调内置 `view_image`。
+0. **同案社工口令沉淀 + 加密备份/ZIP 严密验密（线索优先 + 实测验真）**：
+   - 手机取证中一旦查出**手机号、微信号、银行卡号、生日、昵称、聊天关键词**，立刻用 `keychain_unlock.py dict-add --file scratch/passwords.txt --items ...` 写入同板块共享字典！
+   - **加密 ZIP（ZipCrypto / AES）**：严禁只校验 ZipCrypto 1 字节头（有 1/256 碰撞误判）！务必调 `keychain_unlock.py zip-check --zip <包> --wordlist scratch/passwords.txt --extract-dir scratch/unpacked`（先试同案社工字典再试通用字典，强制完整解压 + CRC32 + 内层文件魔数校验）；遇 `.z01/.zip` 分卷压缩用 `7z x` 合并解压。
+   - **iOS 加密备份（`Manifest.plist` 含 `BackupKeyBag`）**：先查同案日历/生日/备忘录线索写入 `scratch/passwords.txt`，调 `keychain_unlock.py`：`ios-check --plist <Manifest.plist> --wordlist scratch/passwords.txt` 实测验真；若未命中用 `ios-hash` 提 `-m 14800/14700` 配 8 位日期+短数字字典交 GPU hashcat 速破，解出后 `ios-decrypt --out-dir scratch/ios_dec` 导 `Manifest.db` 并写入 `scratch/shared_facts.json`！
+   - **华为/MIUI 备份**：华为备份密码常藏于电脑聊天/AI 助手 IndexedDB（**注意 UTF-16LE 检索**），先查 `info.xml`/`backupinfo.db`；MIUI `.bak` 跳文本头定位 `ustar` 按 tar 解包。
+1. **应用清单与未知小众聊天反查**：常规查 `packages.list` / `/data/app/` / iOS `Manifest.db`；**当聊天提到转向某小众 App（如“用 X 聊谈钱”）但不知包名时**，直接扫 `inputs/manifest.json["image_indexes"]`（`fs_index.jsonl.gz`）或 `/data/data/`、`/user/0/` 下全部 `.db`/`.sqlite`，批量查 `sqlite_master` 含 `chat`/`msg`/`message`/`conversation`/`im` 的表并核对 `packages.xml`/APK 标签反查中文应用名，绝不盲猜！
+2. **定位目标库**：微信 `EnMicroMsg.db`、短信 `mmssms.db`/`sms.db`、QQ `msg.db`、Telegram `cache4.db`、WhatsApp `ChatStorage.sqlite`/`msgstore.db` 及反查到的第三方 IM 库。
+3. **只读取样与看图**：查 `sqlite_master` 取账号/消息/时间（`lc_files` 已自动附带 `-wal/-shm`）；聊天截图直接调内置 `view_image`；严禁仅凭 Luhn 校验否决检材真实卡号或误交题干格式示例值！
 4. **时间核验（用内置 `time_calc`）**：严禁盲转 UTC+8！先查题干或 `Info.plist`/`LocalTimeZone`，再调 `time_calc(value, unit="apple_2001"|"apple_2001_ns"|"webkit"|"unix_ms", to_tz=...)`。
 
 ## 分支

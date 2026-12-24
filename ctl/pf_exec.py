@@ -98,7 +98,8 @@ def _attach_dir_link(link_path: Path, target_dir: Path) -> bool:
 
 
 def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=True,
-                 scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None):
+                 scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None,
+                 image_indexes=None):
     """Copy authorized extracted materials into work/inputs and write manifest.
 
     lc_inputs are image paths read through the Artifact Access Layer (LovelyCarve)
@@ -186,6 +187,16 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
                 os.chmod(target, 0o666)
             except OSError:
                 pass
+            # Automatically bundle -wal/-shm sidecars alongside cached SQLite DBs
+            # so WAL transactions are preserved without re-reading the image.
+            if hasattr(bridge, 'lc_extract_sqlite_sidecars'):
+                for suf, sc_path, _sc_sz, _sc_sha in bridge.lc_extract_sqlite_sidecars(mid, image_path):
+                    sc_target = target.with_name(target.name + suf)
+                    try:
+                        shutil.copy2(sc_path, sc_target)
+                        os.chmod(sc_target, 0o666)
+                    except OSError:
+                        pass
             manifest.append(dict(id='lc:' + mid + ':' + image_path, source=row.get('source'),
                                  path=image_path, lc_path=image_path,
                                  staged='inputs/' + target.relative_to(inputs).as_posix(),
@@ -227,8 +238,17 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
                 continue
             flat_path = inputs / flat_name
             if not flat_path.exists() and src_path.is_file():
+                has_wal = any(src_path.with_name(src_path.name + suf).is_file() for suf in ('-wal', '-shm'))
                 try:
-                    os.link(src_path, flat_path)
+                    if has_wal:
+                        shutil.copy2(src_path, flat_path)
+                        for suf in ('-wal', '-shm'):
+                            sc_src = src_path.with_name(src_path.name + suf)
+                            sc_dst = flat_path.with_name(flat_path.name + suf)
+                            if sc_src.is_file() and not sc_dst.exists():
+                                shutil.copy2(sc_src, sc_dst)
+                    else:
+                        os.link(src_path, flat_path)
                 except OSError:
                     try:
                         shutil.copy2(src_path, flat_path)
@@ -242,6 +262,8 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
         doc['scratch'] = 'scratch' if linked else str(sdir)
     if mounted_roots:
         doc['mounted_roots'] = mounted_roots
+    if image_indexes:
+        doc['image_indexes'] = image_indexes
     if readonly_files:
         doc['readonly_files'] = readonly_files
     if meta_dir is not None and Path(meta_dir).is_dir():
@@ -371,7 +393,7 @@ def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='pyt
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= MAX_TIMEOUT:
-        raise ExecError('timeout 必须为 1..120 秒')
+        raise ExecError(f'timeout 必须为 1..{MAX_TIMEOUT} 秒')
     check = check or (lambda: False)
     stdout_path = work.parent / 'stdout.txt'
     stderr_path = work.parent / 'stderr.txt'
@@ -431,7 +453,8 @@ def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='pyt
 
 def execute(bridge, ids, work, *, kind='python', code='', timeout=DEFAULT_TIMEOUT,
             check=None, fresh=False, lc_inputs=None, alias_flat=True,
-            scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None):
+            scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None,
+            image_indexes=None):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     sdir = Path(scratch_dir) if scratch_dir else None
@@ -439,7 +462,8 @@ def execute(bridge, ids, work, *, kind='python', code='', timeout=DEFAULT_TIMEOU
     manifest = stage_inputs(bridge, ids, work, fresh=fresh, lc_inputs=lc_inputs,
                             alias_flat=alias_flat, scratch_dir=sdir,
                             mounted_roots=mounted_roots, meta_dir=meta_dir,
-                            readonly_files=readonly_files)
+                            readonly_files=readonly_files,
+                            image_indexes=image_indexes)
     extra_env = {}
     if sdir is not None:
         extra_env['PF_SCRATCH_DIR'] = str(sdir.resolve())

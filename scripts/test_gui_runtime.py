@@ -294,6 +294,35 @@ class GuiRuntimeTest(unittest.TestCase):
             names = zf.namelist()
         self.assertTrue(any(n.endswith("runtime/status.json") for n in names), names)
 
+    def test_model_mode_telemetry_and_runtime_finalize(self):
+        self.action("leader_start", workers=4, timeout=120, model_mode="online")
+        cmd = self.popen.call_args.args[0]
+        self.assertIn("--model-mode", cmd)
+        self.assertIn("online", cmd)
+        with self.assertRaises(ValueError):
+            self.status("completed", "run_mm1")
+            self.action("leader_start", workers=4, timeout=120, model_mode="invalid")
+        self.status("completed", "run_fin1",
+                    metrics={"pivot_nudges": 3, "tiered_targeted_verify": 5,
+                             "password_verify_nudges": 2, "zero_model_direct": 4},
+                    questions={
+                        "Q1": {"status": "verified", "answer": "ANS1", "reason": "ok", "tier": "L3"},
+                        "Q2": {"status": "verified_light", "answer": "ANS2", "reason": "light", "tier": "L2"},
+                    })
+        ov = gui.state_payload(self.task)["overview"]
+        self.assertEqual(ov["pivot_nudges"], 3)
+        self.assertEqual(ov["tiered_targeted_verify"], 5)
+        self.assertEqual(ov["password_verify_nudges"], 2)
+        self.assertEqual(ov["zero_model_direct"], 4)
+        res = self.action("finalize")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "runtime")
+        self.assertEqual(res["submitted"], 2)
+        self.assertTrue((self.task / "final-answers" / "Q1.md").is_file())
+        self.assertTrue((self.task / "final-answers" / "Q2.md").is_file())
+        self.assertIn("ANS2", (self.task / "final-answers" / "Q2.md").read_text(encoding="utf-8"))
+        self.assertTrue((self.task / "writeup.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

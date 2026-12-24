@@ -26,11 +26,11 @@ description: 服务器与数据库链。适用于 /var/lib/mysql、Web 根目录
 
 ## 数据恢复顺序（先选对 artifact，再谈恢复）
 
-0. 先跑 `tools/db_inventory.py --root <目录>`，列出所有 `.sql/.sql.gz/ibd/ibdata/mysql-bin/frm/myd/myi/sqlite`，核对表名、年份与大小。
-1. **完整备份/dump 优先**：选覆盖题目时间段的完整备份；空 gzip、旧年份 dump、示例库不能当答案。
-2. **免启动物理直读 `.ibd`/`.frm`（首选，含已删记录恢复！）**：无需启动 `mysqld`！从 `PF_META_DIR/tools_index.json["local_tools"]["mysql_ibd_reader"]` 调 `python mysql_ibd_reader.py export --ibd <t.ibd> [--frm <t.frm>] --out scratch/<t>.sqlite`（自动支持 MySQL 8.0 页内 SDI 与 MySQL 5.7 `.frm`，导出 SQLite 并保留 `_page`/`_offset`/`_deleted`，其中 `_deleted=1` 即为物理页已删记录！）。仅当 `.ibd` 加密或非标结构时再复制目录起临时只读 `mysqld --innodb-force-recovery`。
+0. **全盘数据库清单先行（防旧备份诱饵！）**：先读 `inputs/manifest.json["image_indexes"]`（`fs_index.jsonl.gz`）或跑 `tools/db_inventory.py --root <目录>`，**全盘枚举** `.sql`/`.sql.gz`/`.ibd`/`ibdata*`/`mysql-bin*`/`.frm`/`.sqlite`（必查 `/var/lib/docker/overlay2`、`/var/lib/docker/volumes`、`/data`、`/home`、`/backup`、`/opt`、其他分区与隐藏目录），对照 `years_seen`/`latest_year` 确认目标年份！
+1. **警惕旧年份诱饵与空包**：发现 20 字节空 `.sql.gz` 或仅有旧年份（如 2023 年仅 3 条记录）的 `.sql` 绝不可直接当业务库定案，立刻追查实际生效的容器数据卷、隐藏备份、独立 `.ibd` 或 `mysql-bin` binlog。
+2. **免启动物理直读 `.ibd`/`.frm`（首选，含已删记录恢复！）**：从 `PF_META_DIR/tools_index.json["local_tools"]["mysql_ibd_reader"]` 调 `python mysql_ibd_reader.py export --ibd <t.ibd> [--frm <t.frm>] --out scratch/<t>.sqlite`（自动支持 MySQL 8.0 SDI 与 5.7 `.frm`，`_deleted=1` 为已删记录）。若业务表位于共享表空间 `ibdata1` 或非标结构，复制数据目录起临时只读 `mysqld --innodb-force-recovery=1..6` 或结合 `binlog` 还原。
 3. **binlog 行事件解析（还原篡改前后值）**：用 `python mysql_ibd_reader.py binlog --input <binlog.000xxx> --out scratch/binlog.sqlite` 免 `mysqlbinlog` 直接提取 `QUERY` 与 `WRITE/UPDATE/DELETE_ROWS` 前后镜像（`before_json`/`after_json`）。
-4. **账号/应用映射**：缺失映射表时先查订单外键或 binlog，不可凭空映射；残页无对齐碎片只作最后手段。
+4. **后台路径/支付对接/账号映射**：核实配置表、Nginx 实际 `location`/`alias`/`root` 与代码路由文件，不可仅凭单条访问日志或注释定案；缺失映射表时先查订单外键或 binlog。
 
 ## 分支
 

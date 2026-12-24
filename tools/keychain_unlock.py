@@ -249,8 +249,10 @@ def decrypt_ios_backup(backup_dir: Path, password: str, out_dir: Path, target_pa
                 for fid, dom, rpath in cur:
                     if target_pattern and not re.search(target_pattern, f"{dom}/{rpath}", re.I):
                         continue
-                    safe_rel = re.sub(r'[<>:"|?*\\]', "_", f"{dom}/{rpath}".lstrip("/"))
-                    dest = out_dir / "files" / safe_rel
+                    safe_parts = [re.sub(r'[<>:"|?*\\]', "_", s) for s in f"{dom}/{rpath}".replace("\\", "/").split("/") if s and s not in (".", "..")]
+                    dest = (out_dir / "files").joinpath(*safe_parts) if safe_parts else (out_dir / "files" / fid)
+                    if not dest.resolve().is_relative_to((out_dir / "files").resolve()):
+                        continue
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         try:
@@ -330,8 +332,10 @@ def decrypt_ios_backup(backup_dir: Path, password: str, out_dir: Path, target_pa
                         dec = dec[:fsize]
                     else:
                         dec = _unpad_pkcs7(dec)
-                    safe_rel = re.sub(r'[<>:"|?*\\]', "_", f"{dom}/{rpath}".lstrip("/"))
-                    dest = out_dir / "files" / safe_rel
+                    safe_parts = [re.sub(r'[<>:"|?*\\]', "_", s) for s in f"{dom}/{rpath}".replace("\\", "/").split("/") if s and s not in (".", "..")]
+                    dest = (out_dir / "files").joinpath(*safe_parts) if safe_parts else (out_dir / "files" / fid)
+                    if not dest.resolve().is_relative_to((out_dir / "files").resolve()):
+                        continue
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(dec)
                     extracted.append({"fileID": fid, "domain": dom, "relativePath": rpath, "output": str(dest), "size": len(dec)})
@@ -522,7 +526,7 @@ def extract_office_hash(doc_path: Path) -> dict[str, Any]:
     if o2j is None:
         raise FileNotFoundError("未找到 office2john.py（请检查 PATH 或 config/tool_paths.json）")
     cmd = [sys.executable, str(o2j), str(doc_path)] if o2j.suffix.lower() == ".py" else [str(o2j), str(doc_path)]
-    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    cp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     raw_out = (cp.stdout or "").strip()
     if not raw_out:
         raise RuntimeError(f"office2john 未输出哈希: {(cp.stderr or '').strip()[:240]}")
@@ -574,6 +578,76 @@ def add_to_dict(dict_path: Path, items: list[str], expand: bool = False) -> dict
     return {"file": str(dict_path), "added": added, "total": len(existing)}
 
 
+def generate_quick_dates(out_path: Path, start_year: int = 1970, end_year: int = 2026, include_pins: bool = True) -> dict[str, Any]:
+    """Generate a compact YYYYMMDD birthday/date + common numeric PIN wordlist for fast probing / hashcat."""
+    import datetime as _dt
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if include_pins:
+        lines.extend(["1234", "0000", "1111", "6666", "8888", "123456", "000000", "111111", "666666", "888888", "12345678", "88888888"])
+    cur = _dt.date(start_year, 1, 1)
+    end = _dt.date(end_year, 12, 31)
+    one = _dt.timedelta(days=1)
+    while cur <= end:
+        lines.append(cur.strftime("%Y%m%d"))
+        cur += one
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"file": str(out_path), "count": len(lines), "start_year": start_year, "end_year": end_year}
+
+
+def _check_zip_password_strict(zip_path: Path, password: str) -> dict[str, Any] | None:
+    """Strictly verify a ZIP password (ZipCrypto or WinZip AES) via full decompression + CRC32 + magic.
+
+    Prevents the classic 1/256 ZipCrypto 1-byte header collision false positive!
+    """
+    import zipfile
+    pw_bytes = password.encode("utf-8")
+    openers = []
+    try:
+        import pyzipper
+        openers.append(("pyzipper", pyzipper.AESZipFile))
+    except ImportError:
+        pass
+    openers.append(("zipfile", zipfile.ZipFile))
+    for eng, cls in openers:
+        try:
+            with cls(str(zip_path), "r") as zf:
+                members = [info for info in zf.infolist() if not info.is_dir() and info.file_size > 0]
+                if not members:
+                    return None
+                # Pick smallest non-empty member (prefer <= 16 MiB) for full CRC32 verification
+                members.sort(key=lambda x: x.file_size)
+                target = members[0]
+                data = zf.read(target.filename, pwd=pw_bytes)
+                if len(data) != target.file_size:
+                    continue
+                if (zlib.crc32(data) & 0xFFFFFFFF) != (target.CRC & 0xFFFFFFFF):
+                    continue
+                # Sanity check known magic for common office/sqlite/png/pdf payloads if extension matches
+                ext = Path(target.filename).suffix.lower()
+                if ext in (".xlsx", ".docx", ".pptx", ".zip") and not data.startswith(b"PK\x03\x04"):
+                    continue
+                if ext in (".xls", ".doc", ".ppt") and not data.startswith(b"\xd0\xcf\x11\xe0"):
+                    continue
+                if ext == ".pdf" and not data.startswith(b"%PDF"):
+                    continue
+                if ext == ".png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    continue
+                if ext in (".sqlite", ".db") and not data.startswith(b"SQLite format 3\x00"):
+                    continue
+                return {
+                    "engine": eng,
+                    "password": password,
+                    "verified_member": target.filename,
+                    "size": len(data),
+                    "crc32": f"0x{target.CRC:08x}",
+                    "head_hex": data[:16].hex(),
+                }
+        except Exception:
+            continue
+    return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="多米诺钥匙链破链工具箱")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -611,15 +685,28 @@ def main() -> None:
     p_ve.add_argument("--hidden", action="store_true")
     p_ve.add_argument("--offset", type=int, default=-1)
     p_ve.add_argument("--size", type=int, default=-1)
+    p_ve.add_argument("--hash", default="auto", choices=["auto", "sha512", "sha256", "whirlpool"])
     p_ve.add_argument("--endian", default="auto", choices=["auto", "little", "big"])
 
     p_oh = sub.add_parser("office-hash", help="提取并清洗 Office 哈希，自动识别 hashcat -m")
     p_oh.add_argument("--input", required=True)
 
+    p_zc = sub.add_parser("zip-check", help="严格验证 ZIP 口令/字典（支持 ZipCrypto 与 AES，强制完整解压+CRC32+魔数校验，杜绝 1/256 碰撞误判）")
+    p_zc.add_argument("--zip", required=True)
+    p_zc.add_argument("--password", default=None)
+    p_zc.add_argument("--wordlist", default=None)
+    p_zc.add_argument("--extract-dir", default=None, help="匹配成功后自动解压到目标目录")
+
     p_da = sub.add_parser("dict-add", help="向共享口令字典去重追加线索")
     p_da.add_argument("--file", required=True)
     p_da.add_argument("--items", nargs="+", required=True)
     p_da.add_argument("--expand", action="store_true")
+
+    p_gd = sub.add_parser("gen-dates", help="生成 8 位 YYYYMMDD 生日/日期 + 常见短数字快速试探字典")
+    p_gd.add_argument("--out", required=True)
+    p_gd.add_argument("--start-year", type=int, default=1970)
+    p_gd.add_argument("--end-year", type=int, default=2026)
+    p_gd.add_argument("--no-pins", action="store_true")
 
     args = ap.parse_args()
     if args.cmd == "ios-hash":
@@ -671,7 +758,7 @@ def main() -> None:
                 pw_b = args.password.encode("utf-8")
             else:
                 ap.error("需要 --master-key-hex 或 --password / --password-file")
-            hdr = vc_decrypt_header(Path(args.container), pw_b, hidden=args.hidden, pim=args.pim)
+            hdr = vc_decrypt_header(Path(args.container), pw_b, hidden=args.hidden, pim=args.pim, hash_alg=args.hash)
             mkey = bytes.fromhex(hdr["master_key_hex"])
             endian = hdr["endian"] if args.endian == "auto" else args.endian
             if start_off < 0:
@@ -684,8 +771,52 @@ def main() -> None:
     elif args.cmd == "office-hash":
         res = extract_office_hash(Path(args.input))
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "zip-check":
+        zp = Path(args.zip)
+        cands = []
+        if args.password is not None:
+            cands.append(args.password)
+        if args.wordlist:
+            cands.extend(ln.rstrip("\r\n") for ln in Path(args.wordlist).read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+        hit = None
+        for pw in cands:
+            hit = _check_zip_password_strict(zp, pw)
+            if hit is not None:
+                break
+        out = {"zip": str(zp), "tested": len(cands), "matched": hit is not None, **(hit or {})}
+        if hit and args.extract_dir:
+            ed = Path(args.extract_dir).resolve()
+            ed.mkdir(parents=True, exist_ok=True)
+            import zipfile
+            if hit.get("engine") == "pyzipper":
+                import pyzipper
+                cls = pyzipper.AESZipFile
+            else:
+                cls = zipfile.ZipFile
+            extracted_files = []
+            with cls(str(zp), "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel_parts = [s for s in info.filename.replace("\\", "/").split("/") if s and s not in (".", "..")]
+                    if not rel_parts:
+                        continue
+                    dest = (ed.joinpath(*rel_parts)).resolve()
+                    if not dest.is_relative_to(ed):
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(zf.read(info.filename, pwd=hit["password"].encode("utf-8")))
+                    extracted_files.append(str(dest.relative_to(ed)))
+            out["extracted_dir"] = str(ed)
+            out["extracted_files"] = extracted_files[:50]
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        if hit is None:
+            raise SystemExit(1)
     elif args.cmd == "dict-add":
         res = add_to_dict(Path(args.file), args.items, expand=args.expand)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "gen-dates":
+        res = generate_quick_dates(Path(args.out), start_year=args.start_year, end_year=args.end_year, include_pins=not args.no_pins)
         print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

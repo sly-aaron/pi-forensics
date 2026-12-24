@@ -2748,7 +2748,7 @@ def build_solver_prompt(task: Path, qid: str, material_root: str,
 - 凭据/配置指针：{shared / "credentials.index"}
 - 用户/SID 候选：{shared / "users.json"}
 - 跨板块发现：{shared / "global-findings.md"}
-- 共享证据缓存：{shared / "cache"}/（需要重复读取的 hive/evtx/log 先查这里；没有就用 `"{sys.executable}" -I -X utf8 "{ROOT / 'tools' / 'cache_extract.py'}"` 提取一次）
+- 共享证据缓存：{shared / "cache"}/（需要重复读取的 hive/evtx/log 先查这里，避免重复解压）
 你可以读取任务目录下任何只读材料，也可以跨板块查找密码、用户映射和已有发现；不要只看当前题。索引只用于定位，答案证据必须回读原始文件/数据库/日志。
 # 工具优先（通用纪律）
 - 先查 `{ROOT / 'tools' / 'tool_registry.json'}` 与 `{ROOT / 'config' / 'tool_paths.json'}`；已装的 CLI/Python 库优先，不要自己重写底层算法。
@@ -2813,7 +2813,7 @@ def build_block_solver_prompt(task: Path, block: dict, material_root: str,
 - 凭据/配置指针：{task / CASE_MAP_DIR / "credentials.index"}
 - 用户/SID 候选：{task / CASE_MAP_DIR / "users.json"}
 - 跨板块发现：{task / CASE_MAP_DIR / "global-findings.md"}
-- 共享证据缓存：{task / CASE_MAP_DIR / "cache"}/（需要重复读取的 hive/evtx/log 先查这里；没有就用 `"{sys.executable}" -I -X utf8 "{ROOT / 'tools' / 'cache_extract.py'}"` 提取一次，后续块复用）
+- 共享证据缓存：{task / CASE_MAP_DIR / "cache"}/（需要重复读取的 hive/evtx/log 先查这里，避免重复解压）
 你可以读取任务目录下任何只读材料，也可以跨板块查找密码、用户映射和已有发现；不要只看本块题目。索引只用于定位，答案证据必须回读原始文件/数据库/日志。
 
 # 工具优先（通用纪律）

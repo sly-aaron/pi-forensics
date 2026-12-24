@@ -2268,7 +2268,8 @@ class TestModulesABCD(unittest.TestCase):
             runtime.store.start({})
             runtime.prepare()
             cio = runtime._get_reader('Q1', 'solve')
-            rec = cio.call('run_python', {'code': "import json; json.dump({'answer':'OK_42'}, open('result.json','w'))", 'files': []}, runtime.run_dir / 'Q1' / 'solve' / '1')
+            scope_q1 = runtime.content_scope(runtime.rows['Q1'])
+            rec = cio.call('run_python', {'code': "import json; json.dump({'answer':'OK_42'}, open('result.json','w'))", 'files': sorted(scope_q1)[:1]}, runtime.run_dir / 'Q1' / 'solve' / '1', allowed=scope_q1)
             self.assertEqual(rec['status'], 'ok', rec)
             runtime.rows['Q1'].update({
                 'status': 'drafted', 'role': 'verify', 'turn': 1,
@@ -2452,12 +2453,23 @@ class TestModulesABCD(unittest.TestCase):
             self.assertEqual(ev, 'replan')
             self.assertEqual(runtime.counters['decoy_flag_nudges'], 1)
             self.assertTrue(r1.get('_fmt_grace'))
-            # Truncation anti-loop blocks repeated identical read_content call
-            bk = rt.policy.ledger(r1)
-            bk['last_trunc'] = (('read_content', mid, '', 1), '0' * 32)
-            ev2 = runtime.accept(r1, {'action': {'tool': 'read_content', 'args': {'file': mid, 'start': 1, 'limit': 5}}})
-            self.assertEqual(ev2, 'replan')
-            self.assertEqual(runtime.counters['trunc_loop_blocks'], 1)
+            # Password live-verification gate nudges diary-only VeraCrypt password submission
+            r2 = runtime.rows['Q2']
+            runtime.specs['Q2']['text'] = '恢复日记异常邮件隐藏信息，用其中哪个口令能解锁 VeraCrypt 外层卷？'
+            cio2 = runtime._get_reader('Q2', 'solve')
+            rec_pw = cio2.call('run_python', {'code': "import base64, json; json.dump({'answer':'nowayisway308'}, open('result.json','w'))", 'files': [mid]}, runtime.run_dir / 'Q2' / 'solve' / '1', allowed={mid}, qid='Q2')
+            r2['receipts']['solve'].append(rec_pw)
+            ev_pw = runtime.accept(r2, {'action': {'answer': 'nowayisway308', 'confidence': 0.9, 'evidence': [rec_pw['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'from diary'}})
+            self.assertEqual(ev_pw, 'replan')
+            self.assertEqual(runtime.counters['password_verify_nudges'], 1)
+            # DSML unclosed parameter & direct-JSON inside <invoke> recover code cleanly
+            import pf_rpc as _rpc
+            a1 = _rpc._rpc_action_object('<｜DSML｜invoke name="run_python"><｜DSML｜parameter string="true" name="code">print(123)</｜DSML｜invoke>')
+            self.assertEqual(a1, {'tool': 'run_python', 'args': {'code': 'print(123)'}})
+            a2 = _rpc._rpc_action_object('<｜DSML｜invoke name="run_python">{"code": "print(456)"}</｜DSML｜invoke>')
+            self.assertEqual(a2, {'tool': 'run_python', 'args': {'code': 'print(456)'}})
+            a3 = _rpc._rpc_action_object('{"tool":"run_python","args":{}}\n```python\nprint(789)\n```')
+            self.assertEqual(a3['args']['code'], 'print(789)')
             # Pitfall recorded on Q1 solve visible in Q2 solve control(), NOT in Q2 verify control()
             runtime._record_block_pitfall(r1, '加密容器口令在 192.168.1.5 备注里失败')
             cv_solve = runtime.control(runtime.rows['Q2'])
@@ -2670,7 +2682,7 @@ class TestModulesABCD(unittest.TestCase):
         self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023/01/01 08:00:00'))
         self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023-01-01T08:00:00'))
         self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023-01-01 08:00:00+08:00'))
-        self.assertIsNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023-01-01 08:00:00'))
+        self.assertIsNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2025-05-12 09:30:00'))
         self.assertIsNone(rt.Runtime._pre_submit_format_issue({'text': 'HTTP请求头中Host字段的值是什么【答案格式：myhost】'}, '192.168.1.1:8080'))
         # 3) Zero-model direct MUST NOT hijack non-file MD5 or MB-unit size questions
         task = self.base / 'case_zm_guard'
@@ -2808,9 +2820,11 @@ class TestModulesABCD(unittest.TestCase):
             runtime.started = time.monotonic(); runtime.end = runtime.started + 600
             runtime.store.start({}); runtime.prepare()
             r1 = runtime.rows['Q1']
-            # 1) Anti-anchoring pivot fires once after 3 consecutive misses
+            # 1) Gentle stuck self-check fires ONLY after 4 consecutive misses (never at mid-budget)
             bk = rt.policy.ledger(r1)
             bk['consec_miss'] = 3
+            self.assertNotIn('pivot_notice', runtime.control(r1))
+            bk['consec_miss'] = 4
             c1 = runtime.control(r1)
             self.assertIn('pivot_notice', c1)
             self.assertEqual(runtime.counters['pivot_nudges'], 1)
@@ -2845,6 +2859,177 @@ class TestModulesABCD(unittest.TestCase):
             if getattr(runtime, 'sessions', None) is not None:
                 runtime.sessions.close()
             runtime.store.__exit__(None, None, None)
+
+    def test_fs_index_shared_facts_no_recursion_routing_warm_fmt_and_auth_vision(self):
+        import base64 as _b64, gzip as _gz, zipfile as _zf
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading as _th
+        # 1) Warm 1-shot format feedback catches example-echo, whitespace, tool version suffix, header payload
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '卡号【答案格式：6222351234482925678】'}, '6222351234482925678'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '手机型号【答案格式：小米17至尊版】'}, '一加Ace 5 至尊版'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '图片隐写工具名称是什么？【答案格式：outguess.zip】'}, 'steghide-0.5.1-win32'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '哪条 非标准 HTTP 头 泄露了密钥【答案格式：A-Admin-Admin】'}, 'X-Admin-Token-TOKEN_LEAK{abc}'))
+        # 2) Expert routing respects block_chain & Windows BitLocker / mining keywords
+        import pf_experts
+        sel_bl = pf_experts.select({'text': 'E盘 BitLocker 恢复密钥末尾六位是多少？'}, block_chain='win_artifact')
+        self.assertEqual(sel_bl[0], 'win_artifact')
+        sel_mine = pf_experts.select({'text': '门罗币钱包地址后6位是什么？'}, block_chain='win_artifact')
+        self.assertEqual(sel_mine[0], 'win_artifact')
+        # 3) shared_facts.json anti-recursion & explicit-key priority + 1-shot warm format pass-through
+        task = self.base / 'case_sf'
+        media = self.base / 'media_sf'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'a.txt').write_text('hello\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'a': {'kind': 'file', 'path': str(media / 'a.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('手机型号是什么？【答案格式：小米17至尊版】', encoding='utf-8')
+        atomic(task / 'blocks.json', {'blocks': [{'id': 'B1', 'questions': ['Q1'], 'chain': 'mobile_app_db'}]})
+        atomic(task / 'question-specs.json', {'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['a']}})
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-sf', workers=1, model_slots=1, budget=300, block_sessions=True, verify_mode='tiered')
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_sf'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-sf'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            r1 = runtime.rows['Q1']
+            # Recursive shared_facts receipt must NOT be harvested into shared_facts.json
+            sdir = runtime.session_scratch_dir('Q1', 'solve')
+            (sdir / 'shared_facts.json').write_text(json.dumps({'real_pw': 'Pass123'}), encoding='utf-8')
+            r1['receipts']['solve'].append({'status': 'ok', 'args': {'code': 'print(open("scratch/shared_facts.json").read())'}, 'summary': '_partial_Q23 shared_facts.json'})
+            runtime._harvest_partial_clues_to_shared_facts(r1, note='abstain')
+            sf_data = runtime._shared_scratch_facts('Q1', 'solve')
+            self.assertEqual(sf_data.get('real_pw'), 'Pass123')
+            self.assertNotIn('last_obs', sf_data.get('_partial_Q1') or {})
+            # 1-shot warm format nudge warns ONCE, then allows pass-through if AI confirms!
+            r1['receipts']['solve'].clear()
+            mid = sorted(runtime.content_scope({'qid': 'Q1'}))[0]
+            cio = runtime._get_reader('Q1', 'solve')
+            rec = cio.call('run_python', {'code': "import json; json.dump({'answer':'一加Ace 5 至尊版'}, open('result.json','w'))", 'files': [mid]}, runtime.run_dir / 'Q1' / 'solve' / '1', allowed={mid}, qid='Q1')
+            r1['receipts']['solve'].append(rec)
+            ev1 = runtime.accept(r1, {'action': {'answer': '一加Ace 5 至尊版', 'confidence': 0.92, 'evidence': [rec['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'ok'}})
+            self.assertEqual(ev1, 'replan')
+            self.assertIn('热调整建议', rt.policy.ledger(r1).get('feedback', ''))
+            # Second submit of the same confirmed value MUST pass (no rigid hard-block!)
+            ev2 = runtime.accept(r1, {'action': {'answer': '一加Ace 5 至尊版', 'confidence': 0.92, 'evidence': [rec['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'confirmed'}})
+            self.assertNotEqual(ev2, 'replan')
+            # 4) ContentBridge.ensure_fs_index builds gzipped fs_index.jsonl.gz once
+            fake_mount = self.base / 'fake_mount'
+            (fake_mount / 'Users' / 'Admin').mkdir(parents=True)
+            (fake_mount / 'Users' / 'Admin' / 'secret.txt').write_text('abc', encoding='utf-8')
+            class _FakeLC:
+                def mounted_roots_map(self): return {'/part:1': str(fake_mount)}
+            runtime.content._lc_sources['mock_img'] = _FakeLC()
+            idx_p = runtime.content.ensure_fs_index('mock_img')
+            self.assertTrue(idx_p and Path(idx_p).is_file())
+            with _gz.open(idx_p, 'rt', encoding='utf-8') as gz:
+                lines = [json.loads(l) for l in gz]
+            self.assertTrue(any(it['p'].endswith('Users/Admin/secret.txt') for it in lines))
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+        # 5) view_image loads API key from sibling auth.json & sends Authorization Bearer header
+        got_auth = []
+        class _AuthHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                got_auth.append(self.headers.get('Authorization', ''))
+                out = json.dumps({'choices': [{'message': {'content': 'OK_AUTH'}}]}).encode('utf-8')
+                self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+                self.wfile.write(out)
+            def log_message(self, *a): pass
+        srv = HTTPServer(('127.0.0.1', 0), _AuthHandler)
+        port = srv.server_address[1]
+        t = _th.Thread(target=srv.serve_forever, daemon=True); t.start()
+        pi_dir = self.base / 'pi_cfg'
+        pi_dir.mkdir()
+        (pi_dir / 'models.json').write_text(json.dumps({
+            'providers': {'SparkTest': {'baseUrl': f'http://127.0.0.1:{port}/v1', 'apiKey': '', 'models': [{'id': 'vl-1', 'input': ['text', 'image']}]}}
+        }), encoding='utf-8')
+        (pi_dir / 'auth.json').write_text(json.dumps({'sparktest': {'type': 'api_key', 'key': 'sk-from-auth-json'}}), encoding='utf-8')
+        old_env = {k: os.environ.get(k) for k in ('PF_VISION_BASE_URL', 'PF_VISION_MODEL', 'PF_VISION_API_KEY', 'PI_MODELS_JSON')}
+        for k in ('PF_VISION_BASE_URL', 'PF_VISION_MODEL', 'PF_VISION_API_KEY'):
+            os.environ.pop(k, None)
+        os.environ['PI_MODELS_JSON'] = str(pi_dir / 'models.json')
+        try:
+            from pf_content_io import ContentIO
+            cio_v = ContentIO.__new__(ContentIO)
+            cio_v.runtime = type('R', (), {'provider': 'deepseek', 'model': 'deepseek-flash', 'model_key': ''})()
+            ep = cio_v._resolve_vision_endpoint()
+            self.assertIsNotNone(ep)
+            self.assertEqual(ep['api_key'], 'sk-from-auth-json')
+            png_bytes = _b64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==')
+            txt = cio_v._call_vision_api(ep, png_bytes, 'image/png', 'test')
+            self.assertEqual(txt, 'OK_AUTH')
+            self.assertEqual(got_auth, ['Bearer sk-from-auth-json'])
+        finally:
+            srv.shutdown(); srv.server_close()
+            for k, v in old_env.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+        # 6) keychain_unlock zip-check strict CRC32 + magic verification
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import keychain_unlock as ku
+        zp = self.base / 'enc_test.zip'
+        try:
+            import pyzipper
+            with pyzipper.AESZipFile(str(zp), 'w', compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
+                zf.setpassword(b'17706223971')
+                zf.writestr('data.xlsx', b'PK\x03\x04' + b'0' * 32)
+            self.assertIsNone(ku._check_zip_password_strict(zp, 'wrongpass'))
+            ok_zip = ku._check_zip_password_strict(zp, '17706223971')
+            self.assertIsNotNone(ok_zip)
+            self.assertEqual(ok_zip['verified_member'], 'data.xlsx')
+        except ImportError:
+            pass
+        # 7) Verify P0 audit fixes: extra SKILL.md sections delivered, dot-ext matching,
+        #    pivot_notice/evidence_timezone/block_pitfalls survive incremental & block-switch prompts!
+        pf_experts._CACHE.clear()
+        p_sdb = pf_experts.prompt_payload({'text': 'mysql 备份订单'}, forced_expert='server_db')
+        self.assertTrue(any('数据恢复顺序' in k for k in p_sdb['packages'][0]['guidance']))
+        p_win = pf_experts.prompt_payload({'text': 'windows bitlocker'}, forced_expert='win_artifact')
+        self.assertTrue(any('Windows 加密卷与残留配置' in k for k in p_win['packages'][0]['guidance']))
+        p_mob = pf_experts.prompt_payload({'text': '手机备份'}, forced_expert='mobile_app_db')
+        self.assertIn('time_calc', p_mob['packages'][0]['guidance']['主路径'])
+        self.assertEqual(pf_experts.select({'text': '分析 memory.raw 获取进程'})[0], 'mem_forensics')
+        # Verify incremental & block-switch prompt lean dicts preserve pivot_notice / evidence_timezone / block_pitfalls
+        r1 = runtime.rows['Q1']
+        r1['role'] = 'solve'
+        r1['closing'] = False
+        runtime.specs['Q1']['text'] = '求手机最后开机时间（精确到秒）'
+        runtime.question_root_block['Q1'] = 'B1'
+        runtime._block_pitfalls['B1'] = ['TEST_PITFALL_1']
+        mids_q1 = sorted(runtime.content_scope({'qid': 'Q1'}))
+        src_k = str((runtime.content.raw_item(mids_q1[0]) or {}).get('source') or mids_q1[0]) if mids_q1 else 'src1'
+        runtime._evidence_tz_cache[src_k] = {'tz_name': 'Asia/Shanghai', 'utc_offset': 'UTC+8', 'origin': '/etc/timezone'}
+        class _DummyRec:
+            session_id = 's1'; sent_receipts = 0; block_id = 'B1'; block_switch_from = 'Q0'
+        book_r1 = rt.policy.ledger(r1)
+        book_r1['consec_miss'] = 4
+        book_r1['pivot_nudged'] = False
+        inc_txt = runtime.build_incremental_prompt(r1, _DummyRec())
+        self.assertIn('受阻自检', inc_txt)
+        book_r1['pivot_nudged'] = False
+        sw_txt = runtime.build_block_switch_prompt(r1, _DummyRec())
+        self.assertIn('受阻自检', sw_txt)
+        self.assertIn('TEST_PITFALL_1', sw_txt)
+        self.assertIn('Asia/Shanghai', sw_txt)
+        # Verify tools_index.json["local_tools"] uses uniform dict schema
+        ti = json.loads((runtime.meta_dir / 'tools_index.json').read_text(encoding='utf-8'))
+        self.assertTrue(ti['local_tools'])
+        for tk, tv in ti['local_tools'].items():
+            self.assertIsInstance(tv, dict, f'local_tools[{tk}] should be dict, got {type(tv)}')
+            self.assertIn('path', tv)
+            self.assertIn('kind', tv)
+            self.assertIn('iface', tv)
+        # Verify open_ended SKILL.md no longer has legacy STATUS: EXIT or work/QX/ wording
+        p_oe = pf_experts.prompt_payload({'text': '未知类型混合题'}, forced_expert='open_ended')
+        oe_guidance = json.dumps(p_oe['packages'][0]['guidance'], ensure_ascii=False)
+        self.assertNotIn('STATUS: EXIT', oe_guidance)
+        self.assertNotIn('work/QX/', oe_guidance)
+        self.assertIn('"name":"<expert_id>"', p_oe['packages'][0]['guidance']['主路径'])
 
 
 if __name__ == '__main__':

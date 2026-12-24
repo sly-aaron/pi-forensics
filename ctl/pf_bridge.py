@@ -1,6 +1,7 @@
 """Fenced interface between the coordinator and authorized content tools."""
 from __future__ import annotations
 import csv
+import gzip
 import hashlib
 import json
 import os
@@ -74,6 +75,7 @@ class ContentBridge:
         self.studies=ContentStudies({},self.work/'paged',check=runtime.cancelled,max_file=64*1024**2)
         self._sources={};self._items={};self._lc_sources={};self._labels={};self._source_probes={};self._probe_cache={}
         self._lc_extract_locks={};self._lc_extract_guard=threading.Lock()
+        self._lc_io_sems={};self._fs_index_locks={};self._fs_indexes={};self._lc_sidecar_missing=set()
         self.adapters=getattr(runtime,'adapters',None)
         p=runtime.task/'content-sources.json'
         config=json.loads(p.read_text(encoding='utf8')) if p.is_file() else {}
@@ -84,7 +86,7 @@ class ContentBridge:
             if not isinstance(raw,str) or not raw.strip():raise ValueError('content source path required: '+str(name))
             try:path=Path(raw).resolve(strict=True)
             except OSError as exc:raise ValueError('content source missing: '+str(name)) from exc
-            if not path.is_relative_to(Path(runtime.media_root).resolve()):
+            if not path.is_relative_to(runtime.media_root):
                 raise ValueError('content source outside material_root: '+str(name))
             typ=spec.get('kind')
             label=str(spec.get('label') or name)
@@ -244,12 +246,21 @@ class ContentBridge:
         size=row.get('size')
         return isinstance(size,int) and 0<=size<=limit
 
+    def _lc_io_sem(self, source_name):
+        with self._lc_extract_guard:
+            sem = self._lc_io_sems.get(source_name)
+            if sem is None:
+                sem = threading.Semaphore(3)
+                self._lc_io_sems[source_name] = sem
+            return sem
+
     def lc_list(self,mid,path='/'):
         row=self.raw_item(mid)
         if not row.get('lc'):raise ValueError('not an image source')
         lc=self._lc_sources.get(row['source'])
         if lc is None:raise ValueError('lovelycarve unavailable')
-        items=lc.listdir(path or '/')
+        with self._lc_io_sem(row['source']):
+            items=lc.listdir(path or '/')
         return items
 
     def raw_item(self,mid):
@@ -692,21 +703,172 @@ class ContentBridge:
                     os.chmod(blob, 0o666)
                 except OSError:
                     pass
-            if hasattr(lc,'extract_to'):
-                sz,sha=lc.extract_to(p,blob,max_bytes=max_bytes)
-            else:
-                data=lc.read(p,max_bytes=max_bytes)
-                if len(data)>max_bytes:raise ValueError('lc_read_too_large')
-                tmp_blob = cdir / f'.blob.{os.getpid()}.{threading.get_ident()}.tmp'
-                tmp_blob.write_bytes(data)
-                os.replace(tmp_blob, blob)
-                sz,sha=len(data),hashlib.sha256(data).hexdigest()
+            with self._lc_io_sem(row['source']):
+                if hasattr(lc,'extract_to'):
+                    sz,sha=lc.extract_to(p,blob,max_bytes=max_bytes)
+                else:
+                    data=lc.read(p,max_bytes=max_bytes)
+                    if len(data)>max_bytes:raise ValueError('lc_read_too_large')
+                    tmp_blob = cdir / f'.blob.{os.getpid()}.{threading.get_ident()}.tmp'
+                    tmp_blob.write_bytes(data)
+                    os.replace(tmp_blob, blob)
+                    sz,sha=len(data),hashlib.sha256(data).hexdigest()
             try:
                 os.chmod(blob, 0o444)
             except OSError:
                 pass
             atomic(meta_path,{'file':file,'path':p,'source_hash':src_hash,'size':sz,'sha256':sha})
             return blob, sz, sha
+
+    def lc_extract_sqlite_sidecars(self, file, path, max_bytes=128*1024*1024):
+        """Best-effort extract -wal and -shm sidecars for an image SQLite DB into shared disk cache."""
+        p = str(path or '')
+        base_low = Path(p).name.lower()
+        chromium_dbs = {
+            'history', 'cookies', 'login data', 'web data', 'top sites',
+            'shortcuts', 'favicons', 'media history', 'network action predictor',
+        }
+        if not (re.search(r'\.(?:db|sqlite|sqlite3|db3)$', base_low, re.I) or base_low in chromium_dbs):
+            return []
+        out = []
+        for suf in ('-wal', '-shm'):
+            sp = p + suf
+            miss_key = (file, sp)
+            with self._lc_extract_guard:
+                if miss_key in self._lc_sidecar_missing:
+                    continue
+            # Fast mounted existence check to avoid spawning CLI subprocesses for absent sidecars
+            mp = self.lc_mounted_path(file, sp)
+            if mp is not None and not mp.is_file():
+                with self._lc_extract_guard:
+                    self._lc_sidecar_missing.add(miss_key)
+                continue
+            try:
+                cpath, sz, sha = self.lc_extract_cached(file, sp, max_bytes=max_bytes)
+                if sz > 0:
+                    out.append((suf, cpath, sz, sha))
+                else:
+                    with self._lc_extract_guard:
+                        self._lc_sidecar_missing.add(miss_key)
+            except Exception:
+                with self._lc_extract_guard:
+                    self._lc_sidecar_missing.add(miss_key)
+                continue
+        return out
+
+    def ensure_fs_index(self, source_name, max_per_root=35000, max_depth=10):
+        """Build a single-flight gzipped JSONL directory index once per mounted image source.
+
+        Lazily initializes mounts if needed, enforces a per-partition entry cap so /part:1
+        never starves /part:2, and checks runtime cancellation while walking.
+        """
+        if source_name in self._fs_indexes:
+            idx_p = self._fs_indexes[source_name]
+            if idx_p and Path(idx_p).is_file():
+                return idx_p
+        lc = self._lc_sources.get(source_name)
+        if lc is None or not hasattr(lc, 'mounted_roots_map'):
+            return None
+        with self._lc_extract_guard:
+            lock = self._fs_index_locks.setdefault(source_name, threading.Lock())
+        with lock:
+            if source_name in self._fs_indexes:
+                idx_p = self._fs_indexes[source_name]
+                if idx_p and Path(idx_p).is_file():
+                    return idx_p
+            try:
+                if not getattr(lc, '_mounts', None) and hasattr(lc, '_ensure_mounts'):
+                    lc._ensure_mounts()
+                mounts = lc.mounted_roots_map() or {}
+            except Exception:
+                return None
+            if not mounts:
+                return None
+            ver = 'v1'
+            for r in self._sources.values():
+                if r.get('lc') and r.get('source') == source_name and r.get('source_hash'):
+                    ver = str(r['source_hash'])[:12]
+                    break
+            idx_dir = self.root / 'image-index' / f'{_safe_mount_name(source_name)}_{ver}'
+            idx_path = idx_dir / 'fs_index.jsonl.gz'
+            if idx_path.is_file() and idx_path.stat().st_size > 20:
+                self._fs_indexes[source_name] = str(idx_path)
+                return str(idx_path)
+            idx_dir.mkdir(parents=True, exist_ok=True)
+            skip_dirs = {
+                'winsxs', 'system volume information', 'node_modules',
+                '$patchcache$', 'servicing', 'assembly', 'installer',
+                'proc', 'sys', 'dev', 'run',
+            }
+            tmp_path = idx_dir / f'.fs_index.{os.getpid()}.{threading.get_ident()}.tmp'
+            check_cancel = getattr(self.runtime, 'cancelled', lambda: False)
+            try:
+                with self._lc_io_sem(source_name):
+                    with gzip.open(tmp_path, 'wt', encoding='utf-8', compresslevel=1) as gz:
+                        for vroot, host_root in sorted(mounts.items()):
+                            rp = Path(host_root)
+                            if not rp.is_dir():
+                                continue
+                            root_cnt = 0
+                            truncated = False
+                            base_depth = len(rp.parts)
+                            for dp, dn, fn in os.walk(str(rp), followlinks=False):
+                                if check_cancel():
+                                    raise InterruptedError('fs_index_cancelled')
+                                cur_p = Path(dp)
+                                depth = len(cur_p.parts) - base_depth
+                                if depth >= max_depth:
+                                    dn[:] = []
+                                else:
+                                    dn[:] = [d for d in dn if d.lower() not in skip_dirs]
+                                rel_dir = '' if depth == 0 else cur_p.relative_to(rp).as_posix()
+                                for name in fn:
+                                    rel = f'{rel_dir}/{name}' if rel_dir else name
+                                    sz = -1
+                                    try:
+                                        sz = (cur_p / name).stat().st_size
+                                    except OSError:
+                                        pass
+                                    gz.write(json.dumps({'r': vroot, 'p': rel, 's': sz}, ensure_ascii=False, separators=(',', ':')) + '\n')
+                                    root_cnt += 1
+                                    if root_cnt >= max_per_root:
+                                        truncated = True
+                                        break
+                                if truncated:
+                                    break
+                            if truncated:
+                                gz.write(json.dumps({'r': vroot, '_truncated': True, 'cap': max_per_root}, ensure_ascii=False, separators=(',', ':')) + '\n')
+                if idx_path.exists():
+                    try:
+                        os.chmod(idx_path, 0o666)
+                    except OSError:
+                        pass
+                os.replace(tmp_path, idx_path)
+                try:
+                    os.chmod(idx_path, 0o444)
+                except OSError:
+                    pass
+                self._fs_indexes[source_name] = str(idx_path)
+                return str(idx_path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return None
+
+    def image_indexes_view(self, allowed_sources=None):
+        """Return ready local fs_index.jsonl.gz paths per allowed mounted image source."""
+        out = {}
+        for name, lc in sorted(self._lc_sources.items()):
+            if allowed_sources is not None and name not in allowed_sources:
+                continue
+            if lc is None:
+                continue
+            p = self.ensure_fs_index(name)
+            if p:
+                out[name] = p
+        return out
 
     def lc_mounted_path(self,file,path):
         """Return read-only Dokan-mounted Path for an image entry if mounted.
@@ -725,13 +887,15 @@ class ContentBridge:
             return None
 
     def mounted_roots_view(self, allowed_sources=None):
-        """Return active read-only Dokan mount roots per source for compound scripts."""
+        """Return active read-only Dokan mount roots per source (lazily mounting if needed)."""
         out={}
         for name,lc in sorted(self._lc_sources.items()):
             if allowed_sources is not None and name not in allowed_sources:
                 continue
             if lc is not None and hasattr(lc,'mounted_roots_map'):
                 try:
+                    if not getattr(lc,'_mounts',None) and hasattr(lc,'_ensure_mounts'):
+                        lc._ensure_mounts()
                     m=lc.mounted_roots_map()
                     if m:out[name]=m
                 except Exception:

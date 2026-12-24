@@ -365,13 +365,13 @@ def prompt(spec: dict, role: str, catalog: list, tools: dict, observations: list
     if content_mode:
         parts.append(
             '【工具与工作区】control.content.files 的 id 为文件 ID（content 工具传 file，run_python/run_command 的 files 传 ID 列表，省略默认全授权非镜像文件）；'
-            '大镜像(E01/RAW)先看 control.image_tree（或 lc_list/lc_path/lc_analyze），传代码分析用 lc_files:[{"file":"镜像ID","path":"/part:N/..."}]，严禁将镜像 ID 放入 files。'
-            '命令用 python（非 python3）；同会话共享持久 scratch/，授权输入在 inputs/（manifest.json 含 mounted_roots 只读挂载与 meta_dir）；截断回执用 read_ref(call_id,offset/limit/query) 翻看；'
+            '大镜像(E01/RAW)先看 control.image_tree 与 inputs/manifest.json["image_indexes"]（已建本地 gzip 全盘目录索引 fs_index.jsonl.gz，搜文件直接读索引免 os.walk 挂载盘），传代码分析用 lc_files:[{"file":"镜像ID","path":"/part:N/..."}]（自动磁盘热缓存并成组附带 SQLite -wal/-shm），严禁将镜像 ID 放入 files。'
+            '命令用 python（非 python3）；同会话共享持久 scratch/，授权输入在 inputs/（manifest.json 含 mounted_roots 只读挂载、image_indexes 与 meta_dir）；截断回执用 read_ref(call_id,offset/limit/query) 翻看；'
             '看图识字优先用内置 view_image(file/lc_file/scratch_path,question) 直接调用多模态视觉（自动回退RapidOCR），时间戳换算/时差直接用内置 time_calc(value,unit,to_tz,diff_with)。\n'
         )
         parts.append(
-            '【高效工具与防超时】可用适配器见 control.adapters，完整路径/参数见 PF_META_DIR/tools_index.json（含 mysql_ibd_reader、keychain_unlock、png_repair 等，遇镜像内嵌流量/隐写/数据库/逆向等子载体可同会话调 {"action":"load_expert","name":"<expert_id>"} 读专项手册，勿猜外部CLI作tool名）；'
-            '视频元信息用 run_adapter("ffprobe")；注册表禁止 RegistryHive.recurse_subkeys()，用 run_adapter("regipy",key=...) 或 hive.get_key()；大 EVTX(>5MiB) 用 run_adapter("hayabusa"/"chainsaw")。\n'
+            '【高效工具与防超时】可用适配器见 control.adapters，完整路径/参数见 PF_META_DIR/tools_index.json（含 win_triage、mysql_ibd_reader、keychain_unlock、png_repair、db_inventory、bitlocker_keys 等，遇镜像内嵌流量/隐写/数据库/逆向等子载体可同会话调 {"action":"load_expert","name":"<expert_id>"} 读专项手册，勿猜外部CLI作tool名）；'
+            '视频元信息用 run_adapter("ffprobe")；注册表禁止 RegistryHive.recurse_subkeys()，用 run_adapter("regipy",key=...) 或 win_triage.py / hive.get_key()；大 EVTX(>5MiB) 用 run_adapter("hayabusa"/"chainsaw")。\n'
         )
     if free_mode:
         parts.append(
@@ -832,7 +832,7 @@ def _decide_core(spec: dict, solve: dict, verify: dict, solve_receipts: list[dic
             # Mid-confidence solve (0.65..0.79) independently confirmed by high-confidence
             # blind verify (>=0.85) with exact recomputable receipts promotes to L2 verified_light.
             if a_ok and b_ok and not has_alt and solve['confidence'] >= 0.65 and verify['confidence'] >= 0.85:
-                pct = max(80, min(90, int(round(verify['confidence'] * 100)) - 6))
+                pct = max(80, min(88, int(round(verify['confidence'] * 100)) - 7))
                 result = _result(
                     'verified_light',
                     '双方独立复算一致（盲验高置信确认中置信求解，记为轻验证 L2）',
@@ -913,10 +913,14 @@ def decide(spec: dict, solve: dict, verify: dict, solve_receipts: list[dict],
                            float(result.get('conf') or 0.))
     if profile == 'time_normalized' and spec.get('answer_type') in ('time', 'datetime'):
         ofmt = str(spec.get('output_format') or '').strip()
+        qtxt_t = str(spec.get('text') or '')
+        m_ex_t = re.search(r'[【\[（(]\s*(?:答案格式|格式示例|格式要求|输出格式)\s*[：:]\s*([^】\]）)\n]{2,60})', qtxt_t)
+        fmt_sample = ofmt or (m_ex_t.group(1).strip() if m_ex_t else '')
         tzless_fmt = bool(
-            ofmt
-            and re.search(r'(?:YYYY|YY)[-/.年]M{1,2}[-/.月]D{1,2}', ofmt, re.I)
-            and not re.search(r'(?:Z|UTC|GMT|[+-]\d{2}|时区|offset)', ofmt, re.I)
+            fmt_sample
+            and (re.search(r'(?:YYYY|YY)[-/.年]M{1,2}[-/.月]D{1,2}', fmt_sample, re.I)
+                 or re.search(r'\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b', fmt_sample))
+            and not re.search(r'(?:Z|UTC|GMT|[+-]\d{2}|时区|offset)', fmt_sample, re.I)
         )
         if not tzless_fmt:
             try:

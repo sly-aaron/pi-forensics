@@ -322,7 +322,15 @@ def parse_prefetch_file(path: Path) -> dict[str, Any]:
             ts = _filetime_to_utc(ft)
             if ts:
                 last_runs.append(ts)
-        rc_off = 200 if version == 30 and struct.unpack_from("<I", raw, 200)[0] < 1_000_000 else 208
+        # Prefetch v30 v2 (Win10 1903+) & v31 (Win11) have FileMetricsOffset==0x128 -> run_count at 200;
+        # Prefetch v26 & v30 v1 (Win10 pre-1903) have FileMetricsOffset==0x130 -> run_count at 208.
+        fm_off = struct.unpack_from("<I", raw, 84)[0] if len(raw) >= 88 else 0
+        if version == 31 or (version == 30 and fm_off == 0x128):
+            rc_off = 200
+        elif version == 30 and fm_off == 0x130:
+            rc_off = 208
+        else:
+            rc_off = 200 if version in (30, 31) else 208
         if rc_off + 4 <= len(raw):
             run_count = struct.unpack_from("<I", raw, rc_off)[0]
     return {
@@ -349,8 +357,12 @@ def _unix_to_utc(ts: Any) -> str | None:
 
 
 def parse_timeline_db(db_path: Path, keyword: str = "", limit: int = 200) -> dict[str, Any]:
-    uri = db_path.resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    uri = db_path.resolve().as_uri()
+    try:
+        conn = sqlite3.connect(uri + "?mode=ro", uri=True)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True)
     kw = keyword.casefold().strip()
     entries: list[dict[str, Any]] = []
     try:
@@ -417,10 +429,12 @@ def scan_leveldb(root_dir: Path, keyword: str = "", limit: int = 100) -> dict[st
     vaults: list[dict[str, Any]] = []
     hits: list[dict[str, Any]] = []
     kw_b = keyword.encode("utf-8") if keyword else b""
+    kw_u16 = keyword.encode("utf-16le") if keyword else b""
     files = sorted(p for p in root_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".ldb", ".log"))
     for fp in files:
         try:
-            raw = fp.read_bytes()
+            with fp.open("rb") as fh:
+                raw = fh.read(32 * 1024 * 1024)
         except OSError:
             continue
         for m in re.finditer(rb"\b0x[0-9a-fA-F]{40}\b", raw):
@@ -438,8 +452,19 @@ def scan_leveldb(root_dir: Path, keyword: str = "", limit: int = 100) -> dict[st
                     break
                 snip = raw[max(0, pos - 60) : min(len(raw), pos + len(kw_b) + 120)].decode("utf-8", "replace")
                 snip = re.sub(r"[\x00-\x1f]+", " ", snip).strip()
-                hits.append({"file": fp.name, "offset": pos, "snippet": snip[:240]})
+                hits.append({"file": fp.name, "offset": pos, "encoding": "utf-8", "snippet": snip[:240]})
                 idx = pos + len(kw_b)
+            # Also search UTF-16LE (Chromium/Electron IndexedDB stores JS strings as UTF-16LE!)
+            if kw_u16 and len(hits) < limit:
+                idx16 = 0
+                while len(hits) < limit:
+                    pos = raw.find(kw_u16, idx16)
+                    if pos < 0:
+                        break
+                    snip = raw[max(0, pos - 100) : min(len(raw), pos + len(kw_u16) + 200)].decode("utf-16le", "replace")
+                    snip = re.sub(r"[\x00-\x1f]+", " ", snip).strip()
+                    hits.append({"file": fp.name, "offset": pos, "encoding": "utf-16le", "snippet": snip[:240]})
+                    idx16 = pos + len(kw_u16)
     return {
         "dir": str(root_dir),
         "files_scanned": len(files),

@@ -2,12 +2,12 @@
 
 2026-12-17 · 事实状态文档（与设计框架、运行手册分开）
 
-> 2026-12-23 更新：完成动态分块 v2 在线/离线统一修复、新增逆向/恶意样本分诊（`tools/malware_triage.py`）与受损 PNG 修复（`tools/png_repair.py`）工具及全量代码 5 路深度审计加固，最新离线验收 **273 项全部通过**；详见 §10 与 [AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md](AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md)。
+> 2026-12-24 更新：完成全量三路代码审计加固（修复专家自定义章节透传、增量/切题控制字段透传、时区探测/回放预挂载/视觉 `auth.json` 鉴权与容灾、MySQL 8.0 binlog/Prefetch v30/LevelDB UTF-16LE/SQLite `-wal` 侧车、`keychain_unlock zip-check`）、格式温控热反馈、防锚定转向与 P2 卫生清理（GUI `--model-mode` / 现代 runtime `Finalize` / 新遥测指标、统一 `tools_index.json` 字典结构、现代化 `open_ended/SKILL.md`），最新离线验收 **285 项全部通过**；详见 §10 与 [AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md](AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md)。
 
 本文回答三个问题：**当前代码里到底实现了什么、哪个文件负责什么、离设计目标还差多少**。
 - 设计原理与目标见 [PROJECT-FRAMEWORK-DESIGN.md](PROJECT-FRAMEWORK-DESIGN.md)
 - 运行命令与参数见 [PROJECT-OVERVIEW-AND-RUNBOOK.md](PROJECT-OVERVIEW-AND-RUNBOOK.md)
-- 最新离线验收基线：**273 项通过**（2026-12-23）（`python -I -B -X utf8 scripts/accept_runtime.py`）
+- 最新离线验收基线：**285 项通过**（2026-12-24）（`python -I -B -X utf8 scripts/accept_runtime.py` + `scripts/test_governance.py` `GOVERNANCE_OK`）
 
 > 口径：只把代码里真实存在、且能被测试或回执验证的行为算“已实现”；设计文档中的未来目标不当作现状。历史比赛轮次（旧内核 128/82 题）与本轮程序主控运行不混算。
 
@@ -245,3 +245,9 @@
   - 新增 `tools/malware_triage.py`（PE/ELF/APK 只读静态分诊 + IOC/加壳/权限识别，已加固流式哈希与内存上限）与 `tools/png_repair.py`（受损 PNG IHDR CRC 爆破修复 + IDAT 增量解压抢救 + 解压字节上限防护），同步增强 `.agents/skills/chains/{reverse,file_stego,mem_forensics}` 专家手册与 `shared_facts.json` 跨题事实复用通道；
   - 全面修复 5 路代码审计确认的并发死锁（窗口外失败依赖级联、`solve_first` 依赖循环、`global_closing` 漏冻结）、线程安全（`SessionManager`/`pf_rpc`/`ToolGateway`/`Runtime` 锁与句柄清理）、证据隔离（取消可写 `lc-cache` 硬链接、封堵挂载符号链接越界与路径穿越、修复 `sources_intact` fail-closed）、核心算法（`pf_workbench` 布尔/`ne`/`None`/`limit`/`concat(sep)`、`pf_formats` BitLocker/OOXML/DOCTYPE/PE 优先级/截断 UTF-8、`pf_reason` 浮点提取/小数位误判/非选择题禁止换位等价、`pf_script` 切片与首步取消、`pf_experts` 英文词边界路由）以及 GUI/CLI 安全加固（`safe_qid`/`safe_task_name`、`/api/text` 目录边界、CSRF 同源校验、10 MiB body 上限、`discover_models` SSRF 凭据防外泄、前端 `data-*` 事件委托防 XSS、导出 ZIP 补齐 `runtime/`、源码零硬编码本机路径）；
   - 离线统一验收：`python -I -B -X utf8 scripts/accept_runtime.py` → **`273 / 273` 全部通过**（19 套 0 失败，含 6 组新增审计回归测试）+ `scripts/test_governance.py` → `GOVERNANCE_OK`。
+- **2026-12-24 全量三路审计加固、工具链深化与 P2 对齐（已落地，285/285 PASS）**：
+  - **静默断链闭环**：`pf_experts.py` 透传 `SKILL.md` 全部自定义章节并将安全上限提至 `4000` 字符（不再截断 `mobile_app_db` 等手册）、修复 `.raw/.mem/.dmp/.vmem` 带点后缀匹配并清理旧 `STATUS: EXIT` 提示；`pf_runtime.py` 补全 `build_incremental_prompt()` / `build_block_switch_prompt()` 的 `pivot_notice` / `evidence_timezone` / `block_pitfalls` 透传、补齐 `import sys` 修复 Windows `SYSTEM` Hive 时区探测、修复 `_harvest_partial_clues_to_shared_facts()` 防覆写与防递归自污染、阻止分层快通道/零模型直出/全局收口误降级带下游依赖的前置题；
+  - **温控反馈与精准防卡死**：启发式格式偏差改为单次会话内温控热反馈（`soft_fmt_nudged < 1`）；防锚定转向按连续 4 次失败/空结果温和触发（`consec_miss >= 4`，覆盖 `tool:batch`）；移除冗余截断循环死代码（精确重复调用由 `duplicates` 统一拦截）；`pf_rpc.py` 增强 DSML/fenced-JSON 兜底并跳过空行；
+  - **视觉、缓存与取证工具**：`pf_content_io.py` 修复 `view_image` 读取同级 `auth.json` 真实凭据、视觉/OCR 分锁、双候选容灾与多尺度 RapidOCR 兜底，并修复跨跑 `_replay_exec()` 预挂载；`pf_bridge.py` / `pf_exec.py` 按需触发 `_ensure_mounts()`、按分区 35k 上限建索引、支持无后缀 Chromium DB 与 SQLite `-wal/-shm` 侧车负缓存；`tools/{db_inventory,win_triage,keychain_unlock,mysql_ibd_reader}.py` 修复 MySQL 8.0 `binlog.000001`、Prefetch v30/v31、LevelDB UTF-16LE、ZipCrypto 严格 `zip-check`（含防 Zip Slip）与 InnoDB 溢出 BLOB 长度；
+  - **P2 卫生与 GUI 对齐**：GUI 补全 `--model-mode`、现代 runtime `Finalize`（支持 L3+L2 归档生成 `final-answers/` 与 `writeup.md`）及概览遥测指标（快通/轻复核/直出/转向/验密拦截）；统一 `tools_index.json["local_tools"]` 为规范字典结构；重写 `open_ended/SKILL.md` 对齐现代 JSON 工具契约；清理废弃 `tools/cache_extract.py`；
+  - 离线统一验收：`python -I -B -X utf8 scripts/accept_runtime.py` → **`285 / 285` 全部通过**（19 套 0 失败）+ `scripts/test_governance.py` → `GOVERNANCE_OK`。

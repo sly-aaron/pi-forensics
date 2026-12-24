@@ -663,9 +663,9 @@ def _parse_compact_record(page: bytes, rec_off: int, pk_cols: list[dict[str, Any
             b2 = page[cur_hdr]
             cur_hdr -= 1
             if b1 & 0x40:
-                # External off-page pointer (20B reference + local prefix)
-                vlen = ((b1 & 0x3F) << 8) | b2
-                var_lens[c["name"]] = vlen + 20
+                # External off-page pointer: 14-bit length in InnoDB COMPACT/DYNAMIC
+                # already includes the trailing 20-byte external page pointer.
+                var_lens[c["name"]] = ((b1 & 0x3F) << 8) | b2
             else:
                 var_lens[c["name"]] = ((b1 & 0x3F) << 8) | b2
         else:
