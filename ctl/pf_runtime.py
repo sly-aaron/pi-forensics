@@ -933,7 +933,7 @@ class Runtime(GatesMixin, PromptsMixin, SchedulerMixin):
             if has_real_heavy:
                 try:
                     import pf_prestudy
-                    self.prestudy = pf_prestudy.run_case_prestudy(self, max_seconds=35.0) or {}
+                    self.prestudy = pf_prestudy.run_case_prestudy(self, max_seconds=60.0) or {}
                 except Exception:
                     self.prestudy = {}
             # Prestudy already ran LC 1.7 index/find/plugins or archive index/DB extraction:
@@ -2281,6 +2281,18 @@ class Runtime(GatesMixin, PromptsMixin, SchedulerMixin):
                     self.loop()
                 if self.cancelled():
                     self.state = 'expired' if time.monotonic() >= self.end else 'cancelled'
+                    if (self.state == 'expired' and self.verify_mode == 'tiered'
+                            and not getattr(self, '_closed_early', False)
+                            and not self.halt.is_set() and not self.stopfile.exists()):
+                        # Rescue already-solved high-confidence drafted/verifying answers before exiting expired.
+                        prev_end = self.end
+                        try:
+                            self.end = time.monotonic() + 30.0
+                            self._finalize_global_closing()
+                        except Exception:
+                            pass
+                        finally:
+                            self.end = prev_end
                 else:
                     self.freeze()
                     self.state = 'partial' if any(r['status'] not in ('verified','drafted') for r in self.rows.values()) else 'completed'
@@ -2289,6 +2301,17 @@ class Runtime(GatesMixin, PromptsMixin, SchedulerMixin):
                     self.state = 'failed'
                     raise
                 self.state = 'expired' if time.monotonic() >= self.end else 'cancelled'
+                if (self.state == 'expired' and self.verify_mode == 'tiered'
+                        and not getattr(self, '_closed_early', False)
+                        and not self.halt.is_set() and not self.stopfile.exists()):
+                    prev_end = self.end
+                    try:
+                        self.end = time.monotonic() + 30.0
+                        self._finalize_global_closing()
+                    except Exception:
+                        pass
+                    finally:
+                        self.end = prev_end
             except BaseException:
                 self.state = 'failed'
                 raise

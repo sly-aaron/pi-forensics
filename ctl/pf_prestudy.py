@@ -27,8 +27,15 @@ from typing import Any
 from pf_store import atomic
 
 _SUBPROC_KW = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)} if os.name == 'nt' else {}
-_MAX_EXTRACT_TOTAL_BYTES = 120 * 1024 * 1024
+_MAX_EXTRACT_TOTAL_BYTES = 900 * 1024 * 1024
+_MAX_ARCHIVE_FULL_BYTES = 1200 * 1024 * 1024
 _MAX_SINGLE_EXTRACT_BYTES = 40 * 1024 * 1024
+_LARGE_MEDIA_SKIP_BYTES = 4 * 1024 * 1024
+_HUGE_MEDIA_EXTS = {
+    '.mp4', '.mov', '.avi', '.mkv', '.m4v', '.wmv', '.flv', '.webm',
+    '.mp3', '.wav', '.flac', '.aac', '.m4a', '.ogg',
+    '.ipa', '.apk', '.dmg', '.iso', '.e01', '.ex01', '.vmdk', '.vhd', '.vhdx', '.raw', '.dd', '.img', '.pkg',
+}
 
 _CORE_ARCHIVE_BASENAMES = {
     'callhistory.storedata', 'callhistory.storedata-wal', 'callhistory.storedata-shm',
@@ -54,7 +61,20 @@ _OS_NOISE_PARTS = (
     '/var/lib/apt/', '/var/lib/dpkg/', '/linglong/layers/', '/windows/winsxs/',
     '/windows/system32/', '/windows/syswow64/', 'node_modules/', '__pycache__/',
     '/site-packages/', '/dist-packages/',
+    '/userfonts/', '/fontassets/', '/assetsv2/', '/mobileasset/', '/mediaanalysisd/',
+    '/library/caches/', '/intelligenceplatform/',
 )
+_BLOAT_EXTS = {'.ttc', '.ttf', '.otf', '.woff', '.woff2', '.car', '.dylib', '.framework'}
+_FORENSIC_TEXT_DB_EXTS = {
+    '.db', '.sqlite', '.sqlite3', '.storedata', '.mdb', '.plist', '.json', '.xml',
+    '.txt', '.log', '.csv', '.tsv', '.html', '.htm', '.md', '.conf', '.ini', '.cfg',
+    '.vcf', '.ics', '.eml', '.msg', '.wal', '.shm', '.sql', '.ldb', '.realm',
+}
+_FORENSIC_DOC_IMG_EXTS = {
+    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+    '.png', '.jpg', '.jpeg', '.heic', '.webp', '.gif', '.bmp', '.svg',
+    '.zip', '.rar', '.7z', '.tar', '.gz',
+}
 _NGINX_BOILER = {
     'koi-utf', 'koi-win', 'win-utf', 'mime.types', 'fastcgi_params', 'fastcgi.conf',
     'proxy_params', 'scgi_params', 'uwsgi_params',
@@ -118,13 +138,47 @@ def _is_core_archive_member(rel_path: str, size: int) -> bool:
     return False
 
 
+def _should_skip_full_extract_member(rel_path: str, size: int) -> bool:
+    """Return True only for unsafe paths, OS/font/cache noise, or oversized media/image blobs."""
+    norm_p = rel_path.replace('\\', '/')
+    if norm_p.startswith('/') or '..' in norm_p.split('/') or ':' in norm_p.split('/')[0]:
+        return True
+    if size < 0 or size > _MAX_SINGLE_EXTRACT_BYTES:
+        return True
+    low = norm_p.lower()
+    low_rooted = '/' + low.lstrip('/')
+    if any(nd in low_rooted for nd in _OS_NOISE_PARTS):
+        return True
+    ext = Path(low).suffix
+    if ext in _BLOAT_EXTS:
+        return True
+    if ext in _HUGE_MEDIA_EXTS and size > _LARGE_MEDIA_SKIP_BYTES:
+        return True
+    return False
+
+
+def _archive_member_priority(rel_path: str, size: int) -> tuple[int, int]:
+    """Rank forensic value BEFORE filling extraction byte budget so fonts/blobs never starve DBs/plists."""
+    low = rel_path.replace('\\', '/').lower()
+    base = low.rsplit('/', 1)[-1]
+    ext = Path(base).suffix
+    if base in _CORE_ARCHIVE_BASENAMES or base.endswith(('-wal', '-shm')):
+        return (0, size)
+    if ext in _FORENSIC_TEXT_DB_EXTS:
+        return (1, size)
+    if ext in _FORENSIC_DOC_IMG_EXTS:
+        return (2, size)
+    return (3, size)
+
+
 def _prestudy_archive(src_name: str, orig_path: Path, out_dir: Path, check_cancel) -> dict[str, Any] | None:
-    """Build archive_index.txt and pre-extract core forensic DBs/plists (bounded, read-only)."""
+    """Build archive_index.txt and pre-extract archive contents (full non-huge-media for <=1.2GiB archives)."""
     summary_p = out_dir / 'summary.json'
+    orig_size = orig_path.stat().st_size
     if summary_p.is_file():
         try:
             loaded = json.loads(summary_p.read_text(encoding='utf-8'))
-            if isinstance(loaded, dict) and loaded.get('_v') == 1 and loaded.get('source_size') == orig_path.stat().st_size:
+            if isinstance(loaded, dict) and loaded.get('_v') == 2 and loaded.get('source_size') == orig_size:
                 return loaded
         except Exception:
             pass
@@ -135,6 +189,8 @@ def _prestudy_archive(src_name: str, orig_path: Path, out_dir: Path, check_cance
     entries: list[tuple[str, int]] = []
     sz_bin = ''
     selected: list[str] = []
+    skipped_large: list[str] = []
+    full_mode = bool(orig_size <= _MAX_ARCHIVE_FULL_BYTES)
 
     if low_name.endswith('.zip'):
         try:
@@ -146,24 +202,31 @@ def _prestudy_archive(src_name: str, orig_path: Path, out_dir: Path, check_cance
                         entries.append((info.filename, int(info.file_size or 0)))
                 idx_p.write_text('\n'.join(f'{p}\t{s}' for p, s in entries), encoding='utf-8')
                 total_b = 0
-                for info in zf.infolist():
-                    if info.is_dir() or (info.flag_bits & 0x1):
+                ranked_z = sorted(
+                    (i for i in zf.infolist() if not i.is_dir() and not (i.flag_bits & 0x1)),
+                    key=lambda i: _archive_member_priority(i.filename, int(i.file_size or 0)),
+                )
+                for info in ranked_z:
+                    safe_rel = info.filename.replace('\\', '/').lstrip('/')
+                    if '..' in safe_rel.split('/'):
                         continue
-                    if _is_core_archive_member(info.filename, info.file_size):
-                        if total_b + info.file_size > _MAX_EXTRACT_TOTAL_BYTES:
-                            continue
-                        safe_rel = info.filename.replace('\\', '/').lstrip('/')
-                        if '..' in safe_rel.split('/'):
-                            continue
-                        dest = ext_dir / safe_rel
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        try:
-                            with zf.open(info, 'r') as src_f, dest.open('wb') as dst_f:
-                                shutil.copyfileobj(src_f, dst_f)
-                            selected.append(str(dest))
-                            total_b += info.file_size
-                        except Exception:
-                            pass
+                    want = (not _should_skip_full_extract_member(info.filename, info.file_size)) if full_mode else _is_core_archive_member(info.filename, info.file_size)
+                    if not want:
+                        if full_mode and info.file_size > _LARGE_MEDIA_SKIP_BYTES:
+                            skipped_large.append(info.filename)
+                        continue
+                    if total_b + info.file_size > _MAX_EXTRACT_TOTAL_BYTES:
+                        skipped_large.append(info.filename)
+                        continue
+                    dest = ext_dir / safe_rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        with zf.open(info, 'r') as src_f, dest.open('wb') as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                        selected.append(str(dest))
+                        total_b += info.file_size
+                    except Exception:
+                        pass
         except Exception:
             return None
     elif low_name.endswith(('.rar', '.7z')):
@@ -172,7 +235,7 @@ def _prestudy_archive(src_name: str, orig_path: Path, out_dir: Path, check_cance
             return None
         try:
             cp = subprocess.run([sz_bin, 'l', '-slt', '-sccUTF-8', str(orig_path)],
-                                capture_output=True, text=True, timeout=15,
+                                capture_output=True, text=True, timeout=20,
                                 encoding='utf-8', errors='replace', **_SUBPROC_KW)
             if cp.returncode != 0 or not cp.stdout:
                 return None
@@ -197,22 +260,45 @@ def _prestudy_archive(src_name: str, orig_path: Path, out_dir: Path, check_cance
                 entries = entries[1:]
             idx_p.write_text('\n'.join(f'{p}\t{s}' for p, s in entries), encoding='utf-8')
             want_paths: list[str] = []
+            exclude_paths: list[str] = []
+            unsafe_present = False
             total_b = 0
-            for p, s in entries:
+            # Prioritize forensic DBs/plists/docs/images & smallest files first so big blobs never starve real evidence
+            ranked_entries = sorted(entries, key=lambda ps: _archive_member_priority(ps[0], ps[1]))
+            for p, s in ranked_entries:
                 norm_p = p.replace('\\', '/')
                 if norm_p.startswith('/') or '..' in norm_p.split('/') or ':' in norm_p.split('/')[0]:
+                    unsafe_present = True
                     continue
-                if _is_core_archive_member(p, s) and total_b + s <= _MAX_EXTRACT_TOTAL_BYTES:
-                    want_paths.append(p)
-                    total_b += s
+                if full_mode:
+                    if _should_skip_full_extract_member(p, s) or (total_b + s > _MAX_EXTRACT_TOTAL_BYTES):
+                        exclude_paths.append(p)
+                        skipped_large.append(p)
+                    else:
+                        want_paths.append(p)
+                        total_b += s
+                else:
+                    if _is_core_archive_member(p, s) and total_b + s <= _MAX_EXTRACT_TOTAL_BYTES:
+                        want_paths.append(p)
+                        total_b += s
             if want_paths and not check_cancel():
                 ext_dir.mkdir(parents=True, exist_ok=True)
                 listfile = out_dir / '_extract_list.txt'
-                listfile.write_text('\n'.join(want_paths), encoding='utf-8')
+                excludefile = out_dir / '_exclude_list.txt'
                 try:
+                    # Fast path: when full_mode has no unsafe paths and few exclusions,
+                    # single-pass `7z x` with `-xr@excludefile` is 5-10x faster than a 10,000-line `@listfile`!
+                    if full_mode and not unsafe_present and len(exclude_paths) <= 500:
+                        cmd = [sz_bin, 'x', '-y', '-p-', '-scsUTF-8', f'-o{ext_dir}', str(orig_path)]
+                        if exclude_paths:
+                            excludefile.write_text('\n'.join(exclude_paths), encoding='utf-8')
+                            cmd.append(f'-x@{excludefile}')
+                    else:
+                        listfile.write_text('\n'.join(want_paths), encoding='utf-8')
+                        cmd = [sz_bin, 'x', '-y', '-p-', '-scsUTF-8', f'-o{ext_dir}', str(orig_path), f'@{listfile}']
                     cp2 = subprocess.run(
-                        [sz_bin, 'x', '-y', '-p-', '-scsUTF-8', f'-o{ext_dir}', str(orig_path), f'@{listfile}'],
-                        capture_output=True, text=True, timeout=20,
+                        cmd,
+                        capture_output=True, text=True, timeout=45,
                         encoding='utf-8', errors='replace', **_SUBPROC_KW,
                     )
                     if cp2.returncode in (0, 1):
@@ -220,10 +306,11 @@ def _prestudy_archive(src_name: str, orig_path: Path, out_dir: Path, check_cance
                             if fp.is_file():
                                 selected.append(str(fp))
                 finally:
-                    try:
-                        listfile.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    for tf in (listfile, excludefile):
+                        try:
+                            tf.unlink(missing_ok=True)
+                        except OSError:
+                            pass
         except Exception:
             return None
     else:
@@ -235,15 +322,25 @@ def _prestudy_archive(src_name: str, orig_path: Path, out_dir: Path, check_cance
         ),
         len(p), p.lower()
     ))
+    full_ok = bool(full_mode and len(selected) >= max(1, len(entries) - len(skipped_large) - 5))
     doc = {
-        '_v': 1,
+        '_v': 2,
         'source': src_name,
-        'source_size': orig_path.stat().st_size,
+        'source_size': orig_size,
         'total_entries': len(entries),
         'archive_index': str(idx_p),
         'extracted_dir': str(ext_dir) if selected else '',
         'extracted_count': len(selected),
+        'full_non_media_extract': full_ok,
+        'skipped_large_media_count': len(skipped_large),
+        'skipped_large_media_sample': skipped_large[:10],
         'extracted_files': selected[:30],
+        'extract_note': (
+            f'已全量预解包 {len(selected)}/{len(entries)} 个非大媒体文件到 extracted_dir，可直接检索所有 DB/plist/App 沙箱；'
+            + (f'仅跳过 {len(skipped_large)} 个大媒体/超大文件，如需某文件可用 7z x 按需单解。' if skipped_large else '全部文件均已就绪，无需重复解压原归档。')
+            if full_ok else
+            f'仅预解包核心文件 {len(selected)}/{len(entries)} 个；若在 extracted_dir 找不到目标文件，务必先查 archive_index 再用 7z x 从原归档补解！'
+        ),
     }
     if sz_bin:
         doc['7z_path'] = sz_bin
