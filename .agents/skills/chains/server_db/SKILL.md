@@ -26,17 +26,11 @@ description: 服务器与数据库链。适用于 /var/lib/mysql、Web 根目录
 
 ## 数据恢复顺序（先选对 artifact，再谈恢复）
 
-0. 先跑 `python -I <项目根>/tools/db_inventory.py --root <目录>`，列出所有
-   `.sql/.sql.gz/ibd/ibdata/mysql-bin/frm/myd/myi/sqlite`，看表名、年份、大小。
-1. **完整备份/dump 优先**：选覆盖题目时间段的完整备份；空 gzip、旧年份 dump、
-   示例库不能当答案。
-2. **数据目录**：复制一份，再用临时 `mysqld --innodb-force-recovery=1..6`
-   启动只读实例；不要在原检材上起库。
-3. **binlog**：`mysqlbinlog --no-defaults` 解析；binlog 可能只覆盖部分时间段。
-4. **删除页/无对齐碎片**：只作最后手段；残页数值必须标残留，不能当稳定答案；
-   行/状态/金额无法完整复算时判 insufficient。
-5. **账号/应用映射**：`pre_account/pre_apps/pre_tools` 缺失时，先找订单行里的
-   外键/名称字段或 binlog，不要凭空映射。
+0. 先跑 `tools/db_inventory.py --root <目录>`，列出所有 `.sql/.sql.gz/ibd/ibdata/mysql-bin/frm/myd/myi/sqlite`，核对表名、年份与大小。
+1. **完整备份/dump 优先**：选覆盖题目时间段的完整备份；空 gzip、旧年份 dump、示例库不能当答案。
+2. **免启动物理直读 `.ibd`/`.frm`（首选，含已删记录恢复！）**：无需启动 `mysqld`！从 `PF_META_DIR/tools_index.json["local_tools"]["mysql_ibd_reader"]` 调 `python mysql_ibd_reader.py export --ibd <t.ibd> [--frm <t.frm>] --out scratch/<t>.sqlite`（自动支持 MySQL 8.0 页内 SDI 与 MySQL 5.7 `.frm`，导出 SQLite 并保留 `_page`/`_offset`/`_deleted`，其中 `_deleted=1` 即为物理页已删记录！）。仅当 `.ibd` 加密或非标结构时再复制目录起临时只读 `mysqld --innodb-force-recovery`。
+3. **binlog 行事件解析（还原篡改前后值）**：用 `python mysql_ibd_reader.py binlog --input <binlog.000xxx> --out scratch/binlog.sqlite` 免 `mysqlbinlog` 直接提取 `QUERY` 与 `WRITE/UPDATE/DELETE_ROWS` 前后镜像（`before_json`/`after_json`）。
+4. **账号/应用映射**：缺失映射表时先查订单外键或 binlog，不可凭空映射；残页无对齐碎片只作最后手段。
 
 ## 分支
 

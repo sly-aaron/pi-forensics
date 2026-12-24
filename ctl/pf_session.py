@@ -38,6 +38,58 @@ _FLAGS = (
     "--no-themes", "--no-context-files", "--no-approve", "--offline",
     "--system-prompt", "Return exactly one JSON action object. Do not call tools.",
 )
+_PI_CAPS_CACHE: dict[tuple[str, int, int], dict[str, bool]] = {}
+
+
+def pi_cli_caps(binary: str) -> dict[str, bool]:
+    """Detect optional Pi CLI flags/subcommands supported by *binary*.
+
+    Only narrows capabilities when ``binary --help`` actually prints Pi's own
+    CLI help (identified by ``--no-tools`` and ``--no-session``). Non-Pi
+    executables (such as Python test stubs) retain all default flags.
+    """
+    full = {"no_mcp": True, "no_approve": True, "session_id": True, "auth_check": True}
+    try:
+        path = os.path.abspath(binary)
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return full
+    cached = _PI_CAPS_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    caps = dict(full)
+    try:
+        proc = subprocess.run(
+            [path, "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if "--no-tools" in help_text and "--no-session" in help_text:
+            caps["no_mcp"] = "--no-mcp" in help_text
+            caps["no_approve"] = "--no-approve" in help_text
+            caps["session_id"] = "--session-id" in help_text
+            caps["auth_check"] = bool(re.search(r"^\s*pi\s+auth\b", help_text, re.M))
+    except Exception:
+        pass
+    _PI_CAPS_CACHE[key] = caps
+    return dict(caps)
+
+
+def filter_pi_flags(binary: str, flags) -> list[str]:
+    """Drop optional Pi CLI flags unsupported by the installed *binary*."""
+    caps = pi_cli_caps(binary)
+    drop: set[str] = set()
+    if not caps["no_mcp"]:
+        drop.add("--no-mcp")
+    if not caps["no_approve"]:
+        drop.add("--no-approve")
+    return [f for f in flags if f not in drop]
 _RATE = re.compile(
     r"\b429\b|too many requests|rate[ _-]?limit(?:ed|ing|[ _-]?(?:exceeded|error))?\b|请求过于频繁|限流", re.I
 )
@@ -290,7 +342,8 @@ class PiSession:
         binary = shutil.which(self.binary)
         if not binary or (os.name == "nt" and Path(binary).suffix.lower() != ".exe"):
             raise SessionError("launch_failed", "native Pi executable required")
-        command = [os.path.abspath(binary), *_FLAGS]
+        abs_bin = os.path.abspath(binary)
+        command = [abs_bin, *filter_pi_flags(abs_bin, _FLAGS)]
         for option, value in (("--model", self.model), ("--provider", self.provider)):
             if value:
                 if value.startswith(("-", "@")) or "\0" in value:

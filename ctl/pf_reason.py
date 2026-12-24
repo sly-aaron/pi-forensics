@@ -366,12 +366,12 @@ def prompt(spec: dict, role: str, catalog: list, tools: dict, observations: list
         parts.append(
             '【工具与工作区】control.content.files 的 id 为文件 ID（content 工具传 file，run_python/run_command 的 files 传 ID 列表，省略默认全授权非镜像文件）；'
             '大镜像(E01/RAW)先看 control.image_tree（或 lc_list/lc_path/lc_analyze），传代码分析用 lc_files:[{"file":"镜像ID","path":"/part:N/..."}]，严禁将镜像 ID 放入 files。'
-            '命令用 python（非 python3）；同会话共享持久 scratch/，授权输入在 inputs/（manifest.json 含 mounted_roots 只读挂载与 meta_dir）；截断回执用 read_ref(call_id,offset/limit/query) 翻看。\n'
+            '命令用 python（非 python3）；同会话共享持久 scratch/，授权输入在 inputs/（manifest.json 含 mounted_roots 只读挂载与 meta_dir）；截断回执用 read_ref(call_id,offset/limit/query) 翻看；'
+            '看图识字优先用内置 view_image(file/lc_file/scratch_path,question) 直接调用多模态视觉（自动回退RapidOCR），时间戳换算/时差直接用内置 time_calc(value,unit,to_tz,diff_with)。\n'
         )
         parts.append(
-            '【高效工具与防超时】可用适配器见 control.adapters，完整路径/参数见 PF_META_DIR/tools_index.json（遇镜像内嵌流量/隐写/数据库/逆向等子载体可同会话调 {"action":"load_expert","name":"<expert_id>"} 读专项手册，勿猜外部CLI作tool名）；'
-            '视频元信息用 run_adapter("ffprobe")；注册表禁止 RegistryHive.recurse_subkeys()，用 run_adapter("regipy",key=...) 或 hive.get_key()；大 EVTX(>5MiB) 用 run_adapter("hayabusa"/"chainsaw")；'
-            'OCR 须传 numpy RGB 数组：easyocr.Reader(["ch_sim","en"],gpu=False,download_enabled=False).readtext(np.array(Image.open(p).convert("RGB")),detail=0)，仅裁剪关键区域少量图/帧，timeout 设 180-240。\n'
+            '【高效工具与防超时】可用适配器见 control.adapters，完整路径/参数见 PF_META_DIR/tools_index.json（含 mysql_ibd_reader、keychain_unlock、png_repair 等，遇镜像内嵌流量/隐写/数据库/逆向等子载体可同会话调 {"action":"load_expert","name":"<expert_id>"} 读专项手册，勿猜外部CLI作tool名）；'
+            '视频元信息用 run_adapter("ffprobe")；注册表禁止 RegistryHive.recurse_subkeys()，用 run_adapter("regipy",key=...) 或 hive.get_key()；大 EVTX(>5MiB) 用 run_adapter("hayabusa"/"chainsaw")。\n'
         )
     if free_mode:
         parts.append(
@@ -412,7 +412,7 @@ def _read_items(r):
     if r.get('tool')=='analyze_script':
         if set(body)!={'result','stats'}:raise ValueError('脚本原始结果结构无效')
         return [{'value':body['result']}]
-    if r.get('tool') in ('describe_content','probe_format','run_adapter','lc_analyze','read_ref'):
+    if r.get('tool') in ('describe_content','probe_format','run_adapter','lc_analyze','read_ref','time_calc','view_image'):
         return []
     if r.get('tool') in ('lc_path','lc_list'):
         # Directory listing JSON: rows are the listed entries; free mode
@@ -688,7 +688,7 @@ def _candidate(c):
             and all(map(_nonempty, ids)) and len(set(ids)) == len(ids)
             and type(c['confidence']) in (float, int) and 0 <= c['confidence'] <= 1)
 def _cards(spec, role, candidate, receipts, seen, versions):
-    content_helpers = ('probe_format','run_adapter','lc_analyze','read_ref')
+    content_helpers = ('probe_format','run_adapter','lc_analyze','read_ref','time_calc','view_image')
     helper_ids = {r.get('call_id') for r in receipts
                   if isinstance(r, dict) and r.get('tool') in content_helpers}
     cited_all = set(candidate['evidence'])
@@ -698,7 +698,7 @@ def _cards(spec, role, candidate, receipts, seen, versions):
         raise ValueError('仅引用辅助回执，缺少可复核正文/执行回执')
     cards, observed = {}, set()
     free = spec.get('evidence_mode') == 'free'
-    content_tools = ('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref')
+    content_tools = ('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref','time_calc','view_image')
     valid_content = set()
     for r in receipts:
         if r.get('status') != 'ok':
@@ -825,11 +825,24 @@ def _decide_core(spec: dict, solve: dict, verify: dict, solve_receipts: list[dic
             return _result('insufficient', '没有可复核的内容或执行回执')
         sources = {c['source_sha256'] for c in cards}
         conf = min(solve['confidence'], verify['confidence'], 0.99)
-        if conf < 0.8:
-            return _result('insufficient', '任一方置信低于 0.80，保留候选但不收录', float(conf))
         fmt = check_format(spec, solve['answer'])
         if fmt:
             return _result('insufficient', '格式约束未满足: ' + fmt, float(conf))
+        if conf < 0.8:
+            # Mid-confidence solve (0.65..0.79) independently confirmed by high-confidence
+            # blind verify (>=0.85) with exact recomputable receipts promotes to L2 verified_light.
+            if a_ok and b_ok and not has_alt and solve['confidence'] >= 0.65 and verify['confidence'] >= 0.85:
+                pct = max(80, min(90, int(round(verify['confidence'] * 100)) - 6))
+                result = _result(
+                    'verified_light',
+                    '双方独立复算一致（盲验高置信确认中置信求解，记为轻验证 L2）',
+                    float(conf),
+                    confidence_pct=pct,
+                    tier='L2',
+                )
+                result.update(answer=solve['answer'], cards=cards, source_count=len(sources))
+                return result
+            return _result('insufficient', '任一方置信低于 0.80，保留候选但不收录', float(conf))
         if a_ok and b_ok and not has_alt:
             pct = max(90, min(99, int(round(conf * 100))))
             result = _result('verified', '盲验独立执行复算一致', float(conf),

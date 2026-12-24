@@ -2178,10 +2178,17 @@ def compact_log_line(line: str) -> str | None:
 def run_pi(task: Path, prompt: str, system_files: list[Path], args, log_name: str,
            session_id: str | None = None, env_extra: dict | None = None,
            tools: str | None = None) -> tuple[str, Path]:
-    cmd = [find_pi_bin(getattr(args, "pi_bin", None)), "-p", "--mode", "json"]
+    pi_bin = find_pi_bin(getattr(args, "pi_bin", None))
+    cmd = [pi_bin, "-p", "--mode", "json"]
     if session_id:
         # 命名会话：保存在任务目录内，人工可随时接管调试
-        cmd += ["--session-dir", str(task / "sessions"), "--session-id", session_id]
+        from pf_session import pi_cli_caps
+        sdir = task / "sessions"
+        if pi_cli_caps(pi_bin).get("session_id", True):
+            cmd += ["--session-dir", str(sdir), "--session-id", session_id]
+        else:
+            sdir.mkdir(parents=True, exist_ok=True)
+            cmd += ["--session-dir", str(sdir), "--session", str(sdir / f"{session_id}.jsonl")]
     else:
         cmd += ["--no-session"]
     provider = getattr(args, "provider", None)

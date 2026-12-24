@@ -1,10 +1,19 @@
 """Authorized, versioned content tools. Receipts are not model-authored evidence."""
 from __future__ import annotations
+import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
-import re,shutil,uuid
+import re,shutil,threading,urllib.request,urllib.error,uuid
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+except Exception:
+    _ZoneInfo = None
+_RAPIDOCR_LOCK = threading.Lock()
+_RAPIDOCR_INST = None
 from pf_store import atomic, encode
 from pf_workbench import AnalysisWorkspace, WorkbenchError, _validate_plan
 import pf_script
@@ -12,7 +21,7 @@ import pf_exec
 import pf_formats
 import pf_derive
 
-TOOLS=('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref')
+TOOLS=('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref','time_calc','view_image')
 CONTENT_TOOL_SPECS={
  'describe_content':{'description':'查看授权文件类型、格式和 SQLite 普通表及列，file为文件ID；结果仅为模式说明。','parameters':{'type':'object','additionalProperties':False}},
  'read_content':{'description':'从授权文件读有界文本/记录，file为文件ID。','parameters':{'type':'object','additionalProperties':False}},
@@ -27,6 +36,8 @@ CONTENT_TOOL_SPECS={
  'probe_format':{'description':'用魔数/文件头十六进制探测授权文件或镜像内路径的真实格式、artifact_kind、是否已适配，以及未适配时需要的 L3 能力；args: file(内容ID), path(可选，仅镜像内路径)。不修改文件，不产生证据。','parameters':{'type':'object','additionalProperties':False}},
  'run_adapter':{'description':'运行已登记的 L3 只读适配器分析授权文件（不是白名单限制，PATH 外工具也可试）。args: adapter(适配器ID或能力组), file(内容ID，与 lc_file 二选一), lc_file(可选 {"file":镜像ID,"path":"/镜像内路径"}), key(可选，regipy 注册表键), timeout(1..240)。结果为分析辅助并落地回执，可重放；最终结论仍需用 run_python/run_command 生成可复算 result.json。','parameters':{'type':'object','additionalProperties':False}},
  'read_ref':{'description':'只读分页翻看或关键词检索本会话历史回执落盘的完整 raw.json（当 summary 被截断时使用）；args: call_id(必填), offset(可选，默认0), limit(可选，1..6000，默认2400), query(可选，按关键词过滤行)。仅作只读翻阅，不产生答案证据。','parameters':{'type':'object','additionalProperties':False}},
+ 'time_calc':{'description':'零开销确定性取证时间换算与时差计算。args: value(必填,时间戳或日期串), unit(可选,默认auto仅自动识别10位unix_s/13位unix_ms/18位filetime，其余位数须显式填 apple_2001|apple_2001_ns|webkit|unix_us|unix_ns|ole|hfs|iso), from_tz(默认UTC), to_tz(默认UTC+8), diff_with(可选,第二个时间值，计算精确时间差)。','parameters':{'type':'object','additionalProperties':False}},
+ 'view_image':{'description':'直接调用多模态视觉模型看图识别截图/身份证/聊天记录/视频帧/修复后PNG（若端点不支持视觉则自动回退本地RapidOCR）。args: file(授权图片ID)、lc_file({"file":镜像ID,"path":"/镜像内图片路径"}) 或 scratch_path("scratch/..."本会话沙箱内图片) 三选一；question(可选，指定要读取的目标字段)。结果为只读分析辅助，最终答案仍用 run_python 写入 result.json。','parameters':{'type':'object','additionalProperties':False}},
 }
 
 
@@ -102,6 +113,52 @@ class ContentIO:
                 raise ValueError('read_ref limit 须在 1..6000 之间')
             if 'query' in args and args['query'] is not None and (not isinstance(args['query'],str) or len(args['query'])>256):
                 raise ValueError('read_ref query 无效')
+            return True
+        if tool=='time_calc':
+            opts={'value','unit','from_tz','to_tz','diff_with','diff_unit'}
+            if set(args)-opts:
+                raise ValueError('time_calc 仅支持 value/unit/from_tz/to_tz/diff_with/diff_unit')
+            if 'value' not in args or args.get('value') is None or not str(args.get('value')).strip():
+                raise ValueError('time_calc 缺少 value')
+            allowed_units={'auto','unix_s','unix_ms','unix_us','unix_ns','filetime','webkit','apple_2001','apple_2001_ns','ole','hfs','iso'}
+            unit=str(args.get('unit') or 'auto').strip().lower()
+            if unit not in allowed_units:
+                raise ValueError('time_calc unit 无效，可选: '+', '.join(sorted(allowed_units)))
+            if 'diff_unit' in args and args.get('diff_unit') is not None:
+                du=str(args.get('diff_unit')).strip().lower()
+                if du not in allowed_units:
+                    raise ValueError('time_calc diff_unit 无效')
+            return True
+        if tool=='view_image':
+            opts={'file','lc_file','scratch_path','question'}
+            if set(args)-opts:
+                raise ValueError('view_image 仅支持 file/lc_file/scratch_path/question')
+            has_f=bool(args.get('file'))
+            has_lc=isinstance(args.get('lc_file'),dict)
+            has_sc=bool(args.get('scratch_path'))
+            if sum((has_f,has_lc,has_sc))!=1:
+                raise ValueError('view_image 必须在 file、lc_file、scratch_path 中精确三选一')
+            if has_f:
+                mid=args['file']
+                if not isinstance(mid,str) or mid not in allowed or mid not in self.bridge._sources:
+                    raise ValueError('view_image file 不在授权范围')
+                if self.bridge.is_image(mid):
+                    raise ValueError('镜像内图片请通过 lc_file={"file":镜像ID,"path":"/镜像内路径"} 传入')
+            elif has_lc:
+                item=args['lc_file']
+                if set(item)-{'file','path'}:
+                    raise ValueError('view_image lc_file 仅允许 file 与 path')
+                mid=item.get('file');ip=item.get('path')
+                if not isinstance(mid,str) or mid not in allowed or mid not in self.bridge._sources or not self.bridge.is_image(mid):
+                    raise ValueError('view_image lc_file.file 须为已授权镜像 ID')
+                if not isinstance(ip,str) or not ip.startswith('/') or '\\' in ip or '\x00' in ip or any(s in ('.','..') for s in ip.split('/') if s):
+                    raise ValueError('view_image lc_file.path 无效')
+            else:
+                sp=str(args.get('scratch_path') or '').replace('\\','/').strip()
+                if not sp or sp.startswith('/') or ':' in sp or '\x00' in sp or '..' in sp.split('/'):
+                    raise ValueError('view_image scratch_path 须为相对本会话 scratch/ 的安全路径')
+            if 'question' in args and args['question'] is not None and (not isinstance(args['question'],str) or len(args['question'])>500):
+                raise ValueError('view_image question 无效')
             return True
         if tool=='lc_analyze':
             opts={'file','action','plugin','target','record_type','analyzer','keyword','limit'}
@@ -314,6 +371,10 @@ class ContentIO:
         receipt=dict(tool=tool,args=args,call_id=folder.name,status='error',source_sha256='',summary='',role=self.role)
         if tool=='read_ref':
             return self._call_read_ref(args,folder,receipt,qid)
+        if tool=='time_calc':
+            return self._call_time_calc(args,folder,receipt)
+        if tool=='view_image':
+            return self._call_view_image(args,folder,receipt,qid)
         if tool in ('run_python','run_command'):
             return self._call_exec(tool,args,folder,receipt,allowed,qid=qid)
         if tool=='lc_path':
@@ -953,6 +1014,457 @@ class ContentIO:
         atomic(folder/'receipt.json',receipt)
         return receipt
 
+    @staticmethod
+    def _parse_tz(value):
+        if not value:
+            return timezone.utc, 'UTC'
+        s=str(value).strip()
+        su=s.upper()
+        if su in ('UTC','GMT','Z'):
+            return timezone.utc, 'UTC'
+        alias={'CST':'UTC+8','HKT':'UTC+8','SGT':'UTC+8','BJT':'UTC+8','JST':'UTC+9','KST':'UTC+9','EST':'UTC-5','EDT':'UTC-4','PST':'UTC-8','PDT':'UTC-7'}
+        if su in alias:
+            s=alias[su]
+        m=re.fullmatch(r'(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?', s, re.I)
+        if m:
+            sign=1 if m.group(1)=='+' else -1
+            off=timedelta(hours=int(m.group(2)), minutes=int(m.group(3) or 0))*sign
+            return timezone(off), f"UTC{'+' if sign>0 else '-'}{int(m.group(2))}" + (f":{int(m.group(3)):02d}" if m.group(3) and int(m.group(3)) else '')
+        if _ZoneInfo is not None:
+            try:
+                return _ZoneInfo(s), s
+            except Exception:
+                pass
+        raise ValueError(f'无法识别的时区: {value}（可用 UTC、UTC+8、UTC-5、Asia/Shanghai 等）')
+
+    @classmethod
+    def _parse_time_value(cls, raw_val, unit, src_tz):
+        raw=str(raw_val).strip()
+        u=str(unit or 'auto').strip().lower()
+        dt=None
+        used=u
+        if u in ('auto','iso') and (u=='iso' or any(ch in raw for ch in ('-','/',':','T',' '))):
+            try:
+                iso_s=re.sub(r'[Zz]$','+00:00',raw)
+                cand=datetime.fromisoformat(iso_s)
+                if cand.tzinfo is None:
+                    cand=cand.replace(tzinfo=src_tz)
+                dt=cand.astimezone(timezone.utc)
+                used='iso'
+            except Exception:
+                for fmt in ('%Y-%m-%d %H:%M:%S.%f','%Y-%m-%d %H:%M:%S','%Y/%m/%d %H:%M:%S',
+                            '%Y-%m-%d %H:%M','%Y/%m/%d %H:%M','%Y-%m-%d','%Y/%m/%d',
+                            '%d/%m/%Y %H:%M:%S','%d-%m-%Y %H:%M:%S','%Y%m%d%H%M%S'):
+                    try:
+                        dt=datetime.strptime(raw, fmt).replace(tzinfo=src_tz).astimezone(timezone.utc)
+                        used='iso'
+                        break
+                    except Exception:
+                        continue
+            if u=='iso' and dt is None:
+                raise ValueError(f'无法按 ISO/日期串解析时间: {raw}')
+        if dt is None:
+            is_int=bool(re.fullmatch(r'[+-]?\d+', raw))
+            iv=None
+            if is_int:
+                iv=int(raw)
+                f=float(iv)
+            else:
+                try:
+                    f=float(raw)
+                except Exception:
+                    raise ValueError(f'无法解析时间值: {raw}')
+            int_part=raw.split('.')[0].lstrip('+-')
+            digits=len(re.sub(r'[^0-9]','',int_part))
+            if u=='auto':
+                # Strict anti-ambiguity rule: auto ONLY accepts 10-digit unix_s,
+                # 13-digit unix_ms, and 18-digit Windows FILETIME.
+                if digits==10:
+                    used='unix_s'
+                elif digits==13:
+                    used='unix_ms'
+                elif digits==18:
+                    used='filetime'
+                else:
+                    raise ValueError(
+                        f'数值 {raw} 为 {digits} 位整数，auto 模式仅自动识别 10位(unix_s)/13位(unix_ms)/18位(filetime) 以防单位猜错；'
+                        '请显式传入 unit（可选: unix_s|unix_ms|unix_us|unix_ns|filetime|webkit|apple_2001|apple_2001_ns|ole|hfs|iso）'
+                    )
+            else:
+                used=u
+            epoch_1970=datetime(1970,1,1,tzinfo=timezone.utc)
+            epoch_1601=datetime(1601,1,1,tzinfo=timezone.utc)
+            epoch_2001=datetime(2001,1,1,tzinfo=timezone.utc)
+            if used=='unix_s':
+                dt=epoch_1970+(timedelta(seconds=iv) if is_int else timedelta(seconds=f))
+            elif used=='unix_ms':
+                if is_int:
+                    sec, rem=divmod(iv, 1000)
+                    dt=epoch_1970+timedelta(seconds=sec, milliseconds=rem)
+                else:
+                    dt=epoch_1970+timedelta(milliseconds=f)
+            elif used=='unix_us':
+                if is_int:
+                    sec, rem=divmod(iv, 1_000_000)
+                    dt=epoch_1970+timedelta(seconds=sec, microseconds=rem)
+                else:
+                    dt=epoch_1970+timedelta(microseconds=f)
+            elif used=='unix_ns':
+                if is_int:
+                    sec, rem_ns=divmod(iv, 1_000_000_000)
+                    dt=epoch_1970+timedelta(seconds=sec, microseconds=rem_ns//1000)
+                else:
+                    dt=epoch_1970+timedelta(microseconds=f/1000.0)
+            elif used=='filetime':
+                if is_int:
+                    sec, rem_100ns=divmod(iv, 10_000_000)
+                    dt=epoch_1601+timedelta(seconds=sec, microseconds=rem_100ns//10)
+                else:
+                    dt=epoch_1601+timedelta(microseconds=f/10.0)
+            elif used=='webkit':
+                if is_int:
+                    sec, rem_us=divmod(iv, 1_000_000)
+                    dt=epoch_1601+timedelta(seconds=sec, microseconds=rem_us)
+                else:
+                    dt=epoch_1601+timedelta(microseconds=f)
+            elif used=='apple_2001':
+                dt=epoch_2001+(timedelta(seconds=iv) if is_int else timedelta(seconds=f))
+            elif used=='apple_2001_ns':
+                if is_int:
+                    sec, rem_ns=divmod(iv, 1_000_000_000)
+                    dt=epoch_2001+timedelta(seconds=sec, microseconds=rem_ns//1000)
+                else:
+                    dt=epoch_2001+timedelta(microseconds=f/1000.0)
+            elif used=='ole':
+                dt=datetime(1899,12,30,tzinfo=timezone.utc)+timedelta(days=f)
+            elif used=='hfs':
+                dt=datetime(1904,1,1,tzinfo=timezone.utc)+(timedelta(seconds=iv) if is_int else timedelta(seconds=f))
+            else:
+                raise ValueError(f'不支持的时间单位 unit={used}')
+        return dt, used
+
+    @classmethod
+    def _eval_time_calc(cls, args):
+        src_tz, src_name=cls._parse_tz(args.get('from_tz') or 'UTC')
+        dst_tz, dst_name=cls._parse_tz(args.get('to_tz') or 'UTC+8')
+        unit=str(args.get('unit') or 'auto').strip().lower()
+        dt, used=cls._parse_time_value(args['value'], unit, src_tz)
+        local=dt.astimezone(dst_tz)
+        epoch=dt.timestamp()
+        body={
+            'input': str(args['value']).strip(),
+            'unit': used,
+            'from_tz': src_name,
+            'to_tz': dst_name,
+            'utc': dt.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+            'utc_iso': dt.astimezone(timezone.utc).isoformat().replace('+00:00','Z'),
+            'local': local.strftime('%Y-%m-%d %H:%M:%S'),
+            'local_iso': local.isoformat(),
+            'epoch_s': int(epoch),
+            'epoch_ms': int(round(epoch*1000)),
+            'offset': local.strftime('%z'),
+        }
+        if args.get('diff_with') is not None and str(args.get('diff_with')).strip():
+            dw_raw=str(args['diff_with']).strip()
+            if args.get('diff_unit'):
+                du=str(args['diff_unit']).strip().lower()
+            elif unit!='auto' and any(ch in dw_raw for ch in ('-','/',':','T',' ')):
+                du='iso'
+            elif unit=='iso' and re.fullmatch(r'[+-]?\d+(?:\.\d+)?', dw_raw):
+                du='auto'
+            else:
+                du=unit
+            dt2, used2=cls._parse_time_value(dw_raw, du, src_tz)
+            local2=dt2.astimezone(dst_tz)
+            delta=(dt2-dt).total_seconds()
+            ad=abs(delta)
+            days, rem=divmod(int(ad), 86400)
+            hrs, rem=divmod(rem, 3600)
+            mins, secs=divmod(rem, 60)
+            body['diff_target']={
+                'input': str(args['diff_with']).strip(),
+                'unit': used2,
+                'utc': dt2.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                'local': local2.strftime('%Y-%m-%d %H:%M:%S'),
+                'epoch_s': int(dt2.timestamp()),
+            }
+            body['diff']={
+                'seconds': round(delta, 6),
+                'abs_seconds': round(ad, 6),
+                'minutes': round(delta/60.0, 4),
+                'hours': round(delta/3600.0, 4),
+                'days': round(delta/86400.0, 6),
+                'hms': f"{'-' if delta<0 else ''}{days}d {hrs:02d}:{mins:02d}:{secs:02d}",
+            }
+        return body
+
+    def _call_time_calc(self,args,folder,receipt):
+        receipt['args']=dict(args)
+        try:
+            body=self._eval_time_calc(args)
+            atomic(folder/'raw.json',body)
+            body_sha=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+            receipt.update(status='ok',media_id='time_calc:'+body_sha[:16],
+                           content_source='time_calc',source_sha256=body_sha,
+                           locator='time_calc',source_version=[],
+                           source_snapshot_sha256=body_sha,snapshot_hash=body_sha,
+                           complete=True,raw_ref=str(folder/'raw.json'),
+                           summary=encode(body)[:1600])
+        except Exception as exc:
+            receipt['summary']='time_calc 失败: '+str(exc)[:360]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _resolve_vision_endpoint(self):
+        env_url=(os.environ.get('PF_VISION_BASE_URL') or '').strip()
+        env_model=(os.environ.get('PF_VISION_MODEL') or '').strip()
+        env_key=(os.environ.get('PF_VISION_API_KEY') or '').strip()
+        if env_url and env_model:
+            return {'base_url': env_url.rstrip('/'), 'model': env_model, 'api_key': env_key, 'provider': 'env'}
+        cfg_env=(os.environ.get('PI_MODELS_JSON') or '').strip()
+        cfg_path=Path(cfg_env) if cfg_env else (Path.home()/'.pi'/'agent'/'models.json')
+        if not cfg_path.is_file():
+            return None
+        try:
+            data=json.loads(cfg_path.read_text(encoding='utf-8-sig'))
+        except Exception:
+            return None
+        providers=data.get('providers') if isinstance(data,dict) else None
+        if not isinstance(providers,dict):
+            return None
+        preferred_prov=str(getattr(self.runtime,'provider','') or '').strip().lower()
+        preferred_model=str(getattr(self.runtime,'model','') or '').strip().lower()
+        candidates=[]
+        for pname, pcfg in providers.items():
+            if not isinstance(pcfg,dict):
+                continue
+            burl=str(pcfg.get('baseUrl') or pcfg.get('base_url') or '').strip().rstrip('/')
+            akey_raw=str(pcfg.get('apiKey') or pcfg.get('api_key') or '').strip()
+            akey=(os.environ.get(akey_raw,'').strip() or akey_raw) if re.fullmatch(r'[A-Z][A-Z0-9_]{2,64}', akey_raw) else akey_raw
+            if not burl or not burl.lower().startswith(('http://','https://')):
+                continue
+            for m in (pcfg.get('models') or []):
+                if not isinstance(m,dict):
+                    continue
+                inp=m.get('input') or []
+                if 'image' not in [str(x).lower() for x in inp]:
+                    continue
+                mid=str(m.get('id') or '').strip()
+                if not mid:
+                    continue
+                score=0
+                if preferred_prov and pname.lower()==preferred_prov:
+                    score+=2
+                if preferred_model and mid.lower()==preferred_model:
+                    score+=1
+                candidates.append((score, pname, {'base_url': burl, 'model': mid, 'api_key': akey, 'provider': pname}))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: (-x[0], x[1]))
+        return candidates[0][2]
+
+    @staticmethod
+    def _prepare_image_for_vision(raw_bytes):
+        mime='image/png'
+        if raw_bytes[:3]==b'\xff\xd8\xff':
+            mime='image/jpeg'
+        elif raw_bytes[:8]==b'\x89PNG\r\n\x1a\n':
+            mime='image/png'
+        elif raw_bytes[:4]==b'RIFF' and raw_bytes[8:12]==b'WEBP':
+            mime='image/webp'
+        dims=None
+        out_bytes=raw_bytes
+        try:
+            from PIL import Image
+            im=Image.open(io.BytesIO(raw_bytes))
+            dims=[im.width, im.height]
+            needs_reencode=(mime not in ('image/png','image/jpeg') or max(im.width, im.height)>1600 or len(raw_bytes)>2*1024*1024)
+            if needs_reencode:
+                if max(im.width, im.height)>1600:
+                    im.thumbnail((1600,1600))
+                buf=io.BytesIO()
+                if im.mode in ('RGBA','LA') or (im.mode=='P' and 'transparency' in im.info):
+                    im.convert('RGBA').save(buf, format='PNG', optimize=True)
+                    mime='image/png'
+                else:
+                    im.convert('RGB').save(buf, format='JPEG', quality=88)
+                    mime='image/jpeg'
+                out_bytes=buf.getvalue()
+        except Exception:
+            pass
+        return out_bytes, mime, dims
+
+    def _call_vision_api(self, endpoint, img_bytes, mime, question):
+        b64=base64.b64encode(img_bytes).decode('ascii')
+        prompt=(
+            '请严格、客观地读取这张数字取证图片中的所有可见信息（文字、数字、代码、时间戳、路径、IP、金额、表格、按钮状态等）。'
+            '逐字准确转写关键字段，禁止臆测或脑补看不清的字符；若某处模糊请明确标注[模糊]。'
+        )
+        if question:
+            prompt+=f'\n重点回答以下取证观察目标：{question}'
+        payload={
+            'model': endpoint['model'],
+            'messages': [{
+                'role': 'user',
+                'content': [
+                    {'type': 'text', 'text': prompt},
+                    {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{b64}'}},
+                ],
+            }],
+            'temperature': 0.0,
+            'max_tokens': 1024,
+        }
+        burl=str(endpoint.get('base_url') or '').strip().rstrip('/')
+        if not burl.lower().startswith(('http://','https://')):
+            raise ValueError('视觉端点 URL 必须为 http:// 或 https://')
+        url=burl if burl.endswith('/chat/completions') else (burl+'/chat/completions')
+        headers={'Content-Type': 'application/json'}
+        if endpoint.get('api_key'):
+            headers['Authorization']='Bearer '+endpoint['api_key']
+        req=urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            body=json.loads(resp.read().decode('utf-8','replace'))
+        msg=((body.get('choices') or [{}])[0].get('message') or {})
+        raw_content=msg.get('content')
+        if isinstance(raw_content, list):
+            text='\n'.join(str(p.get('text') or '').strip() for p in raw_content if isinstance(p,dict) and p.get('text')).strip()
+        else:
+            text=str(raw_content or '').strip()
+        if not text:
+            text=str(msg.get('reasoning_content') or '').strip()
+        if not text:
+            raise ValueError('视觉模型返回空内容')
+        return text
+
+    @staticmethod
+    def _fallback_rapidocr(img_bytes):
+        global _RAPIDOCR_INST
+        from rapidocr_onnxruntime import RapidOCR
+        import numpy as np
+        from PIL import Image
+        im=Image.open(io.BytesIO(img_bytes)).convert('RGB')
+        with _RAPIDOCR_LOCK:
+            if _RAPIDOCR_INST is None:
+                _RAPIDOCR_INST=RapidOCR()
+            res, _=_RAPIDOCR_INST(np.array(im))
+        lines=[item[1] for item in (res or []) if isinstance(item,(list,tuple)) and len(item)>=2 and str(item[1]).strip()]
+        return lines
+
+    def _call_view_image(self,args,folder,receipt,qid):
+        receipt['args']=dict(args)
+        question=str(args.get('question') or '').strip()
+        max_img_bytes=16*1024*1024
+        try:
+            if args.get('file'):
+                mid=args['file']
+                row=self.bridge.raw_item(mid)
+                if self.bridge.stageable(mid):
+                    entry=self.bridge.extract(mid)
+                    raw_bytes=(Path(entry['dir'])/entry['material_name']).read_bytes()
+                    source_sha=entry.get('source_hash') or entry.get('sha256') or ''
+                else:
+                    orig=self.bridge.original_path(mid)
+                    with open(orig,'rb') as fh:
+                        raw_bytes=fh.read(max_img_bytes+1)
+                    source_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
+                locator=row.get('path') or mid
+                content_source=row.get('source') or ''
+                media_id=mid
+            elif isinstance(args.get('lc_file'),dict):
+                mid=args['lc_file']['file'];ip=args['lc_file']['path']
+                row=self.bridge.raw_item(mid)
+                mounted=self.bridge.lc_mounted_path(mid,ip) if hasattr(self.bridge,'lc_mounted_path') else None
+                if mounted is not None and mounted.is_file():
+                    with open(mounted,'rb') as fh:
+                        raw_bytes=fh.read(max_img_bytes+1)
+                else:
+                    raw_bytes=self.bridge.lc_read(mid,ip,max_bytes=max_img_bytes+1)
+                locator=ip
+                content_source=row.get('source') or ''
+                source_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
+                media_id=mid
+            else:
+                if not qid or not hasattr(self.runtime,'session_scratch_dir'):
+                    raise ValueError('scratch_path 仅在会话上下文内可用')
+                scratch_root=Path(self.runtime.session_scratch_dir(qid, self.role)).resolve()
+                sp=str(args.get('scratch_path') or '').replace('\\','/').strip()
+                if sp.startswith('scratch/'):
+                    sp=sp[len('scratch/'):]
+                target=(scratch_root/sp).resolve()
+                if not target.is_relative_to(scratch_root):
+                    raise ValueError('scratch_path 越出当前角色沙箱目录')
+                if not target.is_file():
+                    raise ValueError(f'scratch 内图片不存在: {sp}')
+                with open(target,'rb') as fh:
+                    raw_bytes=fh.read(max_img_bytes+1)
+                locator='scratch/'+sp
+                content_source='scratch:'+self.role
+                source_sha=hashlib.sha256(raw_bytes).hexdigest()
+                media_id='scratch:'+source_sha[:16]
+            if not raw_bytes:
+                raise ValueError('图片文件为空')
+            if len(raw_bytes)>max_img_bytes:
+                raise ValueError(f'图片超过 {max_img_bytes//1048576} MiB 上限')
+            img_sha=hashlib.sha256(raw_bytes).hexdigest()
+            send_bytes, mime, dims=self._prepare_image_for_vision(raw_bytes)
+            endpoint=self._resolve_vision_endpoint()
+            mode='vision'
+            answer_text=''
+            ocr_lines=[]
+            vision_err=''
+            if endpoint is not None:
+                try:
+                    answer_text=self._call_vision_api(endpoint, send_bytes, mime, question)
+                except Exception as vexc:
+                    vision_err=f'{type(vexc).__name__}: {str(vexc)[:240]}'
+            else:
+                vision_err='no vision-capable endpoint configured'
+            if not answer_text:
+                mode='ocr_fallback'
+                try:
+                    ocr_lines=self._fallback_rapidocr(raw_bytes)
+                    answer_text='\n'.join(ocr_lines) if ocr_lines else '(OCR 未检出清晰文字)'
+                except Exception as oexc:
+                    raise ValueError(f'视觉调用失败({vision_err}) 且 RapidOCR 回退失败({oexc})')
+            body={
+                'mode': mode,
+                'provider': (endpoint or {}).get('provider','') if mode=='vision' else 'rapidocr',
+                'model': (endpoint or {}).get('model','') if mode=='vision' else 'RapidOCR',
+                'locator': locator,
+                'image_sha256': img_sha,
+                'image_bytes': len(raw_bytes),
+                'dimensions': dims,
+                'question': question,
+                'visual_text': answer_text,
+                'ocr_lines': ocr_lines[:100] if ocr_lines else [],
+                'vision_error': vision_err,
+            }
+            atomic(folder/'raw.json',body)
+            summary_obj={
+                'mode': mode,
+                'locator': locator,
+                'dimensions': dims,
+                'visual_text': answer_text[:2800],
+            }
+            if vision_err and mode!='vision':
+                summary_obj['vision_error']=vision_err
+            receipt.update(status='ok',media_id=media_id,content_source=content_source,
+                           source_sha256=source_sha,locator=locator,
+                           source_version=[media_id],source_snapshot_sha256=img_sha,
+                           snapshot_hash=img_sha,complete=True,
+                           raw_ref=str(folder/'raw.json'),
+                           summary=json.dumps(summary_obj,ensure_ascii=False,separators=(',',':'))[:3200])
+        except Exception as exc:
+            receipt['summary']='view_image 失败: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
     def _call_exec(self,tool,args,folder,receipt,allowed,qid=None):
         # Mirror authorize(): images are never staged as raw files; their
         # contents travel through lc_files instead.
@@ -1184,6 +1696,11 @@ class ContentIO:
         try:
             if receipt.get('tool')=='read_ref':
                 return True
+            if receipt.get('tool')=='time_calc':
+                saved=json.loads(Path(receipt['raw_ref']).read_bytes())
+                return self._eval_time_calc(receipt.get('args') or {})==saved
+            if receipt.get('tool')=='view_image':
+                return self.sources_intact(receipt)
             if receipt.get('tool') in ('run_python','run_command'):
                 return self._replay_exec(receipt)
             if receipt.get('tool')=='lc_list':
@@ -1264,7 +1781,31 @@ class ContentIO:
         if receipt.get('status') not in ('ok','empty'):return True
         tool=receipt.get('tool')
         try:
-            if tool in ('read_ref','run_adapter'):
+            if tool in ('read_ref','run_adapter','time_calc'):
+                return True
+            if tool=='view_image':
+                args=receipt.get('args') or {}
+                if args.get('file'):
+                    mid=args['file']
+                    if mid in self.bridge._sources and not self.bridge.is_image(mid):
+                        if self.bridge.stageable(mid):
+                            e=self.bridge.extract(mid,fresh=True)
+                            cur_sha=e.get('source_hash')
+                        else:
+                            row=self.bridge.raw_item(mid)
+                            cur_sha=row.get('source_hash') or self.bridge.fingerprint(mid)
+                        if receipt.get('source_sha256') and cur_sha and cur_sha!=receipt.get('source_sha256'):
+                            return False
+                elif isinstance(args.get('lc_file'),dict):
+                    mid=args['lc_file'].get('file')
+                    row=self.bridge._sources.get(mid)
+                    if not row:return False
+                    lc=self.bridge._lc_sources.get(row.get('source'))
+                    if lc is None:return False
+                    st=Path(lc.image).stat()
+                    cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
+                    expected_ver=receipt.get('source_sha256') or row.get('source_hash')
+                    if expected_ver and cur_ver!=expected_ver:return False
                 return True
             if tool in ('run_python','run_command'):
                 saved=json.loads(Path(receipt['raw_ref']).read_bytes())

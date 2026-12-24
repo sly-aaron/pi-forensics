@@ -12,30 +12,17 @@ description: Windows 痕迹链。适用于 NTUSER.DAT/SOFTWARE/SYSTEM/UsrClass/�
 
 ## 主路径
 
-1. **合并事务日志**：解析 hive 前先合并 `.LOG1/.LOG2`，否则读到旧值。
-   → 产出：一致的 hive。
-2. **用户活动**：UserAssist（GUI 程序执行）、RecentDocs、TypedPaths、RunMRU。
-   → 产出：用户操作痕迹。
-3. **浏览器**：History / Downloads / Cookies / Login Data / Web Data。
-   → 产出：访问与下载记录。
-4. **USB**：USBSTOR / MountedDevices / `setupapi.dev.log`。
-   → 产出：设备接入时间线。
-5. **程序执行**：Prefetch / Amcache / ShimCache / SRUM。
-   → 产出：执行证据（含首次/末次时间）。
-6. **文件系统互证**：`$MFT` / `$UsnJrnl` / 回收站 / LNK。
-   → 产出：互证结论。
+1. **合并事务日志与时区确认**：解析 hive 前先核对 `.LOG1/.LOG2` 及 `SYSTEM\...\TimeZoneInformation`（可直接用 `tools_index.json["local_tools"]["win_triage"]` 跑 `win_triage.py tz --system-hive <SYSTEM>` 一步出 UTC 偏移与计算机名）；时间戳换算用内置 `time_calc`（FILETIME/WebKit/OLE 勿手算）。
+2. **用户活动、剪贴板与一键分诊**：UserAssist（ROT13）、RecentDocs、TypedPaths、RunMRU；**Windows Timeline `ActivitiesCache.db`**（`ActivityType=6` 应用/URL 聚焦，`ActivityType=16` 剪贴板历史）直接跑 `win_triage.py timeline --db <db>`；`.lnk` 快捷方式用 `win_triage.py lnk --input <文件或目录>`；`.pf` Prefetch（含 Win10/11 MAM 压缩）用 `win_triage.py prefetch --input <文件或目录>`。
+3. **浏览器与钱包扩展**：History/Downloads/Cookies/Login Data；**MetaMask 等扩展**在 `Local Extension Settings\<扩展ID>\*.ldb/*.log` 直接跑 `win_triage.py leveldb --dir <目录>` 提取钱包地址与加密 `vault`。
+4. **USB、程序执行与本地凭据**：USBSTOR/MountedDevices/`setupapi.dev.log`；Prefetch/Amcache/ShimCache/SRUM；`SAM+SYSTEM` 可提 bootkey 解本地用户哈希。
+5. **文件系统与 LNK 互证**：`$MFT`/`$UsnJrnl`/回收站/LNK（`.lnk` 二进制偏移 `0x34` 含目标大小，头部含 MAC 时间戳与卷序列号）。
 
 ## Windows 加密卷与残留配置
 
-- **BitLocker**：先跑 `tools/bitlocker_keys.py --root <目录> [--protectors <文件>]`，
-  枚举所有恢复密钥并匹配当前卷 protector ID；只使用 matched 的密钥，
-  桌面上的旧密钥/诱饵即使 8 组数字校验合法也不能用。
-- **MountedDevices**：先确认 `\DosDevices\E:` 对应的卷/分区，再取该卷的
-  `RECOVERY_PASSWORD` protector；不要拿其他卷或重新加密前的密钥。
-- **残余矿工/配置**：先跑 `tools/residual_scan.py`（目录或 E01），关键字
-  xmrig/monero/stratum/wallet/config.json；删除项、AppData/Temp、文件尾都要扫。
-- **VC 隐藏卷**：图片载体先跑 `tools/image_carrier.py`，再用 `tools/vc_mount.py`；
-  不要只读图片文本行。
+- **BitLocker**：先跑 `tools/bitlocker_keys.py --root <目录> [--protectors <文件>]`，枚举恢复密钥并匹配目标卷 protector ID（先看 MountedDevices 对应盘符），忽略桌面旧诱饵密钥。
+- **VeraCrypt 容器/隐藏卷/改密复用**：图片载体先 `image_carrier.py`，容器优先用 `keychain_unlock.py vc-info`/`vc-extract`（无管理员直解 AES-XTS，支持 `--password-file`、`--hidden`、以及用旧头导出的 64B `--master-key-hex` 直接解开已改密的新容器！）或 `vc_mount.py`。
+- **残余矿工/配置**：先跑 `tools/residual_scan.py`，关键字 xmrig/monero/stratum/wallet/config.json，兼查删除项与 AppData/Temp。
 
 ## 分支
 

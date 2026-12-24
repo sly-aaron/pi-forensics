@@ -12,22 +12,13 @@ description: 手机与应用数据库链。适用于 iOS/Android 备份、微信
 
 ## 主路径
 
+0. **加密备份破链（iOS / MIUI / 华为）**：
+   - **iOS 加密备份（`Manifest.plist` 含 `BackupKeyBag`）**：调 `tools_index.json["local_tools"]["keychain_unlock"]`：`ios-hash --plist <Manifest.plist>` 提 `-m 14800/14700` 哈希，`ios-check --wordlist scratch/passwords.txt` 秒测同案口令，`ios-decrypt --backup-dir <目录> --password <口令> --out-dir scratch/ios_dec` 解 `Manifest.db` 并写入 `scratch/shared_facts.json`！
+   - **MIUI `.bak`**：跳过前部文本头定位 `ustar` 按 tar 解包；**华为备份**：先查 `info.xml`/`backupinfo.db` 确认加密状态与线索。
 1. **应用清单**：`packages.list` / `/data/app/` / iOS `Manifest.db`，记录包名与版本。
-   → 产出：已安装应用 + 包名。
-2. **定位目标库**：
-   - 微信 `EnMicroMsg.db`；短信 `mmssms.db`；QQ `msg.db`；Telegram `cache4.db`；
-   - WhatsApp `ChatStorage.sqlite` / `msgstore.db`；
-   → 产出：库文件路径 + 大小 + 哈希。
-3. **库结构**：`sqlite_master` 列表，找 message/friend/account/contact 表。
-   → 产出：表清单。
-4. **关键表取样**：账号、对话对象、消息内容、时间字段；用只读连接。
-   → 产出：账号、对话双方、消息时间。
-5. **多媒体索引**：`image2/voice2` 目录 + 库内 msgId 映射。
-   → 产出：文件→消息。
-6. **时间与纪元核验（严禁盲转 UTC+8）**：
-   - 先辨别时间戳纪元与单位：Unix 秒/毫秒（1970-01-01）、iOS CoreData / Cocoa 秒（**2001-01-01，+978307200 秒**）、WebKit/Chrome 微秒（1601-01-01）；
-   - 先看题干指定时区，未指定时查手机备份 `Info.plist`/`LocalTimeZone` 或检材默认时区；严禁未经核对盲目加减 8 小时。
-   → 产出：原始纪元值 + 目标时区时间。
+2. **定位目标库**：微信 `EnMicroMsg.db`、短信 `mmssms.db`/`sms.db`、QQ `msg.db`、Telegram `cache4.db`、WhatsApp `ChatStorage.sqlite`/`msgstore.db`。
+3. **只读取样与看图**：查 `sqlite_master` 取账号/消息/时间；聊天截图直接调内置 `view_image`。
+4. **时间核验（用内置 `time_calc`）**：严禁盲转 UTC+8！先查题干或 `Info.plist`/`LocalTimeZone`，再调 `time_calc(value, unit="apple_2001"|"apple_2001_ns"|"webkit"|"unix_ms", to_tz=...)`。
 
 ## 分支
 

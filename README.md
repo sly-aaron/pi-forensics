@@ -86,7 +86,7 @@ cp config/machines.example.json config/machines.json
 python3 -I -B -X utf8 scripts/accept_runtime.py
 ```
 
-预期输出 19 套测试套件 **274 / 274 项全部通过**（支持 Windows / Linux / macOS 跨平台运行）。
+预期输出 19 套测试套件 **283 / 283 项全部通过**（支持 Windows / Linux / macOS 跨平台运行）。
 
 ### 3. 启动 Web 控制台 GUI
 

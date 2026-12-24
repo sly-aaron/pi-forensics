@@ -2291,6 +2291,561 @@ class TestModulesABCD(unittest.TestCase):
                 runtime.sessions.close()
             runtime.store.__exit__(None, None, None)
 
+    def test_time_calc_builtin_strict_ambiguity_and_diff(self):
+        task = self.base / 'case_tc'
+        media = self.base / 'media_tc'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'a.txt').write_text('hello\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'a': {'kind': 'file', 'path': str(media / 'a.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('时间换算', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['a']}})
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-tc', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_tc'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-tc'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            cio = runtime._get_reader('Q1', 'solve')
+            # 10-digit unix_s auto + diff_with
+            r1 = cio.call('time_calc', {'value': '1700000000', 'to_tz': 'UTC+8', 'diff_with': '1700003600'}, runtime.run_dir / 'Q1' / 'solve' / '1', qid='Q1')
+            self.assertEqual(r1['status'], 'ok', r1)
+            d1 = json.loads(Path(r1['raw_ref']).read_text(encoding='utf-8'))
+            self.assertEqual(d1['unit'], 'unix_s')
+            self.assertEqual(d1['utc'], '2023-11-14 22:13:20')
+            self.assertEqual(d1['local'], '2023-11-15 06:13:20')
+            self.assertEqual(d1['diff']['seconds'], 3600.0)
+            self.assertTrue(cio.replay(r1))
+            self.assertTrue(cio.sources_intact(r1))
+            # Ambiguous 9-digit value in auto mode must fail with explicit hint
+            r2 = cio.call('time_calc', {'value': '721779200', 'unit': 'auto'}, runtime.run_dir / 'Q1' / 'solve' / '2', qid='Q1')
+            self.assertEqual(r2['status'], 'error')
+            self.assertIn('apple_2001', r2['summary'])
+            # Explicit apple_2001 succeeds
+            r3 = cio.call('time_calc', {'value': '721779200', 'unit': 'apple_2001', 'to_tz': 'UTC'}, runtime.run_dir / 'Q1' / 'solve' / '3', qid='Q1')
+            self.assertEqual(r3['status'], 'ok', r3)
+            d3 = json.loads(Path(r3['raw_ref']).read_text(encoding='utf-8'))
+            self.assertEqual(d3['utc'], '2023-11-15 22:13:20')
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_view_image_builtin_vision_mock_and_verify_isolation(self):
+        import base64
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading as _th
+        seen_urls = []
+        class _VisionHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                ln = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(ln).decode('utf-8'))
+                for part in body['messages'][0]['content']:
+                    if part.get('type') == 'image_url':
+                        seen_urls.append(part['image_url']['url'][:30])
+                out = json.dumps({'choices': [{'message': {'content': 'ID=110101199001011234'}}]}).encode('utf-8')
+                self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+                self.wfile.write(out)
+            def log_message(self, *a): pass
+        srv = HTTPServer(('127.0.0.1', 0), _VisionHandler)
+        port = srv.server_address[1]
+        t = _th.Thread(target=srv.serve_forever, daemon=True); t.start()
+        # 1x1 red PNG
+        png_bytes = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==')
+        task = self.base / 'case_vi'
+        media = self.base / 'media_vi'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'card.png').write_bytes(png_bytes)
+        (task / 'content-sources.json').write_text(json.dumps({'card': {'kind': 'file', 'path': str(media / 'card.png')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('读取图片身份证号', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['card']}})
+        old_env = {k: os.environ.get(k) for k in ('PF_VISION_BASE_URL', 'PF_VISION_MODEL', 'PF_VISION_API_KEY')}
+        os.environ['PF_VISION_BASE_URL'] = f'http://127.0.0.1:{port}/v1'
+        os.environ['PF_VISION_MODEL'] = 'mock-vl'
+        os.environ['PF_VISION_API_KEY'] = 'test-key'
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-vi', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_vi'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-vi'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            cio_solve = runtime._get_reader('Q1', 'solve')
+            mid = sorted(runtime.content_scope({'qid': 'Q1'}))[0]
+            rec = cio_solve.call('view_image', {'file': mid, 'question': '提取身份证号'}, runtime.run_dir / 'Q1' / 'solve' / '1', allowed={mid}, qid='Q1')
+            self.assertEqual(rec['status'], 'ok', rec)
+            doc = json.loads(Path(rec['raw_ref']).read_text(encoding='utf-8'))
+            self.assertEqual(doc['mode'], 'vision')
+            self.assertEqual(doc['visual_text'], 'ID=110101199001011234')
+            self.assertTrue(seen_urls and seen_urls[0].startswith('data:image/png;base64,'))
+            self.assertTrue(cio_solve.replay(rec))
+            # scratch_path works inside solve scratch, blocked for verify
+            s_dir = Path(runtime.session_scratch_dir('Q1', 'solve'))
+            s_dir.mkdir(parents=True, exist_ok=True)
+            (s_dir / 'rep.png').write_bytes(png_bytes)
+            rec_s = cio_solve.call('view_image', {'scratch_path': 'scratch/rep.png'}, runtime.run_dir / 'Q1' / 'solve' / '2', allowed={mid}, qid='Q1')
+            self.assertEqual(rec_s['status'], 'ok', rec_s)
+            cio_verify = runtime._get_reader('Q1', 'verify')
+            rec_v = cio_verify.call('view_image', {'scratch_path': 'scratch/rep.png'}, runtime.run_dir / 'Q1' / 'verify' / '1', allowed={mid}, qid='Q1')
+            self.assertEqual(rec_v['status'], 'error')
+            self.assertIn('不存在', rec_v['summary'])
+        finally:
+            srv.shutdown(); srv.server_close()
+            for k, v in old_env.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_pre_submit_format_gate_decoy_guard_trunc_loop_and_pitfalls(self):
+        # 1) Pre-submit format gate checks
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '问值'}, '未知'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '【答案格式：abc.example.com.】'}, 'foo.bar.com'))
+        self.assertIsNone(rt.Runtime._pre_submit_format_issue({'text': '【答案格式：abc.example.com.】'}, 'foo.bar.com.'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '内核版本【答案格式：4.25.0】'}, '3.10.0-1160.el7'))
+        self.assertIsNone(rt.Runtime._pre_submit_format_issue({'text': '内核版本【答案格式：4.25.0】'}, '3.10.0'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '使用工具名称【答案格式：frp】'}, 'fscan.zip'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': 'HTTP请求头名称【答案格式：User-Agent】'}, 'X-Auth: 12345'))
+        # 2) Sanitized pitfalls never leak secrets & never visible to verify
+        s = rt.Runtime._sanitize_pitfall('主机 10.20.30.40 含 flag{real_secret} 哈希 deadbeef12345678 密码 987654321 加密失败')
+        self.assertNotIn('10.20.30.40', s)
+        self.assertNotIn('real_secret', s)
+        self.assertNotIn('deadbeef', s)
+        self.assertNotIn('987654321', s)
+        # 3) End-to-end accept() check for decoy flag guard, trunc anti-loop & verify isolation
+        task = self.base / 'case_gate'
+        media = self.base / 'media_gate'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'bin.exe').write_bytes(b'MZ' + b'\x00' * 100 + b'flag{V1ctory_decoy}\x00')
+        (task / 'content-sources.json').write_text(json.dumps({'b': {'kind': 'file', 'path': str(media / 'bin.exe')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('逆向分析恶意程序并找出真实flag', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('同块第二题', encoding='utf-8')
+        atomic(task / 'blocks.json', {'blocks': [{'id': 'B1', 'questions': ['Q1', 'Q2'], 'media_ids': ['b']}]})
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['b']},
+            'Q2': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['b']},
+        })
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-gate', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_gate'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-gate'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            cio = runtime._get_reader('Q1', 'solve')
+            mid = sorted(runtime.content_scope({'qid': 'Q1'}))[0]
+            # Strings-only receipt triggers decoy flag guard
+            rec = cio.call('run_python', {'code': "import re, json; json.dump({'answer':'flag{V1ctory_decoy}'}, open('result.json','w')) # strings", 'files': [mid]}, runtime.run_dir / 'Q1' / 'solve' / '1', allowed={mid}, qid='Q1')
+            r1 = runtime.rows['Q1']
+            r1['receipts']['solve'].append(rec)
+            ev = runtime.accept(r1, {'action': {'answer': 'flag{V1ctory_decoy}', 'confidence': 0.9, 'evidence': [rec['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'strings'}})
+            self.assertEqual(ev, 'replan')
+            self.assertEqual(runtime.counters['decoy_flag_nudges'], 1)
+            self.assertTrue(r1.get('_fmt_grace'))
+            # Truncation anti-loop blocks repeated identical read_content call
+            bk = rt.policy.ledger(r1)
+            bk['last_trunc'] = (('read_content', mid, '', 1), '0' * 32)
+            ev2 = runtime.accept(r1, {'action': {'tool': 'read_content', 'args': {'file': mid, 'start': 1, 'limit': 5}}})
+            self.assertEqual(ev2, 'replan')
+            self.assertEqual(runtime.counters['trunc_loop_blocks'], 1)
+            # Pitfall recorded on Q1 solve visible in Q2 solve control(), NOT in Q2 verify control()
+            runtime._record_block_pitfall(r1, '加密容器口令在 192.168.1.5 备注里失败')
+            cv_solve = runtime.control(runtime.rows['Q2'])
+            self.assertTrue(cv_solve.get('block_pitfalls'))
+            r2_v = dict(runtime.rows['Q2'], role='verify')
+            cv_verify = runtime.control(r2_v)
+            self.assertNotIn('block_pitfalls', cv_verify)
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_zero_model_direct_single_file_hash_and_size(self):
+        import hashlib as _hl
+        task = self.base / 'case_zm'
+        media = self.base / 'media_zm'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        payload = b'ForensicTestPayload2026!\n'
+        (media / 'sample.bin').write_bytes(payload)
+        (task / 'content-sources.json').write_text(json.dumps({'sample': {'kind': 'file', 'path': str(media / 'sample.bin')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('计算该检材文件的 SHA256 值（全大写）', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('该检材文件的字节数是多少？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['sample']},
+            'Q2': {'question_type': 'fill_blank', 'answer_type': 'size', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['sample']},
+        })
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-zm',
+                             workers=1, model_slots=1, question_window=2, budget=300,
+                             session_mode='rpc', verify_mode='tiered')
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_zm'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-zm'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            class NoopExec:
+                def submit(self, *a, **kw): raise AssertionError('zero-model fast-path should NOT invoke model!')
+            runtime.schedule(NoopExec())
+            self.assertEqual(runtime.counters['zero_model_direct'], 2)
+            self.assertEqual(runtime.counters['model_calls'], 0)
+            self.assertEqual(runtime.rows['Q1']['status'], 'verified_light')
+            self.assertEqual(runtime.rows['Q1']['solve']['answer'], _hl.sha256(payload).hexdigest().upper())
+            self.assertEqual(runtime.rows['Q2']['status'], 'verified_light')
+            self.assertEqual(runtime.rows['Q2']['solve']['answer'], str(len(payload)))
+            self.assertTrue(runtime.valid(runtime.rows['Q1'], replay=True))
+            self.assertTrue(runtime.valid(runtime.rows['Q2'], replay=True))
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_mysql_ibd_reader_synthetic_ibd_and_binlog(self):
+        import sqlite3 as _sq, struct as _st, zlib as _zl
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import mysql_ibd_reader as mir
+        # 1) Synthetic MySQL 8.0 .ibd with Page 0 (FSP), Page 1 (SDI), Page 2 (INDEX leaf with 1 active + 1 deleted row)
+        ps = 16384
+        ibd = bytearray(ps * 3)
+        # Page 1: FIL_PAGE_SDI (17853)
+        p1 = ps
+        _st.pack_into('>H', ibd, p1 + 24, mir.FIL_PAGE_SDI)
+        _st.pack_into('>H', ibd, p1 + 64, 0)  # level 0
+        sdi_obj = {
+            'dd_object_type': 'Table',
+            'dd_object': {
+                'name': 'users',
+                'columns': [
+                    {'name': 'id', 'type': 4, 'hidden': 1, 'is_nullable': False, 'is_unsigned': False, 'ordinal_position': 1, 'column_type_utf8': 'int'},
+                    {'name': 'name', 'type': 16, 'hidden': 1, 'is_nullable': True, 'is_unsigned': False, 'char_length': 64, 'ordinal_position': 2, 'column_type_utf8': 'varchar(64)'},
+                ],
+                'indexes': [{'name': 'PRIMARY', 'type': 1, 'elements': [{'column_opx': 0}]}],
+            },
+        }
+        sdi_raw = json.dumps(sdi_obj).encode('utf-8')
+        sdi_comp = _zl.compress(sdi_raw)
+        rec_off = 140
+        _st.pack_into('>h', ibd, p1 + 99 - 2, rec_off - 99)  # infimum -> rec
+        _st.pack_into('>h', ibd, p1 + rec_off - 2, 112 - rec_off)  # rec -> supremum
+        _st.pack_into('>II', ibd, p1 + rec_off + 25, len(sdi_raw), len(sdi_comp))
+        ibd[p1 + rec_off + 33 : p1 + rec_off + 33 + len(sdi_comp)] = sdi_comp
+        # Page 2: FIL_PAGE_INDEX (17855), compact leaf page
+        p2 = ps * 2
+        _st.pack_into('>H', ibd, p2 + 24, mir.FIL_PAGE_INDEX)
+        _st.pack_into('>H', ibd, p2 + 42, 0x8004)  # compact flag
+        _st.pack_into('>H', ibd, p2 + 64, 0)       # leaf level 0
+        _st.pack_into('>Q', ibd, p2 + 66, 100)     # clustered index_id
+        def _put_row(off, row_id, name_str, deleted_flag):
+            nb = name_str.encode('utf-8')
+            ibd[p2 + off - 7] = len(nb)    # varlen
+            ibd[p2 + off - 6] = 0          # null bitmap (not null)
+            ibd[p2 + off - 5] = (0x20 if deleted_flag else 0x00)  # info_bits bit 1 (0x02 << 4 = 0x20)
+            _st.pack_into('>I', ibd, p2 + off, row_id ^ 0x80000000)
+            ibd[p2 + off + 17 : p2 + off + 17 + len(nb)] = nb
+        _put_row(160, 1, 'alice', False)
+        _put_row(240, 2, 'bob_deleted', True)
+        _st.pack_into('>h', ibd, p2 + 99 - 2, 160 - 99)
+        _st.pack_into('>h', ibd, p2 + 160 - 2, 240 - 160)
+        _st.pack_into('>h', ibd, p2 + 240 - 2, 112 - 240)
+        ibd_path = self.base / 'users.ibd'
+        ibd_path.write_bytes(bytes(ibd))
+        parsed = mir.parse_ibd(ibd_path)
+        self.assertEqual(parsed['active_rows'], 1)
+        self.assertEqual(parsed['deleted_rows'], 1)
+        out_sq = self.base / 'users_out.sqlite'
+        info = mir.export_ibd_to_sqlite(parsed, out_sq)
+        self.assertEqual(info['total_rows'], 2)
+        conn = _sq.connect(str(out_sq))
+        rows = conn.execute('SELECT _deleted, id, name FROM users ORDER BY CAST(id AS INT)').fetchall()
+        conn.close()
+        self.assertEqual(rows, [(0, '1', 'alice'), (1, '2', 'bob_deleted')])
+        # 2) Synthetic MySQL binlog with QUERY + TABLE_MAP + UPDATE_ROWS_V2
+        def _ev(ts, etype, payload):
+            sz = 19 + len(payload)
+            return _st.pack('<IBIIIH', ts, etype, 1, sz, 0, 0) + payload
+        q_body = _st.pack('<IIBHH', 1, 0, 4, 0, 0) + b'shop\x00' + b'DROP TABLE tmp'
+        tm_body = (1).to_bytes(6, 'little') + b'\x00\x00' + b'\x04shop\x00' + b'\x05items\x00' + b'\x02' + bytes([mir.MYSQL_TYPE_LONG, mir.MYSQL_TYPE_VARCHAR]) + b'\x02' + _st.pack('<H', 64)
+        upd_body = (1).to_bytes(6, 'little') + b'\x00\x00' + _st.pack('<H', 2) + b'\x02' + b'\x03' + b'\x03' + (b'\x00' + _st.pack('<i', 7) + b'\x03old') + (b'\x00' + _st.pack('<i', 7) + b'\x03new')
+        bl_path = self.base / 'binlog.000001'
+        bl_path.write_bytes(b'\xfebin' + _ev(1700000000, 2, q_body) + _ev(1700000001, 19, tm_body) + _ev(1700000002, 31, upd_body))
+        bres = mir.parse_binlog(bl_path)
+        self.assertEqual(bres['total_events'], 2)
+        self.assertEqual(bres['events'][0]['sql'], 'DROP TABLE tmp')
+        self.assertEqual(bres['events'][1]['before'], [7, 'old'])
+        self.assertEqual(bres['events'][1]['after'], [7, 'new'])
+
+    def test_keychain_unlock_ios_keybag_and_veracrypt_master_key_reuse(self):
+        import hashlib as _hl, plistlib as _pl, struct as _st, zlib as _zl
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import keychain_unlock as ku
+        # 1) Synthetic iOS Manifest.plist BackupKeyBag TLV + RFC3394 wrap
+        def _rfc3394_wrap(kek, plain):
+            n = len(plain) // 8
+            a = 0xA6A6A6A6A6A6A6A6
+            r = [plain[8 * i : 8 * (i + 1)] for i in range(n)]
+            for j in range(6):
+                for i in range(n):
+                    blk = ku._aes_ecb_encrypt(kek, _st.pack('>Q', a) + r[i])
+                    a = _st.unpack('>Q', blk[:8])[0] ^ (n * j + i + 1)
+                    r[i] = blk[8:]
+            return _st.pack('>Q', a) + b''.join(r)
+        def _tlv(tag, val):
+            return tag.encode('ascii') + _st.pack('>I', len(val)) + val
+        dpsl = b'\x11' * 20; salt = b'\x22' * 20; dpic = 100; iters = 100
+        pw = 'TestPass2026!'
+        kek = _hl.pbkdf2_hmac('sha1', _hl.pbkdf2_hmac('sha256', pw.encode(), dpsl, dpic, dklen=32), salt, iters, dklen=32)
+        ck = b'\x33' * 32
+        wpky = _rfc3394_wrap(kek, ck)
+        kb = _tlv('VERS', _st.pack('>I', 3)) + _tlv('DPSL', dpsl) + _tlv('DPIC', _st.pack('>I', dpic)) + _tlv('SALT', salt) + _tlv('ITER', _st.pack('>I', iters)) + _tlv('CLAS', _st.pack('>I', 3)) + _tlv('WRAP', _st.pack('>I', 2)) + _tlv('WPKY', wpky)
+        plist_p = self.base / 'Manifest.plist'
+        plist_p.write_bytes(_pl.dumps({'IsEncrypted': True, 'BackupKeyBag': kb}))
+        info = ku.parse_ios_keybag(plist_p)
+        self.assertEqual(info['hashcat_mode'], 14800)
+        self.assertTrue(info['hash_line'].startswith('$itunes_backup$*10*'))
+        self.assertIsNotNone(ku.test_ios_password(pw, info))
+        self.assertIsNone(ku.test_ios_password('WrongPass', info))
+        # 2) Synthetic VeraCrypt AES-256-XTS container + master-key reuse after password change
+        def _xts_enc(k1, k2, data, unit_no):
+            tweak = ku._aes_ecb_encrypt(k2, unit_no.to_bytes(16, 'little'))
+            out = bytearray(len(data))
+            for off in range(0, len(data), 16):
+                blk = data[off : off + 16]
+                x = bytes(a ^ b for a, b in zip(blk, tweak))
+                enc = ku._aes_ecb_encrypt(k1, x)
+                out[off : off + 16] = bytes(a ^ b for a, b in zip(enc, tweak))
+                tweak = ku._gf128_mul_alpha(tweak)
+            return bytes(out)
+        mkey = bytes(range(64))
+        vc_salt = b'\x55' * 64
+        # Build valid 448B header
+        plain_hdr = bytearray(448)
+        plain_hdr[0:4] = b'VERA'
+        _st.pack_into('>HH', plain_hdr, 4, 5, 0x010b)
+        _st.pack_into('>Q', plain_hdr, 36, 512)
+        _st.pack_into('>Q', plain_hdr, 44, 512)  # encrypted_area_start = 512
+        _st.pack_into('>Q', plain_hdr, 52, 512)  # encrypted_area_length = 512
+        _st.pack_into('>I', plain_hdr, 64, 512)  # sector_size = 512
+        plain_hdr[192:256] = mkey
+        _st.pack_into('>I', plain_hdr, 8, _zl.crc32(plain_hdr[192:448]) & 0xFFFFFFFF)
+        _st.pack_into('>I', plain_hdr, 188, _zl.crc32(plain_hdr[0:188]) & 0xFFFFFFFF)
+        hkey = _hl.pbkdf2_hmac('sha512', b'oldpw', vc_salt, 16000, dklen=64)  # pim=1 -> 15000+1000=16000 fast!
+        enc_hdr = _xts_enc(hkey[:32], hkey[32:], bytes(plain_hdr), 0)
+        plain_sec = b'\xeb\x52\x90NTFS    ' + b'\x00' * 501
+        enc_sec = _xts_enc(mkey[:32], mkey[32:], plain_sec, 1)  # unit 512//512 = 1
+        vc_p = self.base / 'vol.hc'
+        vc_p.write_bytes(vc_salt + enc_hdr + enc_sec)
+        hinfo = ku.vc_decrypt_header(vc_p, b'oldpw', pim=1, hash_alg='sha512')
+        self.assertEqual(hinfo['master_key_hex'], mkey.hex())
+        # Overwrite header (simulate password change!) and decrypt volume via master_key_hex alone
+        vc_changed = self.base / 'vol_changed.hc'
+        vc_changed.write_bytes(b'\x99' * 512 + enc_sec)
+        raw_out = self.base / 'vol_dec.raw'
+        eres = ku.vc_extract_volume(vc_changed, raw_out, bytes.fromhex(hinfo['master_key_hex']), start_offset=512, length=512)
+        self.assertEqual(eres['fs_hint'], 'NTFS')
+        self.assertEqual(raw_out.read_bytes(), plain_sec)
+
+    def test_audit_fixes_time_calc_precision_zero_model_guard_and_ibd_time2(self):
+        # 1) time_calc exact integer divmod (18-digit FILETIME, 19-digit unix_ns, pre-1970, mixed diff_with)
+        from pf_content_io import ContentIO
+        b1 = ContentIO._eval_time_calc({'value': '1700000000123456789', 'unit': 'unix_ns', 'to_tz': 'UTC'})
+        self.assertEqual(b1['epoch_s'], 1700000000)
+        self.assertIn('.123456Z', b1['utc_iso'])
+        b_neg = ContentIO._eval_time_calc({'value': '-86400', 'unit': 'unix_s', 'to_tz': 'UTC'})
+        self.assertEqual(b_neg['utc'], '1969-12-31 00:00:00')
+        b_mix = ContentIO._eval_time_calc({'value': '1700000000', 'unit': 'unix_s', 'to_tz': 'UTC', 'diff_with': '2023-11-14 23:13:20'})
+        self.assertEqual(b_mix['diff']['seconds'], 3600.0)
+        # 2) Pre-submit format gate: datetime contract + header value NOT false-flagged
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023/01/01 08:00:00'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023-01-01T08:00:00'))
+        self.assertIsNotNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023-01-01 08:00:00+08:00'))
+        self.assertIsNone(rt.Runtime._pre_submit_format_issue({'text': '登录时间【答案格式：2023-01-01 08:00:00】'}, '2023-01-01 08:00:00'))
+        self.assertIsNone(rt.Runtime._pre_submit_format_issue({'text': 'HTTP请求头中Host字段的值是什么【答案格式：myhost】'}, '192.168.1.1:8080'))
+        # 3) Zero-model direct MUST NOT hijack non-file MD5 or MB-unit size questions
+        task = self.base / 'case_zm_guard'
+        media = self.base / 'media_zm_guard'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'auth.txt').write_text('admin:secret\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'auth': {'kind': 'file', 'path': str(media / 'auth.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('管理员账号口令的 MD5 值是多少？', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('该文件大小是多少 MB？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['auth']},
+            'Q2': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['auth']},
+        })
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-zmg', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_zmg'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-zmg'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            self.assertFalse(runtime._try_zero_model_direct(runtime.rows['Q1']))
+            self.assertFalse(runtime._try_zero_model_direct(runtime.rows['Q2']))
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+        # 4) mysql_ibd_reader negative TIME2 decoding
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import mysql_ibd_reader as mir
+        neg_val = 0x800000 - ((1 << 12) | (2 << 6) | 3)
+        self.assertEqual(mir._decode_field({'type': 'TIME2'}, neg_val.to_bytes(3, 'big')), '-01:02:03')
+
+    def test_evidence_timezone_probe_and_win_triage_tool(self):
+        import base64 as _b64, plistlib as _pl, sqlite3 as _sq, struct as _st
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import win_triage as wt
+        # 1) Synthetic LNK file
+        lnk = bytearray(76)
+        _st.pack_into('<I', lnk, 0, 0x0000004C)
+        _st.pack_into('<I', lnk, 20, 0x08 | 0x20 | 0x80)  # relative_path + arguments + unicode
+        _st.pack_into('<Q', lnk, 28, 133444736000000000)  # 2023-11-14 22:13:20 UTC
+        _st.pack_into('<I', lnk, 52, 4096)
+        rel = '..\\secret.doc'.encode('utf-16le')
+        arg = '--open'.encode('utf-16le')
+        lnk += _st.pack('<H', len(rel) // 2) + rel + _st.pack('<H', len(arg) // 2) + arg
+        lnk_p = self.base / 'sample.lnk'
+        lnk_p.write_bytes(bytes(lnk))
+        lres = wt.parse_lnk_file(lnk_p)
+        self.assertEqual(lres['target_size'], 4096)
+        self.assertEqual(lres['creation_utc'], '2023-11-14 22:13:20')
+        self.assertEqual(lres['relative_path'], '..\\secret.doc')
+        self.assertEqual(lres['arguments'], '--open')
+        # 2) Synthetic Prefetch v30
+        pf = bytearray(220)
+        _st.pack_into('<I', pf, 0, 30)
+        pf[4:8] = b'SCCA'
+        nb = 'NOTEPAD.EXE'.encode('utf-16le')
+        pf[16:16 + len(nb)] = nb
+        _st.pack_into('<I', pf, 76, 0x1234ABCD)
+        _st.pack_into('<Q', pf, 128, 133444736000000000)
+        _st.pack_into('<I', pf, 200, 7)
+        pf_p = self.base / 'NOTEPAD.EXE-1234ABCD.pf'
+        pf_p.write_bytes(bytes(pf))
+        pres = wt.parse_prefetch_file(pf_p)
+        self.assertEqual(pres['executable_name'], 'NOTEPAD.EXE')
+        self.assertEqual(pres['run_count'], 7)
+        self.assertEqual(pres['last_run_times_utc'], ['2023-11-14 22:13:20'])
+        # 3) Synthetic ActivitiesCache.db (clipboard Base64 payload)
+        tdb = self.base / 'ActivitiesCache.db'
+        conn = _sq.connect(str(tdb))
+        conn.execute('CREATE TABLE Activity (AppId TEXT, ActivityType INT, StartTime INT, EndTime INT, Payload BLOB, ClipboardPayload BLOB)')
+        clip_json = json.dumps([{'formatName': 'Text', 'content': _b64.b64encode(b'MyWalletPass2026').decode('ascii')}]).encode('utf-8')
+        conn.execute('INSERT INTO Activity VALUES (?, ?, ?, ?, ?, ?)', ('Notepad', 16, 1700000000, 1700000010, b'{}', clip_json))
+        conn.commit(); conn.close()
+        tres = wt.parse_timeline_db(tdb, keyword='MyWalletPass')
+        self.assertEqual(tres['count'], 1)
+        self.assertIn('MyWalletPass2026', tres['entries'][0]['decoded'])
+        # 4) Synthetic LevelDB MetaMask scan
+        ldb_dir = self.base / 'ext_ldb'
+        ldb_dir.mkdir()
+        (ldb_dir / '000001.ldb').write_bytes(b'prefix 0xAbCdEf0123456789012345678901234567890123 {"data":"QUFBQUFBQUFBQUFBQUFBQQ==","iv":"QkJCQkJCQkJCQg==","salt":"Q0NDQ0NDQ0NDQw=="}')
+        sres = wt.scan_leveldb(ldb_dir, keyword='AbCdEf')
+        self.assertIn('0xAbCdEf0123456789012345678901234567890123', sres['eth_addresses'])
+        self.assertEqual(len(sres['vaults']), 1)
+        # 5) Automatic evidence timezone probe injected into control() (both solve & verify)
+        tz_posix = rt.Runtime._parse_posix_tz_footer(b'TZif2' + b'\x00' * 30 + b'\nCST-8\n')
+        self.assertEqual(tz_posix['utc_offset'], 'UTC+8')
+        task = self.base / 'case_tz'
+        media = self.base / 'media_tz'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'Info.plist').write_bytes(_pl.dumps({'LocalTimeZone': 'Asia/Shanghai'}))
+        (task / 'content-sources.json').write_text(json.dumps({'info': {'kind': 'file', 'path': str(media / 'Info.plist')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('用户最后一次登录的时间是什么？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {'question_type': 'fill_blank', 'answer_type': 'datetime', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['info']}})
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-tz', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_tz'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-tz'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            c_solve = runtime.control(runtime.rows['Q1'])
+            self.assertEqual(c_solve['evidence_timezone']['tz_name'], 'Asia/Shanghai')
+            self.assertEqual(c_solve['evidence_timezone']['utc_offset'], 'UTC+8')
+            c_verify = runtime.control(dict(runtime.rows['Q1'], role='verify'))
+            self.assertEqual(c_verify['evidence_timezone']['utc_offset'], 'UTC+8')
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_mid_confidence_targeted_verify_and_anti_anchor_pivot(self):
+        task = self.base / 'case_mid'
+        media = self.base / 'media_mid'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'data.txt').write_text('secret=42\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'d': {'kind': 'file', 'path': str(media / 'data.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取 secret 值', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['d']}})
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-mid',
+                             workers=1, model_slots=1, budget=600, session_mode='rpc', verify_mode='tiered')
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_mid'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-mid'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 600
+            runtime.store.start({}); runtime.prepare()
+            r1 = runtime.rows['Q1']
+            # 1) Anti-anchoring pivot fires once after 3 consecutive misses
+            bk = rt.policy.ledger(r1)
+            bk['consec_miss'] = 3
+            c1 = runtime.control(r1)
+            self.assertIn('pivot_notice', c1)
+            self.assertEqual(runtime.counters['pivot_nudges'], 1)
+            c2 = runtime.control(r1)
+            self.assertNotIn('pivot_notice', c2)
+            # 2) Mid-confidence solve (0.72) routes to targeted_review (not skip_low_conf)
+            mid = sorted(runtime.content_scope({'qid': 'Q1'}))[0]
+            cio_s = runtime._get_reader('Q1', 'solve')
+            rec_s = cio_s.call('run_python', {'code': "import json; json.dump({'answer':'42'}, open('result.json','w'))", 'files': [mid]}, runtime.run_dir / 'Q1' / 'solve' / '1', allowed={mid}, qid='Q1')
+            r1['receipts']['solve'].append(rec_s)
+            ev = runtime.accept(r1, {'action': {'answer': '42', 'confidence': 0.72, 'evidence': [rec_s['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'mid'}})
+            self.assertEqual(ev, 'candidate')
+            self.assertEqual(r1['status'], 'drafted')
+            self.assertEqual(r1['role'], 'verify')
+            self.assertEqual(r1['verify_tier'], 'targeted_review')
+            self.assertEqual(runtime.counters['tiered_targeted_verify'], 1)
+            cv = runtime.control(r1)
+            self.assertEqual(cv.get('verify_tier'), 'targeted_review')
+            self.assertIn('Tier-C', cv.get('verify_notice', ''))
+            # 3) High-confidence blind verify (0.90) promotes mid-conf solve to L2 verified_light;
+            #    low-confidence verify (0.75) stays insufficient!
+            cio_v = runtime._get_reader('Q1', 'verify')
+            rec_v = cio_v.call('run_python', {'code': "import json; json.dump({'answer':'42'}, open('result.json','w'))", 'files': [mid]}, runtime.run_dir / 'Q1' / 'verify' / '1', allowed={mid}, qid='Q1')
+            r1['receipts']['verify'].append(rec_v)
+            d_low = rt.decide(runtime.specs['Q1'], r1['solve'], {'answer': '42', 'confidence': 0.75, 'evidence': [rec_v['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'v'}, r1['receipts']['solve'], r1['receipts']['verify'])
+            self.assertEqual(d_low['status'], 'insufficient')
+            d_hi = rt.decide(runtime.specs['Q1'], r1['solve'], {'answer': '42', 'confidence': 0.90, 'evidence': [rec_v['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'v'}, r1['receipts']['solve'], r1['receipts']['verify'])
+            self.assertEqual(d_hi['status'], 'verified_light')
+            self.assertEqual(d_hi['tier'], 'L2')
+            self.assertEqual(d_hi['answer'], '42')
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--fake-rpc']:

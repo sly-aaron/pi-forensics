@@ -32,7 +32,7 @@ import threading
 import time
 from pathlib import Path
 
-from pf_session import SessionError, _check_rate, _object, _unique
+from pf_session import SessionError, _check_rate, _object, _unique, filter_pi_flags
 
 
 class _PersistentProcess:
@@ -572,6 +572,7 @@ class PiRpcSession:
                 'object (candidate or abstain) and no Markdown.')
             if self.extension:
                 flags += ['-e', self.extension]
+        flags = filter_pi_flags(binary, flags)
         command = [binary, *flags, '--system-prompt', prompt]
         for option, value in (('--model', self.model), ('--provider', self.provider)):
             if value:

@@ -238,6 +238,10 @@ class Runtime:
         self._callback_lock = threading.Lock()
         self._readers_lock = threading.Lock()
         self._counters_lock = threading.Lock()
+        self._block_pitfalls = {}
+        self._block_pitfalls_lock = threading.Lock()
+        self._evidence_tz_cache = {}
+        self._evidence_tz_lock = threading.Lock()
         self._closed_early = False
         self._image_trees = {}
         self._local_image_trees = self._image_trees
@@ -292,10 +296,12 @@ class Runtime:
                              sessions_active_peak=0,session_prompt_tokens=0,session_completion_tokens=0,
                              session_cache_tokens=0,session_model_calls=0,session_tool_calls=0,handoffs=0,
                              session_compactions=0,reopens=0,
-                             tiered_fast_l2=0,tiered_light_verify=0,
+                             tiered_fast_l2=0,tiered_light_verify=0,tiered_targeted_verify=0,
                              freeze_reused_audits=0,freeze_replayed=0,
                              closing_nudges=0,token_cap_stops=0,
                              context_rotations=0,dynamic_splits=0,straggler_detaches=0,work_steals=0,
+                             zero_model_direct=0,trunc_loop_blocks=0,decoy_flag_nudges=0,format_gate_nudges=0,
+                             pivot_nudges=0,
                              sessions_by_expert={})
         self.admitted=set()
 
@@ -617,6 +623,11 @@ class Runtime:
                 ctrl['verify_notice'] = (
                     '分层验证(Tier-B 轻复核)：请用 1~2 次最小工具调用独立核验关键检材路径并写入 result.json 提交，避免重走冗长探索。'
                 )
+            elif r.get('verify_tier') == 'targeted_review':
+                ctrl['verify_tier'] = 'targeted_review'
+                ctrl['verify_notice'] = (
+                    '分层验证(Tier-C 定向复核)：求解方对本题存在一定不确定性，请基于原始检材路径独立复核并重点排查遗漏表/已删记录/时区/编码/解密分支后写入 result.json 提交。'
+                )
         if r['role'] == 'solve' and self.block_sessions and rec is not None and (rec.block_id or getattr(rec, 'root_block_id', None)):
             rb_id = getattr(rec, 'root_block_id', None) or rec.block_id
             sib_qids = self.root_blocks.get(rb_id) or self.subblocks.get(rec.block_id) or []
@@ -646,13 +657,19 @@ class Runtime:
                     '本次只需提交当前题答案，但首轮发现跨题关键线索（密码/解密容器路径/内存vol缓存目录/核心DB路径）时，'
                     '请顺手合并写入 scratch/shared_facts.json（JSON字典），并把通用提取表落盘到 scratch/，供同胞题直接复用免重复开荒！'
                 )
+        if r['role'] == 'solve':
+            pitfalls = self._get_block_pitfalls(q)
+            if pitfalls:
+                ctrl['block_pitfalls'] = pitfalls
+                ctrl['block_pitfalls_note'] = '同板块前题已脱敏避坑提示（仅作排雷参考，不含任何答案值）。'
         if r['role'] == 'solve' and self.model_mode == 'local':
             ctrl['local_efficiency_rule'] = (
                 '【离线效率模式】当前本地模型单步约15~25秒，严禁多轮单行脚本逐个查表名/列名/单字段，更严禁连续多次 lc_list 逐层盲翻目录（inputs/manifest.json["mounted_roots"] 已有本地只读挂载盘时，1次 run_python 批量扫描目标子目录并落盘索引到 scratch/，但严禁对整盘 /tar: 或 /part:1 无限制 os.walk 导致60s超时——先列顶层目录再定向遍历 media/0、data/<包名>、property、Users、part_2 并加深度/数量上限）！'
                 '单次 run_python 必须合并探查多表多字段并提取目标数据；禁对 SOFTWARE/SYSTEM 整库递归 regipy walk（改用 get_key 精确路径或二进制关键词搜索再定位键，避免240s超时）；'
                 '大内存镜像/超大非镜像文件无需 files 暂存，直接用 files=[] 在 run_python 中读取 inputs/manifest.json["readonly_files"] 里的 original_path 分块流式读取；'
                 '大镜像文件经 lc_files 暂存或 lc-mount 读取后可顺手复制到 scratch/ 供同胞题复用；'
-                'AES加密ZIP必须用 pyzipper.AESZipFile（标准 zipfile 会报错），加密Office用 msoffcrypto；图片/身份证/截图 OCR 首选 RapidOCR（from rapidocr_onnxruntime import RapidOCR; res,_=RapidOCR()(img)，纯本地 ONNX 远强于 easyocr，空结果时试旋转90/180/270°、2x放大或裁剪）；'
+                '看图/身份证/聊天截图/视频帧/修复后PNG 优先调用内置 view_image(file/lc_file/scratch_path, question) 直接多模态视觉识别（若视觉不可用会自动回退本地 RapidOCR），无需先写 OCR 脚本；时间戳换算与时差直接用内置 time_calc(value, unit, to_tz, diff_with)；'
+                'AES加密ZIP用 pyzipper.AESZipFile，加密Office用 msoffcrypto，MySQL 裸 .ibd/.frm 或 binlog 用 PF_META_DIR/tools_index.json["local_tools"]["mysql_ibd_reader"] 免启动 mysqld 直读（含已删记录），iOS加密备份/VeraCrypt/Office 钥匙链用 keychain_unlock；'
                 '提交答案务必逐字严扣【答案格式：...】示例（如示例 4.25.0 只留三段版本号 3.10.0 不带 -1160.el7 后缀；问工具名不带 .zip/版本号；有多个恢复密钥/备份文件时须核对盘符/目标再取；FQDN/请求头/路径严格匹配示例标点与大小写）；'
                 '一旦脚本已算出答案（含单选字母 A/B/C/D），务必在同一次脚本末尾直接写 result.json({"answer":值}) 或末行 print(json.dumps({"answer":值})) 走 stdout-json，严禁只 print 纯文本导致二次补跑浪费 2 轮，争取 2~5 轮收敛本题。'
             )
@@ -664,11 +681,30 @@ class Runtime:
         intent_cur = spec_cur.get('intent') or {}
         if (intent_cur.get('target') == 'time' or intent_cur.get('route') == 'timeline'
                 or re.search(r'时间|日期|时区|UTC|GMT|何时|哪天|几点|上线|下线|登录|关机', str(spec_cur.get('text') or ''), re.I)):
+            ev_tz = self._probe_evidence_timezone(q)
+            if ev_tz:
+                ctrl['evidence_timezone'] = ev_tz
             ctrl['timezone_rule'] = (
                 '【时间/时区核验】1)先看题干是否指明时区(如UTC+0/UTC+8/香港时间/本地时间)；'
-                '2)未指明则必须先查检材系统时区(TimeZoneInformation、/etc/timezone、LocalTimeZone)；'
-                '3)严禁盲转UTC+8或直接提交未换算的UTC/CoreData(2001)原值，须在脚本打印UTC与换算后时间并核对是否跨天再写result.json。'
+                '2)未指明则优先参照上方 evidence_timezone（或查 TimeZoneInformation、/etc/timezone、LocalTimeZone）；'
+                '3)严禁盲转UTC+8或直接提交未换算的UTC/CoreData(2001)原值，直接调内置 time_calc(value,unit,from_tz,to_tz) 核对 UTC 与目标时区及是否跨天后再写 result.json。'
             )
+        if (r['role'] == 'solve' and not r.get('closing') and not book.get('pivot_nudged')):
+            has_rj = any(
+                c.get('status') == 'ok' and c.get('tool') in ('run_python', 'run_command')
+                and 'result.json' in str(c.get('summary') or '')
+                for c in (r.get('receipts') or {}).get('solve') or []
+            )
+            max_tc = int(((rec.budget_profile or {}) if rec is not None else {}).get('max_tool_calls') or 0)
+            mid_budget_stalled = (rec is not None and max_tc >= 6 and rec.tool_calls >= max_tc // 2 and not has_rj)
+            if int(book.get('consec_miss') or 0) >= 3 or mid_budget_stalled:
+                book['pivot_nudged'] = True
+                self.counters['pivot_nudges'] += 1
+                ctrl['pivot_notice'] = (
+                    '【防锚定转向检查】当前路径已连续受阻或探索过半仍未落盘 result.json。'
+                    '请先简短总结已证伪的假设并立即换角度排查：检查已删记录/WAL/binlog、Timeline/注册表/LNK/Prefetch(win_triage)、'
+                    '隐藏或嵌套容器、备用编码，或调用 {"action":"load_expert","name":"..."} 切换子载体专家。'
+                )
         if r['role'] == 'solve' and self.harvestfile.exists():
             ctrl['harvest_notice'] = (
                 '当前处于【立即收尾】保底模式：请尽快收敛并写入 result.json 提交当前最优候选答案，完成后系统将自动继续验证。'
@@ -1222,6 +1258,9 @@ class Runtime:
                 ('db_inventory', 'db_inventory.py'),
                 ('residual_scan', 'residual_scan.py'),
                 ('time_normalize', 'time_normalize.py'),
+                ('mysql_ibd_reader', 'mysql_ibd_reader.py'),
+                ('keychain_unlock', 'keychain_unlock.py'),
+                ('win_triage', 'win_triage.py'),
             ):
                 _tp = project_root / 'tools' / _tf
                 if _tk not in merged_local_tools and _tp.is_file():
@@ -1777,8 +1816,13 @@ class Runtime:
             return ['content:' + f for f in dict.fromkeys([*files, *lc_fids])]
         if self.is_content_call(call):
             args=call.get('args') or {}
-            if call['tool']=='read_ref':
+            if call['tool'] in ('read_ref','time_calc'):
                 return []
+            if call['tool']=='view_image':
+                if args.get('scratch_path'):
+                    return []
+                fid=args.get('file') or (args.get('lc_file') or {}).get('file') if isinstance(args.get('lc_file'),dict) else args.get('file')
+                return ['content:'+str(fid)] if fid else []
             fid=args.get('file') or (args.get('lc_file') or {}).get('file') if isinstance(args.get('lc_file'),dict) else args.get('file')
             return ['content:'+str(fid or 'unknown')]
         if call['tool']=='locate_records':
@@ -2232,6 +2276,515 @@ class Runtime:
             hist[-1]['rollback_to_light'] = failed_outcome or 'non_verified'
         return True
 
+    @staticmethod
+    def _parse_posix_tz_footer(raw_bytes):
+        """Parse TZif v2/v3 footer (e.g. 'CST-8', 'UTC0', 'EST5EDT,...') to a normalized UTC offset."""
+        if not raw_bytes or not raw_bytes.startswith(b'TZif'):
+            return None
+        lines = [ln.strip() for ln in raw_bytes[-128:].decode('ascii', 'ignore').splitlines() if ln.strip()]
+        if not lines:
+            return None
+        spec = lines[-1]
+        m = re.match(r'^(<[^>\s]{1,12}>|[A-Za-z]{2,8})([+-]?\d{1,2})(?::(\d{2}))?', spec)
+        if not m:
+            return None
+        abbr = m.group(1).strip('<>')
+        # POSIX TZ sign is inverted relative to ISO UTC offset (e.g., CST-8 means UTC+8)
+        hrs = int(m.group(2))
+        mins = int(m.group(3) or 0)
+        total_min = -(hrs * 60 + (mins if hrs >= 0 else -mins))
+        if total_min == 0:
+            off_str = 'UTC'
+        else:
+            sign = '+' if total_min > 0 else '-'
+            ah, am = divmod(abs(total_min), 60)
+            off_str = f'UTC{sign}{ah}' if am == 0 else f'UTC{sign}{ah}:{am:02d}'
+        return {'tz_name': f'{abbr} ({spec})', 'utc_offset': off_str, 'origin': '/etc/localtime'}
+
+    def _probe_source_timezone(self, mid):
+        """Probe system timezone once per content source (Linux /etc/timezone, Windows SYSTEM hive, iOS plist)."""
+        if not hasattr(self, 'content') or self.content is None or mid not in self.content._sources:
+            return None
+        row = self.content.raw_item(mid)
+        src_key = str(row.get('source') or mid)
+        with self._evidence_tz_lock:
+            if src_key in self._evidence_tz_cache:
+                return self._evidence_tz_cache[src_key]
+        found = None
+        try:
+            # 1) Image source (via mounted roots or bounded lc_read)
+            if self.content.is_image(mid):
+                lc = self.content._lc_sources.get(src_key)
+                if lc is not None:
+                    # Try mounted roots first (fast local read, zero CLI spawn)
+                    mounts = getattr(lc, '_mounts', None) or {}
+                    for m_root in mounts.values():
+                        mp = Path(m_root)
+                        if not mp.is_dir():
+                            continue
+                        tz_f = mp / 'etc' / 'timezone'
+                        if tz_f.is_file():
+                            txt = tz_f.read_text(encoding='utf-8', errors='replace').strip().splitlines()
+                            if txt and txt[0].strip():
+                                found = {'source': src_key, 'tz_name': txt[0].strip(), 'origin': '/etc/timezone'}
+                                break
+                        lt_f = mp / 'etc' / 'localtime'
+                        if lt_f.is_file():
+                            parsed = self._parse_posix_tz_footer(lt_f.read_bytes()[:8192])
+                            if parsed:
+                                found = {'source': src_key, **parsed}
+                                break
+                        for win_rel in ('Windows/System32/config/SYSTEM', 'WINDOWS/system32/config/SYSTEM'):
+                            sys_hive = mp / win_rel
+                            if sys_hive.is_file():
+                                try:
+                                    tools_dir = str(Path(__file__).resolve().parents[1] / 'tools')
+                                    if tools_dir not in sys.path:
+                                        sys.path.insert(0, tools_dir)
+                                    import win_triage as _wt
+                                    wt_res = _wt.extract_windows_timezone(sys_hive)
+                                    found = {
+                                        'source': src_key,
+                                        'tz_name': wt_res.get('tz_name') or wt_res.get('standard_name') or '',
+                                        'utc_offset': wt_res.get('utc_offset') or '',
+                                        'active_time_bias_min': wt_res.get('active_time_bias_min'),
+                                        'origin': win_rel,
+                                    }
+                                    break
+                                except Exception:
+                                    pass
+                        if found:
+                            break
+                    # Fallback via lc_read on known partition roots for /etc/timezone
+                    if not found:
+                        tree = self._image_tree(src_key) or {}
+                        for rpath in list(tree.keys())[:4]:
+                            try:
+                                raw_tz = lc.read(rpath.rstrip('/') + '/etc/timezone', max_bytes=256)
+                                txt = raw_tz.decode('utf-8', 'replace').strip().splitlines()
+                                if txt and txt[0].strip():
+                                    found = {'source': src_key, 'tz_name': txt[0].strip(), 'origin': rpath.rstrip('/') + '/etc/timezone'}
+                                    break
+                            except Exception:
+                                pass
+            else:
+                # 2) Directory/file source: check Info.plist / Manifest.plist / timezone / SYSTEM hive
+                orig = Path(str(self.content.original_path(mid)))
+                base_dir = orig.parent if orig.is_file() else orig
+                if orig.name.lower() == 'timezone' and orig.is_file():
+                    txt = orig.read_text(encoding='utf-8', errors='replace').strip().splitlines()
+                    if txt and txt[0].strip():
+                        found = {'source': src_key, 'tz_name': txt[0].strip(), 'origin': orig.name}
+                elif orig.name.lower() == 'localtime' and orig.is_file():
+                    parsed = self._parse_posix_tz_footer(orig.read_bytes()[:8192])
+                    if parsed:
+                        found = {'source': src_key, **parsed}
+                elif orig.name.upper() == 'SYSTEM' and orig.is_file():
+                    try:
+                        tools_dir = str(Path(__file__).resolve().parents[1] / 'tools')
+                        if tools_dir not in sys.path:
+                            sys.path.insert(0, tools_dir)
+                        import win_triage as _wt
+                        wt_res = _wt.extract_windows_timezone(orig)
+                        found = {
+                            'source': src_key,
+                            'tz_name': wt_res.get('tz_name') or wt_res.get('standard_name') or '',
+                            'utc_offset': wt_res.get('utc_offset') or '',
+                            'active_time_bias_min': wt_res.get('active_time_bias_min'),
+                            'origin': orig.name,
+                        }
+                    except Exception:
+                        pass
+                elif orig.name in ('Info.plist', 'Manifest.plist') and orig.is_file():
+                    try:
+                        import plistlib
+                        pl = plistlib.loads(orig.read_bytes())
+                        for tk in ('LocalTimeZone', 'TimeZone', 'TimeZoneName'):
+                            if isinstance(pl, dict) and pl.get(tk):
+                                found = {'source': src_key, 'tz_name': str(pl[tk]).strip(), 'origin': orig.name}
+                                break
+                    except Exception:
+                        pass
+                if not found and base_dir.is_dir():
+                    for plist_nm in ('Info.plist', 'Manifest.plist'):
+                        pf = base_dir / plist_nm
+                        if pf.is_file():
+                            try:
+                                import plistlib
+                                pl = plistlib.loads(pf.read_bytes())
+                                for tk in ('LocalTimeZone', 'TimeZone', 'TimeZoneName'):
+                                    if isinstance(pl, dict) and pl.get(tk):
+                                        found = {'source': src_key, 'tz_name': str(pl[tk]).strip(), 'origin': plist_nm}
+                                        break
+                            except Exception:
+                                pass
+                        if found:
+                            break
+        except Exception:
+            found = None
+        if found and not found.get('utc_offset') and found.get('tz_name'):
+            tz_n = found['tz_name']
+            known = {
+                'Asia/Shanghai': 'UTC+8', 'Asia/Hong_Kong': 'UTC+8', 'Asia/Chongqing': 'UTC+8',
+                'Asia/Taipei': 'UTC+8', 'Asia/Singapore': 'UTC+8', 'PRC': 'UTC+8', 'China Standard Time': 'UTC+8',
+                'Asia/Tokyo': 'UTC+9', 'Asia/Seoul': 'UTC+9', 'UTC': 'UTC', 'Etc/UTC': 'UTC', 'GMT': 'UTC',
+            }
+            if tz_n in known:
+                found['utc_offset'] = known[tz_n]
+        with self._evidence_tz_lock:
+            self._evidence_tz_cache[src_key] = found
+        return found
+
+    def _probe_evidence_timezone(self, qid):
+        scope = sorted(self.content_scope({'qid': qid})) if hasattr(self, 'content') and self.content is not None else []
+        for mid in scope[:6]:
+            res = self._probe_source_timezone(mid)
+            if res:
+                return res
+        return None
+
+    @staticmethod
+    def _sanitize_pitfall(raw_msg):
+        """Strip concrete values/secrets/hashes/long digits so cross-question hints never leak answers."""
+        if not raw_msg:
+            return ''
+        s = re.sub(r'\s+', ' ', str(raw_msg)).strip()
+        s = re.sub(r'flag\{[^}]{1,128}\}', '<FLAG>', s, flags=re.I)
+        s = re.sub(r'\b[0-9a-fA-F]{8,}\b', '<HEX>', s)
+        s = re.sub(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', '<IP>', s)
+        s = re.sub(r'\d{6,}', '<NUM>', s)
+        s = re.sub(r'["\'`][^"\'`]{10,}["\'`]', '"<STR>"', s)
+        s = s.strip(' ;,，。')
+        return s[:72]
+
+    def _record_block_pitfall(self, r, raw_msg):
+        if r.get('role') != 'solve':
+            return
+        rb = self.question_root_block.get(r['qid']) or self.question_group.get(r['qid'])
+        if not rb:
+            return
+        clean = self._sanitize_pitfall(raw_msg)
+        if len(clean) < 8:
+            return
+        with self._block_pitfalls_lock:
+            items = self._block_pitfalls.setdefault(rb, [])
+            if clean not in items:
+                items.append(clean)
+                if len(items) > 4:
+                    del items[:-4]
+
+    def _get_block_pitfalls(self, qid):
+        rb = self.question_root_block.get(qid) or self.question_group.get(qid)
+        if not rb:
+            return []
+        with self._block_pitfalls_lock:
+            items = list(self._block_pitfalls.get(rb) or [])
+        out = []
+        total = 0
+        for item in reversed(items):
+            if len(out) >= 2:
+                break
+            if total + len(item) > 160:
+                continue
+            out.append(item)
+            total += len(item)
+        out.reverse()
+        return out
+
+    @staticmethod
+    def _is_truncated_receipt(card):
+        if not isinstance(card, dict) or card.get('status') not in ('ok', 'empty'):
+            return False
+        if card.get('stdout_truncated') or card.get('text_truncated') or card.get('has_more'):
+            return True
+        summ = str(card.get('summary') or '')
+        if '"_truncated":true' in summ or '"text_truncated":true' in summ or '"has_more":true' in summ:
+            return True
+        if '...","stderr"' in summ or '..."' in summ[-6:]:
+            return True
+        raw_ref = card.get('raw_ref')
+        if isinstance(raw_ref, str) and raw_ref.endswith('raw.json'):
+            try:
+                p = Path(raw_ref)
+                if p.is_file() and p.stat().st_size <= 512 * 1024:
+                    doc = json.loads(p.read_text(encoding='utf-8', errors='replace'))
+                    if isinstance(doc, dict) and (doc.get('stdout_truncated') or doc.get('text_truncated') or doc.get('has_more')):
+                        return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _trunc_target_key(call):
+        if not isinstance(call, dict):
+            return None
+        tool = str(call.get('tool') or '')
+        args = call.get('args') if isinstance(call.get('args'), dict) else {}
+        if tool == 'lc_list':
+            return (tool, str(args.get('file') or ''), str(args.get('path') or '/'))
+        if tool in ('read_content', 'read_table'):
+            return (tool, str(args.get('file') or ''), str(args.get('table') or ''), int(args.get('start') or 1))
+        if tool == 'lc_path':
+            return (tool, str(args.get('file') or ''), str(args.get('path') or ''))
+        if tool in ('run_command', 'run_python'):
+            src = str(args.get('command') if tool == 'run_command' else args.get('code') or '')
+            norm = re.sub(r'\s+', ' ', src).strip()[:140]
+            return (tool, norm)
+        return None
+
+    @staticmethod
+    def _pre_submit_format_issue(spec, ans_str):
+        """Pre-submit format gate: catch placeholders, output_format violations, and 【答案格式：...】 mismatches."""
+        val = str(ans_str or '').strip()
+        if not val:
+            return '答案为空'
+        placeholders = {
+            '未知', '无法确定', '不确定', '无法获取', '未找到', '无结果', '待确认',
+            '无法判断', '暂无', 'n/a', 'na', 'none', 'null', 'unknown', 'tbd',
+        }
+        if val.casefold() in placeholders:
+            return f'禁止提交占位词 "{val}" 作为答案；如确实证据不足请改用 abstain JSON'
+        base_err = _reason_check_format(spec, val)
+        if base_err:
+            return f'答案 "{val[:48]}" 不符合格式要求({base_err})，请按题干格式修正后写入 result.json 重交'
+        qtxt = str(spec.get('text') or '')
+        fmt_field = str(spec.get('output_format') or '')
+        comb = qtxt + '\n' + fmt_field
+        # Extract explicit 【答案格式：...】 or （格式：...） example
+        ex = ''
+        m_ex = re.search(r'[【\[（(]\s*(?:答案格式|格式示例|格式要求|输出格式)\s*[：:]\s*([^】\]）)\n]{2,80})', comb)
+        if m_ex:
+            ex = m_ex.group(1).strip()
+        if ex:
+            # Strip Chinese lead-in like "如 xxx" / "例如 xxx" / "示例 xxx"
+            ex_tok = re.sub(r'^(?:例如|如|示例|形如|格式如)\s*[：:]?\s*', '', ex).strip().strip('"\'`。；;')
+            # 1) Unwanted flag{} wrapper when explicitly forbidden
+            if any(k in comb for k in ('不含flag{', '去掉flag{', '不含 flag{', '仅填花括号内', '不要带flag{')) and re.match(r'^flag\{.*\}$', val, re.I):
+                return f'题干要求不含 flag{{}} 外壳，请去掉外层 flag{{}} 后写入 result.json 重交'
+            # 2) FQDN trailing dot contract (e.g., example.com. vs example.com)
+            if re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.', ex_tok):
+                if re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', val):
+                    return f'答案格式示例 "{ex_tok}" 末尾带点号(.)，而你提交了 "{val}"（缺少末尾点号）；请补齐后写入 result.json 重交'
+            elif re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', ex_tok) and not ex_tok.endswith('.'):
+                if re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.', val):
+                    return f'答案格式示例 "{ex_tok}" 末尾不带点号，而你提交了 "{val}"；请去掉末尾点号后写入 result.json 重交'
+            # 3) Version segment contract (e.g., example 4.25.0 without distro suffix -1160.el7)
+            if re.fullmatch(r'\d+(?:\.\d+){1,3}', ex_tok):
+                if re.match(r'^\d+(?:\.\d+){1,3}[-_][A-Za-z0-9._-]+$', val):
+                    return f'答案格式示例为纯数字版本号 "{ex_tok}"，你提交的 "{val}" 多了发行版后缀；请仅保留对应段版本号写入 result.json 重交'
+            # 4) Bare tool/software name without archive suffix (.zip/.rar/.7z/.tar.gz)
+            if (any(k in qtxt for k in ('工具名称', '工具名', '软件名称', '软件名', '程序名'))
+                    and not re.search(r'\.(?:zip|rar|7z|gz|tgz|tar|exe|msi)$', ex_tok, re.I)
+                    and re.search(r'\.(?:zip|rar|7z|tar\.gz|tgz)$', val, re.I)):
+                return f'题目问工具/软件名称（示例 "{ex_tok}"），不应包含压缩包后缀（你提交了 "{val}"）；请去掉后缀写入 result.json 重交'
+            # 5) HTTP header name without appended ": value"
+            asks_hdr_name = (
+                any(k in qtxt for k in ('请求头名称', '请求头名', '响应头名称', '响应头名', '头部字段名', '头字段', 'header name'))
+                or (any(k in qtxt for k in ('请求头', '响应头', 'HTTP头', '头部字段', 'header'))
+                    and not any(k in qtxt for k in ('的值', '内容', '参数值', '地址', 'URL', '端口')))
+            )
+            if (asks_hdr_name
+                    and ':' not in ex_tok and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{1,40}', ex_tok)
+                    and ':' in val):
+                return f'题目问 HTTP 头字段名（示例 "{ex_tok}"），不应附带冒号和值（你提交了 "{val[:40]}"）；请仅填字段名写入 result.json 重交'
+            # 6) Datetime format contract (separator '-' vs '/', ISO 'T'/'Z' suffix, seconds precision)
+            m_dt_ex = re.fullmatch(r'(\d{4})([-/.])(\d{2})\2(\d{2})(?:([ T])(\d{2}:\d{2}(?::\d{2})?))?(Z|[+-]\d{2}:?\d{2})?', ex_tok)
+            if m_dt_ex:
+                ex_sep = m_dt_ex.group(2)
+                ex_tsep = m_dt_ex.group(5)
+                ex_hms = m_dt_ex.group(6)
+                ex_tz = m_dt_ex.group(7)
+                m_dt_val = re.fullmatch(r'(\d{4})([-/.])(\d{2})\2(\d{2})(?:([ T])(\d{2}:\d{2}(?::\d{2})?))?(Z|[+-]\d{2}:?\d{2})?', val)
+                if m_dt_val:
+                    v_sep, v_tsep, v_hms, v_tz = m_dt_val.group(2), m_dt_val.group(5), m_dt_val.group(6), m_dt_val.group(7)
+                    if v_sep != ex_sep:
+                        return f'日期分隔符应与示例 "{ex_tok}" 一致（用 "{ex_sep}" 而非 "{v_sep}"）；请修正格式后写入 result.json 重交'
+                    if ex_hms and not v_hms:
+                        return f'答案格式示例 "{ex_tok}" 含时分秒，而你提交了 "{val}"（缺少时间部分）；请补全后写入 result.json 重交'
+                    if not ex_hms and v_hms:
+                        return f'答案格式示例 "{ex_tok}" 仅需日期，而你提交了 "{val}"；请仅保留日期后写入 result.json 重交'
+                    if ex_tsep == ' ' and v_tsep == 'T':
+                        return f'答案格式示例 "{ex_tok}" 使用空格分隔日期与时间（非 ISO 字母 T）；请修正后写入 result.json 重交'
+                    if not ex_tz and v_tz:
+                        return f'答案格式示例 "{ex_tok}" 不带时区后缀，而你提交了 "{val}"；请核对目标时区并去掉后缀 "{v_tz}" 后写入 result.json 重交'
+                    if ex_hms and v_hms and ex_hms.count(':') != v_hms.count(':'):
+                        return f'时间精度应与示例 "{ex_tok}" 一致（你提交了 "{val}"）；请调整到对应精度写入 result.json 重交'
+        return None
+
+    def _looks_like_decoy_flag_submission(self, r, role, ans_str):
+        """Guard against raw-strings decoy flag{...} submissions on reverse questions."""
+        if role != 'solve':
+            return False
+        if not re.search(r'flag\{[^}]{4,}\}', str(ans_str or ''), re.I):
+            return False
+        spec = self.specs.get(r['qid']) or {}
+        rt = self.expert_routing.get(r['qid']) or {}
+        selected = [str(x).lower() for x in (rt.get('selected') or [])]
+        qtxt = str(spec.get('text') or '').lower()
+        is_rev = ('reverse' in selected or any(k in qtxt for k in ('逆向', '木马', '恶意程序', '反编译', 'apk', 'exe', 'elf', 'pyc', 'decrypt', '解密')))
+        if not is_rev:
+            return False
+        ok_cards = [c for c in (r.get('receipts') or {}).get(role) or [] if c.get('status') == 'ok']
+        if not ok_cards:
+            return False
+        real_rev_markers = (
+            'idat', 'jadx', 'apktool', 'pyinstxtractor', 'capstone', 'dis.dis', 'marshal.loads', 'marshal',
+            'uncompyle', 'pycdc', 'objdump', 'radare', 'r2 ', 'r2pipe', 'ghidra', 'pefile', 'elftools',
+            'xor', 'aes', 'rc4', 'des', 'cipher', 'cryptography', 'decrypt', 'b64decode', 'base64', 'rot13',
+            'fromhex', 'unhexlify', 'struct.unpack', 'angr', 'z3', 'frida',
+            'zlib.decompress', 'dex', 'smali', 'wasm', 'check_flag', 'decrypt_flag', 'ida',
+        )
+        saw_strings_only = False
+        for c in ok_cards:
+            tool = str(c.get('tool') or '')
+            if tool == 'run_adapter' and str(c.get('adapter_id') or '').lower() in ('jadx', 'apktool', 'objdump', 'radare2'):
+                return False
+            args = c.get('args') or {}
+            blob = ' '.join(str(args.get(k) or '') for k in ('code', 'command', 'adapter')).lower()
+            if any(m in blob for m in real_rev_markers):
+                return False
+            if 'strings' in blob or 're.findall' in blob or 'flag{' in blob:
+                saw_strings_only = True
+        return saw_strings_only
+
+    def _try_zero_model_direct(self, r):
+        """Zero-model deterministic fast-path for unambiguous single-file byte-size / MD5 / SHA1 / SHA256 questions."""
+        if r.get('role') != 'solve' or r.get('status') != 'pending' or r.get('turn', 0) != 0:
+            return False
+        if not hasattr(self, 'content') or self.content is None:
+            return False
+        if r.get('solve') or r.get('next_call') or (r.get('receipts') or {}).get('solve'):
+            return False
+        q = r['qid']
+        spec = self.specs.get(q) or {}
+        if spec.get('evidence_mode') != 'free':
+            return False
+        if spec.get('question_type') in ('single_choice', 'multi_choice', 'multiple_choice', 'choice'):
+            return False
+        if any(self.rows[d]['status'] != 'verified' for d in spec.get('deps') or []):
+            return False
+        scope = sorted(self.content_scope(r))
+        if len(scope) != 1 or scope[0] not in self.content._sources:
+            return False
+        mid = scope[0]
+        if self.content.is_image(mid):
+            return False
+        # Avoid blocking the scheduler main thread by hashing huge (>256 MiB) files synchronously
+        try:
+            row_meta = self.content.raw_item(mid)
+            fsize = int(row_meta.get('size') or 0)
+            if fsize > 256 * 1024 * 1024:
+                return False
+            src_basename = Path(str(row_meta.get('path') or row_meta.get('source') or '')).name
+        except Exception:
+            src_basename = ''
+        qtxt = str(spec.get('text') or '')
+        if re.search(
+            r'镜像|分区|压缩包|解压|\.zip|\.tar|\.rar|\.7z|里面|内部|其中|哪个文件|表|数据库|删除|恢复|木马|恶意|截图|流量|pcap|内存|密码|口令|'
+            r'字符串|flag|内容|字段|列|消息|记录|日志|附件|脚本|webshell|载荷|payload|安装包|证书|公钥|私钥|签名|明文|密文|解密|还原|导出|提取|'
+            r'前\s*\d+\s*位|后\s*\d+\s*位|截断|第\s*\d+|合并|拼接|去重|总和|一共|多少个|多选|单选|A\.|A、',
+            qtxt, re.I
+        ):
+            return False
+        # Reject if question mentions a different explicit filename than the single authorized file
+        mentioned_files = re.findall(r'\b[A-Za-z0-9_-]{2,40}\.(?:txt|csv|json|db|sqlite|log|py|sh|exe|dll|apk|png|jpg|pdf|docx|xlsx|xml|ini|conf|cfg|bin|raw|dmp|evtx|pcap|pcapng|ibd|frm)\b', qtxt, re.I)
+        if src_basename and mentioned_files and not any(fn.casefold() == src_basename.casefold() for fn in mentioned_files):
+            return False
+        kind = spec.get('answer_type') or ''
+        hits = []
+        if kind == 'sha256' or re.search(r'\bSHA-?256\b', qtxt, re.I):
+            hits.append('sha256')
+        if re.search(r'\bSHA-?1\b', qtxt, re.I):
+            hits.append('sha1')
+        if re.search(r'\bMD5\b', qtxt, re.I):
+            hits.append('md5')
+        if kind == 'size' or re.search(r'文件大小|字节数|字节大小|byte\s*size', qtxt, re.I):
+            hits.append('size')
+        if len(hits) != 1:
+            return False
+        metric = hits[0]
+        if metric == 'size' and re.search(r'\b(?:KB|KiB|MB|MiB|GB|GiB)\b|千字节|兆字节|行数|字数|字符数|条数', qtxt, re.I):
+            return False
+        # Positive subject check: ensure question asks about the authorized file itself
+        has_file_subject = (
+            kind in ('sha256', 'size')
+            or bool(re.search(r'该文件|此文件|该检材|此检材|检材文件|原文件|样本文件|本文件|文件本身', qtxt))
+            or (bool(src_basename) and src_basename.casefold() in qtxt.casefold())
+        )
+        if not has_file_subject:
+            return False
+        fmt_comb = qtxt + ' ' + str(spec.get('output_format') or '')
+        want_upper = ('大写' in fmt_comb and '小写' not in fmt_comb)
+        stageable = self.content.stageable(mid)
+        files_arg = [mid] if stageable else []
+        code = (
+            "import hashlib, json, os\n"
+            "from pathlib import Path\n"
+            "mf = json.loads(Path('inputs/manifest.json').read_text(encoding='utf-8'))\n"
+            "if mf.get('files'):\n"
+            "    target = Path(mf['files'][0]['staged'])\n"
+            "else:\n"
+            "    target = Path(mf['readonly_files'][0]['original_path'])\n"
+            f"metric = {metric!r}\n"
+            "if metric == 'size':\n"
+            "    val = str(target.stat().st_size)\n"
+            "else:\n"
+            "    h = hashlib.new(metric)\n"
+            "    with target.open('rb') as fh:\n"
+            "        for chunk in iter(lambda: fh.read(1024 * 1024), b''):\n"
+            "            h.update(chunk)\n"
+            f"    val = h.hexdigest().upper() if {want_upper!r} else h.hexdigest().lower()\n"
+            "Path('result.json').write_text(json.dumps({'answer': val}, ensure_ascii=False), encoding='utf-8')\n"
+        )
+        try:
+            reader = self._get_reader(q, 'solve')
+            directory = self.run_dir / q / 'solve' / str(r['revision'])
+            directory.mkdir(parents=True, exist_ok=True)
+            card = reader.call('run_python', {'code': code, 'files': files_arg, 'timeout': 60}, directory, allowed=set(scope), qid=q)
+            if card.get('status') != 'ok':
+                return False
+            items = _reason_read_items(card)
+            vals = list(_reason_values(spec, card, items))
+            if len(vals) != 1:
+                return False
+            ans = str(vals[0]).strip()
+            if _reason_check_format(spec, ans):
+                return False
+            r['receipts']['solve'].append(card)
+            solve_action = {
+                'answer': ans,
+                'confidence': 0.99,
+                'evidence': [card['call_id']],
+                'artifact': {},
+                'alternatives': [],
+                'reason': f'零模型确定性单文件{metric}直算',
+            }
+            r['solve'] = solve_action
+            cand_hash = digest([solve_action, r['receipts']['solve']])
+            r['candidate_hash'] = cand_hash
+            self.counters['zero_model_direct'] += 1
+            self.counters['candidates'] += 1
+            self.admitted.add(q)
+            if self.counters['first_candidate_s'] is None:
+                self.counters['first_candidate_s'] = round(time.monotonic() - self.started, 4)
+            if self.verify_mode == 'tiered' and self.mode == 'all':
+                dec = dict(status='verified_light', reason='zero_model_direct_l2', conf=0.99,
+                           confidence_pct=95, tier='L2', answer=ans)
+                r.update(status='verified_light', role='verify', closing=False,
+                         candidate_hash=cand_hash, decision=dec, reason='zero_model_direct_l2',
+                         verify_tier='fast_l2', _audited_replay_sig=self._replay_sig(r))
+                self.counters['tiered_fast_l2'] += 1
+                self.active_questions.discard(q)
+            elif self.mode == 'solve':
+                r.update(status='drafted', role='solve', closing=False, candidate_hash=cand_hash, reason='zero_model_direct')
+                self.active_questions.discard(q)
+            else:
+                r.update(status='drafted', role='verify', closing=False, candidate_hash=cand_hash, reason='zero_model_direct')
+            self.save(r, 'zero_model_direct')
+            return True
+        except Exception:
+            return False
+
     def checkpoint(self,r,reason='budget_exhausted_checkpointed'):
         if r.get('_light_backup'):
             self._restore_light_backup(r, f'checkpoint:{reason}')
@@ -2244,6 +2797,7 @@ class Runtime:
                 return 'verified_light'
         if r.get('role') == 'solve' and not r.get('solve'):
             self._harvest_partial_clues_to_shared_facts(r, note=f'checkpoint:{reason}')
+            self._record_block_pitfall(r, f'同板块前题触发 {reason}')
         self._restore_solve_backup(r, f'checkpoint:{reason}')
         r.update(status='blocked',checkpoint=True,reason=reason,closing=False)
         return 'checkpoint'
@@ -2440,6 +2994,22 @@ class Runtime:
             if result.get('format_gap'):
                 self.counters['unsupported_formats']+=1
                 policy.ledger(r)['feedback']=str(result.get('format_feedback') or '格式未适配，可 request_capability 或改用 run_python/run_adapter')[:300]
+            bk_tool = policy.ledger(r)
+            if self._is_truncated_receipt(result):
+                tkey = self._trunc_target_key(r['next_call'])
+                if tkey is not None:
+                    bk_tool['last_trunc'] = (tkey, str(result.get('call_id') or ''))
+            else:
+                bk_tool.pop('last_trunc', None)
+            if role == 'solve':
+                if result.get('status') in ('error', 'timeout', 'empty'):
+                    bk_tool['consec_miss'] = int(bk_tool.get('consec_miss') or 0) + 1
+                else:
+                    bk_tool['consec_miss'] = 0
+            if role == 'solve' and result.get('status') in ('error', 'timeout'):
+                sm = str(result.get('summary') or '')
+                if any(k in sm.lower() for k in ('encrypt', 'password', 'timeout', 'cipher', 'corrupt', '加密', '密码', '超时', '不存在', '超过')):
+                    self._record_block_pitfall(r, f'{tool}: {sm[:90]}')
             r.update(next_call=None, reason='', attempt=0)
             return 'tool:' + str(result.get('status'))
         action = result['action']
@@ -2462,6 +3032,7 @@ class Runtime:
                 return 'verified_light'
             if r.get('role') == 'solve':
                 self._harvest_partial_clues_to_shared_facts(r, note=f'abstain:{gap}: {action["reason"]}')
+                self._record_block_pitfall(r, f'abstain({gap}): {action["reason"]}')
             self._restore_solve_backup(r, f'abstain:{gap}')
             r.update(status='insufficient',gap=gap,reason='abstained_'+gap,detail=str(action['reason'])[:500])
             return 'abstain'
@@ -2529,6 +3100,18 @@ class Runtime:
                         hint+=f"（已有 call_id={prev.get('call_id','')}: {str(prev.get('summary',''))[:500]}）"
                         break
                 return self.replan(r,hint)
+            last_trunc = book.get('last_trunc')
+            if last_trunc and call.get('tool') != 'read_ref':
+                prev_tkey, prev_cid = last_trunc
+                cur_tkey = self._trunc_target_key(call)
+                if cur_tkey is not None and cur_tkey == prev_tkey:
+                    self.counters['trunc_loop_blocks'] += 1
+                    book.pop('last_trunc', None)
+                    return self.replan(
+                        r,
+                        f'上一条回执 call_id={prev_cid} 已被截断，禁止重复同一宽泛扫描；'
+                        f'请改用 read_ref(call_id="{prev_cid}", query="关键词") 翻看完整输出，或收窄目录/添加过滤条件。'
+                    )
             book['bad']=0
             book['param_bad']=0
             book['unknown_tool_bad']=0
@@ -2566,6 +3149,9 @@ class Runtime:
                 self.counters['replans'] += 1
                 return 'replan'
             ans_str = str(action['answer']).strip()
+            if ans_str.casefold() in {'未知', '无法确定', '不确定', '无法获取', '未找到', '无结果', '待确认', '无法判断', '暂无', 'n/a', 'na', 'none', 'null', 'unknown', 'tbd'}:
+                self.counters['format_gate_nudges'] += 1
+                return _fmt_replan(f'禁止提交占位词 "{ans_str}" 作为答案；如确实证据不足请改用 abstain JSON。')
             qtxt = str(spec.get('text') or '')
             is_choice = (spec.get('question_type') in ('single_choice', 'multi_choice', 'multiple_choice', 'choice')
                          or ('A.' in qtxt and 'B.' in qtxt)
@@ -2622,6 +3208,18 @@ class Runtime:
                 return _fmt_replan(
                     f'请仅引用已写入 result.json 的最终回执 {good_cids}，不要夹带 stdout-text 探索回执 {text_cids}（非结构化输出可能导致重放不一致）。'
                 )
+            fmt_err = self._pre_submit_format_issue(spec, ans_str)
+            if fmt_err:
+                self.counters['format_gate_nudges'] += 1
+                return _fmt_replan(fmt_err, allow_tool_grace=True)
+            if book.get('decoy_nudge', 0) < 1 and self._looks_like_decoy_flag_submission(r, role, ans_str):
+                book['decoy_nudge'] = int(book.get('decoy_nudge', 0)) + 1
+                self.counters['decoy_flag_nudges'] += 1
+                return _fmt_replan(
+                    f'【防诱饵复核】你提交的 "{ans_str[:48]}" 仅来自原始 strings/正则搜索，逆向题常埋藏假 flag 诱饵！'
+                    '请先反编译/反汇编或定位真实校验/解密逻辑（如 PyInstaller 解包/dis/jadx/idat/XOR/AES 复算）确认是否为真 flag，再写入 result.json 提交。',
+                    allow_tool_grace=True,
+                )
         book['fmt_nudge'] = 0
         book['closing_nudge'] = 0
         book['param_bad'] = 0
@@ -2650,16 +3248,22 @@ class Runtime:
                     self.active_questions.discard(r['qid'])
                     return 'tiered_fast_l2'
                 if spec.get('evidence_mode') == 'free' and (confidence < 0.80 or bool(action.get('alternatives'))):
-                    # pf_reason.decide() strictly requires min(solve.conf, verify.conf) >= 0.80
-                    # and empty alternatives for free-mode L3 verified; skip doomed blind verify
-                    # while preserving r['solve'] so reopen_sweep can re-solve with reopen_brief.
-                    skip_reason = 'solve_alternatives_skip_verify' if action.get('alternatives') else 'solve_low_confidence_skip_verify'
-                    r.update(status='insufficient', role='solve', closing=False,
-                             candidate_hash=cand_hash, verify_tier='skip_low_conf',
-                             reason=skip_reason)
-                    self.active_questions.discard(r['qid'])
-                    return 'insufficient'
-                if (0.80 <= confidence < 0.85 and not _is_multi_choice_spec(spec) and not action.get('alternatives')) or r.get('token_cap_hit'):
+                    # Calibrated Tier-C targeted verification: for mid-confidence (0.65..0.79)
+                    # single-answer solves with time remaining, route to blind targeted review
+                    # (high-confidence independent verify >= 0.85 promotes to L2 verified_light).
+                    rem_s = self.end - time.monotonic()
+                    if (0.65 <= confidence < 0.80 and not action.get('alternatives')
+                            and not self.harvestfile.exists() and rem_s > 120):
+                        r['verify_tier'] = 'targeted_review'
+                        self.counters['tiered_targeted_verify'] += 1
+                    else:
+                        skip_reason = 'solve_alternatives_skip_verify' if action.get('alternatives') else 'solve_low_confidence_skip_verify'
+                        r.update(status='insufficient', role='solve', closing=False,
+                                 candidate_hash=cand_hash, verify_tier='skip_low_conf',
+                                 reason=skip_reason)
+                        self.active_questions.discard(r['qid'])
+                        return 'insufficient'
+                elif (0.80 <= confidence < 0.85 and not _is_multi_choice_spec(spec) and not action.get('alternatives')) or r.get('token_cap_hit'):
                     r['verify_tier'] = 'light_review'
                     self.counters['tiered_light_verify'] += 1
                     if getattr(self, 'sessions', None) is not None:
@@ -3312,6 +3916,9 @@ class Runtime:
                     r.update(status='blocked',reason='上游事实未验证: '+','.join(d['qid'] for d in unmet))
                     self.save(r,'blocked')
                 continue
+            if r['role'] == 'solve' and r['status'] == 'pending' and not r.get('next_call') and not r.get('audit_pending'):
+                if self._try_zero_model_direct(r):
+                    continue
             kind='audit' if r.get('audit_pending') else ('tool' if r['next_call'] else 'model')
             queued=self.queued.setdefault(q,now)
             price,mib=self.step_cost(r,kind)
