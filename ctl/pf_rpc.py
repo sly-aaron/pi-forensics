@@ -32,7 +32,7 @@ import threading
 import time
 from pathlib import Path
 
-from pf_session import SessionError, _check_rate, _object, _unique, filter_pi_flags
+from pf_session import SessionError, _check_rate, _object, _unique, filter_pi_flags, pi_cli_caps
 
 
 class _PersistentProcess:
@@ -546,6 +546,7 @@ class PiRpcSession:
         self._started_at = None
         self._last_used = None
         self._stderr_handle = None
+        self._settle_on_agent_end = False
 
     # ----- command/env ------------------------------------------------------
     @staticmethod
@@ -572,6 +573,7 @@ class PiRpcSession:
                 'object (candidate or abstain) and no Markdown.')
             if self.extension:
                 flags += ['-e', self.extension]
+        self._settle_on_agent_end = not pi_cli_caps(binary).get('auth_check', True)
         flags = filter_pi_flags(binary, flags)
         command = [binary, *flags, '--system-prompt', prompt]
         for option, value in (('--model', self.model), ('--provider', self.provider)):
@@ -845,6 +847,12 @@ class PiRpcSession:
                         if text and not _has_tool_call(msg):
                             state['last_text'] = text
                         break
+            if self._settle_on_agent_end:
+                # Upstream @mariozechner/pi-coding-agent (0.73.x) terminates RPC
+                # turns with agent_end and does not emit agent_settled.
+                if state.get('aborted') or state.get('cancelled'):
+                    raise SessionError('cancelled' if state.get('cancelled') else 'pi_error', 'aborted')
+                state['settled'] = True
             return
         if kind == 'agent_settled':
             if rec.get('aborted'):

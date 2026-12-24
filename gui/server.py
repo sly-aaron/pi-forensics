@@ -622,26 +622,63 @@ def models_payload() -> dict:
 
 
 def model_test(provider: str, model: str = "", ping: bool = False) -> dict:
+    from pf_session import filter_pi_flags, pi_cli_caps
     provider = str(provider or "").strip()
     model = str(model or "").strip()
     if not provider:
         raise ValueError("provider 不能为空")
     model_id = model.split("/", 1)[-1] if "/" in model else model
+    pi_bin = _pi_bin()
+    caps = pi_cli_caps(pi_bin)
     t0 = time.monotonic()
-    cmd = [_pi_bin(), "auth", "check", "--provider", provider, "--json"]
-    if model_id:
-        cmd += ["--model", model_id]
-    proc = subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=30,
-                          cwd=str(ROOT))
-    out = (proc.stdout or "").strip()
-    err = (proc.stderr or "").strip()
-    try:
-        data = json.loads(out.splitlines()[-1]) if out else {}
-    except Exception:
-        data = {"raw": out[-800:]}
+    if caps.get("auth_check", True):
+        cmd = [pi_bin, "auth", "check", "--provider", provider, "--json"]
+        if model_id:
+            cmd += ["--model", model_id]
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=30,
+                              cwd=str(ROOT))
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        try:
+            data = json.loads(out.splitlines()[-1]) if out else {}
+        except Exception:
+            data = {"raw": out[-800:]}
+        ok = proc.returncode == 0
+    else:
+        # Pi 0.73.x 等上游版本没有 `pi auth check` 子命令：检查 auth/models 配置并核对 --list-models
+        auth = _load_auth_store()
+        providers_cfg = _pi_configured_providers()
+        p_cfg = providers_cfg.get(provider) if isinstance(providers_cfg.get(provider), dict) else {}
+        has_auth = bool(auth.get(provider) or (isinstance(p_cfg, dict) and p_cfg.get("apiKey")))
+        proc = subprocess.run([pi_bin, "--list-models"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=20, cwd=str(ROOT))
+        # pi 0.73.x writes --list-models table to stderr on some builds
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        err = "" if proc.returncode == 0 else (proc.stderr or "").strip()
+        listed = False
+        for line in combined.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == provider:
+                if not model_id or parts[1] == model_id:
+                    listed = True
+                    break
+        ok = (proc.returncode == 0) and has_auth and (listed or not model_id)
+        data = {
+            "provider": provider,
+            "model": model_id,
+            "authConfigured": has_auth,
+            "modelListed": listed,
+            "fallbackCheck": "list-models",
+        }
+        if not ok and not err:
+            if not has_auth:
+                err = f"provider '{provider}' 未在 auth.json/models.json 中配置凭据"
+            elif model_id and not listed:
+                err = f"model '{provider}/{model_id}' 不在 pi --list-models 列表中"
     res = {
-        "ok": proc.returncode == 0,
+        "ok": ok,
         "provider": provider,
         "model": model,
         "latency_ms": int((time.monotonic() - t0) * 1000),
@@ -650,9 +687,10 @@ def model_test(provider: str, model: str = "", ping: bool = False) -> dict:
     }
     if ping and res["ok"] and model_id:
         t1 = time.monotonic()
-        pcmd = [_pi_bin(), "-p", "--no-session", "--no-tools", "--no-builtin-tools",
-                "--no-mcp", "--no-extensions", "--no-skills", "--no-prompt-templates",
-                "--no-themes", "--no-context-files", "--no-approve", "--offline",
+        base_flags = ["-p", "--no-session", "--no-tools", "--no-builtin-tools",
+                      "--no-mcp", "--no-extensions", "--no-skills", "--no-prompt-templates",
+                      "--no-themes", "--no-context-files", "--no-approve", "--offline"]
+        pcmd = [pi_bin, *filter_pi_flags(pi_bin, base_flags),
                 "--provider", provider, "--model", model_id, "Reply only: OK"]
         pproc = subprocess.run(pcmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=30,
