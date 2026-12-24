@@ -857,6 +857,110 @@ class ContentBridge:
                     pass
                 return None
 
+    @staticmethod
+    def _build_recon_from_index(idx_path: Path) -> dict:
+        """Build a compact <=2KB semantic forensic recon card from fs_index.jsonl.gz (0 model calls)."""
+        buckets = {
+            'large_suspicious': [],
+            'databases': [],
+            'backups_containers': [],
+            'server_configs_logs': [],
+            'indexeddb_notes': [],
+        }
+        non_media_ext = {'.xlsx', '.xls', '.docx', '.doc', '.txt', '.dat', '.bin', '.hc', '.tc', '.vc', '.img', ''}
+        db_pri = ('manifest.db', 'workbench.db', 'diary.mdb', 'photos.sqlite', 'activitiescache.db',
+                  'sms.db', 'callhistory', 'mimaguanjia', 'accounts', 'history.db', 'notes.sqlite',
+                  'local.db', 'local_favorite.db', 'tracker_bindings', 'enmicromsg', 'wcdb_contact', 'message_')
+        try:
+            with gzip.open(idx_path, 'rt', encoding='utf-8', errors='replace') as gz:
+                for line in gz:
+                    try:
+                        it = json.loads(line)
+                    except Exception:
+                        continue
+                    if it.get('_truncated'):
+                        continue
+                    r = str(it.get('r') or '')
+                    p = str(it.get('p') or '')
+                    sz = int(it.get('s') or 0)
+                    full = f'{r}/{p}' if r else p
+                    low = full.lower()
+                    name = p.rsplit('/', 1)[-1].lower()
+                    ext = ('.' + name.rsplit('.', 1)[1]) if '.' in name else ''
+                    # 1. Suspicious large non-media files (>= 8 MiB) in user/desktop/doc dirs or containers
+                    if sz >= 8 * 1024 * 1024 and ext in non_media_ext and any(k in low for k in ('desktop', 'document', 'download', 'home/', 'users/', '桌面', '文档')):
+                        if len(buckets['large_suspicious']) < 8:
+                            buckets['large_suspicious'].append(f'{full} ({sz // (1024*1024)}MB)')
+                    # 2. High-value forensic databases
+                    if ext in ('.sqlite', '.sqlite3', '.db', '.mdb', '.storedata') or name in ('history', 'web data', 'login data'):
+                        is_hi = any(k in name for k in db_pri)
+                        if is_hi and len(buckets['databases']) < 16:
+                            buckets['databases'].append(full)
+                    # 3. Backups, plists, encrypted containers
+                    if name in ('manifest.plist', 'info.plist', 'spammimic-offline.html') or ext in ('.hc', '.tc', '.vc', '.kdbx', '.rar', '.7z') or (ext == '.zip' and any(k in low for k in ('desktop', 'download', 'home/', 'users/', 'backup', '桌面'))):
+                        if len(buckets['backups_containers']) < 14:
+                            buckets['backups_containers'].append(full)
+                    # 4. Server configs, binlogs, auth logs, git reflog, systemd
+                    if ('/etc/nginx/' in low or '/etc/systemd/system/' in low or '/var/lib/mysql/binlog' in low
+                            or low.endswith('/etc/fstab') or low.endswith('/var/log/auth.log')
+                            or low.endswith('.git/logs/head') or name.endswith('.ibd')):
+                        if len(buckets['server_configs_logs']) < 16:
+                            buckets['server_configs_logs'].append(full)
+                    # 5. IndexedDB / LevelDB / diary / calendar / notes
+                    if ('indexeddb' in low and ext in ('.log', '.ldb')) or ('local extension settings' in low and ext in ('.log', '.ldb')) or any(k in low for k in ('diary', 'calendar', 'vic-diary', 'uos-ai', 'doubao')):
+                        if len(buckets['indexeddb_notes']) < 10:
+                            buckets['indexeddb_notes'].append(full)
+        except Exception:
+            pass
+        return {k: v for k, v in buckets.items() if v}
+
+    def recon_summary_view(self, allowed_sources=None):
+        """Return compact <=2KB semantic forensic recon card per allowed source (0 model calls)."""
+        out = {}
+        for name, lc in sorted(self._lc_sources.items()):
+            if allowed_sources is not None and name not in allowed_sources:
+                continue
+            if lc is None:
+                continue
+            idx_str = self.ensure_fs_index(name)
+            if not idx_str:
+                continue
+            idx_p = Path(idx_str)
+            rec_p = idx_p.with_name('recon_summary.json')
+            card = None
+            if rec_p.is_file():
+                try:
+                    card = json.loads(rec_p.read_text(encoding='utf-8'))
+                except Exception:
+                    card = None
+            if card is None:
+                card = self._build_recon_from_index(idx_p)
+                try:
+                    rec_p.write_text(json.dumps(card, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+                except OSError:
+                    pass
+            if card:
+                out[name] = card
+        # Also peek non-image ZIP archives quickly (<0.3s, namelist only, no extraction)
+        for mid, row in sorted(self._sources.items()):
+            src = row.get('source')
+            if allowed_sources is not None and src not in allowed_sources:
+                continue
+            if row.get('lc') or src in out:
+                continue
+            orig = row.get('original_path') or ''
+            if isinstance(orig, str) and orig.lower().endswith('.zip') and Path(orig).is_file():
+                try:
+                    import zipfile
+                    with zipfile.ZipFile(orig, 'r') as zf:
+                        names = zf.namelist()[:60]
+                    hi = [n for n in names if any(k in n.lower() for k in ('manifest', 'info.plist', '.info.json', '.db', '.sqlite', 'backup'))][:12]
+                    if hi:
+                        out[src] = {'archive_highlights': hi, 'total_entries_sampled': len(names)}
+                except Exception:
+                    pass
+        return out
+
     def image_indexes_view(self, allowed_sources=None):
         """Return ready local fs_index.jsonl.gz paths per allowed mounted image source."""
         out = {}

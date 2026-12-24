@@ -386,6 +386,27 @@ def _normalize_action(obj):
                 inner_args = {k: v for k, v in args.items() if k not in ('tool', 'name', 'function', 'args', 'arguments')}
             obj = {'tool': inner_tool.strip(), 'args': inner_args}
             args = inner_args
+        else:
+            # Infer concrete tool name from argument signature when model emits {"tool":"tool","args":{...}}
+            inferred = ''
+            if any(k in args for k in ('code', 'python_code', 'python_script', 'code_str', 'script', 'python')):
+                inferred = 'run_python'
+            elif any(k in args for k in ('command', 'cmd', 'shell', 'bash')):
+                inferred = 'run_command'
+            elif 'call_id' in args:
+                inferred = 'read_ref'
+            elif 'adapter' in args:
+                inferred = 'run_adapter'
+            elif 'value' in args and any(k in args for k in ('unit', 'to_tz', 'from_tz', 'diff_with')):
+                inferred = 'time_calc'
+            elif 'scratch_path' in args or ('question' in args and ('file' in args or 'lc_file' in args)):
+                inferred = 'view_image'
+            elif 'file' in args and 'action' in args:
+                inferred = 'lc_analyze'
+            elif 'file' in args and 'path' in args:
+                inferred = 'lc_path' if 'max_bytes' in args else 'lc_list'
+            if inferred:
+                obj = {'tool': inferred, 'args': args}
     if args is None and len(obj) > 1:
         # Model placed tool arguments at top level alongside "tool"
         args = {k: v for k, v in obj.items() if k != 'tool'}
@@ -1033,6 +1054,17 @@ class PiRpcSession:
                     except Exception:
                         pass
                 raise
+            if (isinstance(action, dict) and action.get('tool') in ('run_python', 'run_command')
+                    and isinstance(action.get('args'), dict)
+                    and not str(action['args'].get('code' if action['tool'] == 'run_python' else 'command') or '').strip()
+                    and self._stderr_handle is not None):
+                try:
+                    raw_txt = state['last_text'] or ''
+                    snip = raw_txt[:500].replace('\n', '\\n').encode('utf-8', 'replace')
+                    self._stderr_handle.write(b'[pf_rpc] empty_code_action: ' + snip + b'\n')
+                    self._stderr_handle.flush()
+                except Exception:
+                    pass
             self._last_used = time.time()
             return dict(action=action, usage=state['usage'],
                         elapsed=round(time.monotonic() - start, 4),

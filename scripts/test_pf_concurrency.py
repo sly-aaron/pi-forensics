@@ -3031,6 +3031,119 @@ class TestModulesABCD(unittest.TestCase):
         self.assertNotIn('work/QX/', oe_guidance)
         self.assertIn('"name":"<expert_id>"', p_oe['packages'][0]['guidance']['主路径'])
 
+    def test_group_batch_solve_pass1_defer_recon_and_tool_infer(self):
+        import pf_rpc as _rpc
+        # 1) Module 4: {"tool":"tool","args":{...}} auto-infers concrete tool name
+        self.assertEqual(_rpc._rpc_action_object('{"tool":"tool","args":{"code":"print(1)"}}'),
+                         {'tool': 'run_python', 'args': {'code': 'print(1)'}})
+        self.assertEqual(_rpc._rpc_action_object('{"tool":"tool","args":{"command":"ls"}}'),
+                         {'tool': 'run_command', 'args': {'command': 'ls'}})
+        self.assertEqual(_rpc._rpc_action_object('{"tool":"tool","args":{"call_id":"' + 'a' * 32 + '"}}'),
+                         {'tool': 'read_ref', 'args': {'call_id': 'a' * 32}})
+        # 2) Modules 1, 2, 3 end-to-end
+        task = self.base / 'case_grp'
+        media = self.base / 'media_grp'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'data.txt').write_text('Q1=alpha\nQ2=beta\nQ3=gamma\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'ev': {'kind': 'file', 'path': str(media / 'data.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('从数据中提取字段1', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('从数据中提取字段2', encoding='utf-8')
+        (task / 'questions' / 'Q3.md').write_text('从数据中提取字段3', encoding='utf-8')
+        (task / 'questions' / 'Q4.md').write_text('逆向分析木马 launcher.exe 找出恶意 C2', encoding='utf-8')
+        atomic(task / 'blocks.json', {'blocks': [{'id': 'B1', 'questions': ['Q1', 'Q2', 'Q3', 'Q4'], 'media_ids': ['ev']}]})
+        atomic(task / 'question-specs.json', {
+            f'Q{i}': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']}
+            for i in range(1, 5)
+        })
+        runtime = rt.Runtime(
+            task, media, None, model_key='fake', pool_root=self.base / 'pool-grp',
+            workers=2, model_slots=2, question_window=2, budget=3600,
+            model_mode='local', session_mode='rpc', verify_mode='tiered',
+            block_sessions=True, reopen_limit=1,
+        )
+        self.assertEqual(runtime.group_size, 3)
+        self.assertEqual(runtime.fast_sweep_tools, 10)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_grp'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-grp'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 3600
+            runtime.store.start({}); runtime.prepare()
+            # Module 3: 0-round semantic recon card from mounted fs_index
+            fake_mnt = self.base / 'fake_recon_mnt'
+            (fake_mnt / 'home' / 'u' / 'Desktop').mkdir(parents=True)
+            (fake_mnt / 'etc' / 'nginx' / 'sites-available').mkdir(parents=True)
+            (fake_mnt / 'var' / 'lib' / 'mysql').mkdir(parents=True)
+            (fake_mnt / 'home' / 'u' / 'Desktop' / 'big_vc.xlsx').write_bytes(b'\x00' * (9 * 1024 * 1024))
+            (fake_mnt / 'home' / 'u' / 'workbench.db').write_bytes(b'SQLite format 3\x00')
+            (fake_mnt / 'etc' / 'nginx' / 'sites-available' / 'site.conf').write_text('server_name a.com;', encoding='utf-8')
+            (fake_mnt / 'var' / 'lib' / 'mysql' / 'binlog.000003').write_bytes(b'\xfebin')
+            class _FakeLCRecon:
+                def mounted_roots_map(self): return {'/part:1': str(fake_mnt)}
+            runtime.content._lc_sources['mock_srv'] = _FakeLCRecon()
+            recon = runtime.content.recon_summary_view({'mock_srv'})
+            self.assertIn('mock_srv', recon)
+            self.assertTrue(any('big_vc.xlsx' in x for x in recon['mock_srv'].get('large_suspicious', [])))
+            self.assertTrue(any('workbench.db' in x for x in recon['mock_srv'].get('databases', [])))
+            self.assertTrue(any('binlog.000003' in x for x in recon['mock_srv'].get('server_configs_logs', [])))
+            # Module 2: Pass 1 single-question cap is 10 tool calls / 5.0 min before grouping
+            rec_q4 = runtime.sessions.binding('Q4', 'solve')
+            self.assertEqual(rec_q4.budget_profile['max_tool_calls'], 10)
+            self.assertEqual(rec_q4.budget_profile['max_session_minutes'], 5.0)
+            # Defer Q4 after Pass 1 exhaustion -> tagged pass1_deferred_hard -> Pass 2 restores full 16 tools + same expert + shared work_dir
+            q4_orig_work = rec_q4.work_dir
+            q4_orig_exp = rec_q4.expert_id
+            runtime.checkpoint(runtime.rows['Q4'], 'budget_exhausted_checkpointed')
+            self.assertEqual(runtime.rows['Q4']['reason'], 'pass1_deferred_hard')
+            self.assertEqual(runtime.counters['pass1_deferred'], 1)
+            runtime.reopen_row(runtime.rows['Q4'])
+            rec_q4_p2 = runtime.sessions.binding('Q4', 'solve')
+            self.assertEqual(rec_q4_p2.expert_id, q4_orig_exp)
+            self.assertEqual(rec_q4_p2.work_dir, q4_orig_work)
+            self.assertEqual(rec_q4_p2.budget_profile['max_tool_calls'], 16)
+            self.assertEqual(rec_q4_p2.budget_profile['max_session_minutes'], 10.0)
+            # Module 1: Block-group solve packs Q1, Q2, Q3 (excludes reverse Q4), scales budget, supports partial submit + independent replay
+            r1 = runtime.rows['Q1']
+            ctrl1 = runtime.control(r1)
+            self.assertEqual([x['qid'] for x in ctrl1.get('group_specs', [])], ['Q1', 'Q2', 'Q3'])
+            self.assertEqual(runtime._group_member_owner.get('Q2'), 'Q1')
+            self.assertEqual(runtime._group_member_owner.get('Q3'), 'Q1')
+            self.assertGreaterEqual(runtime.sessions.binding('Q1', 'solve').budget_profile['max_tool_calls'], 18)
+            mid = sorted(runtime.content_scope({'qid': 'Q1'}))[0]
+            cio = runtime._get_reader('Q1', 'solve')
+            rec = cio.call('run_python', {
+                'code': "import json; json.dump({'answers': {'Q1': 'alpha', 'Q2': 'beta'}}, open('result.json', 'w'))",
+                'files': [mid],
+            }, runtime.run_dir / 'Q1' / 'solve' / '1', allowed={mid}, qid='Q1')
+            self.assertEqual(rec['status'], 'ok', rec)
+            r1['receipts']['solve'].append(rec)
+            ev = runtime.accept(r1, {'action': {
+                'answers': {
+                    'Q1': {'answer': 'alpha', 'confidence': 0.95, 'reason': 'batch1'},
+                    'Q2': {'answer': 'beta', 'confidence': 0.96, 'reason': 'batch2'},
+                },
+                'evidence': [rec['call_id']],
+            }})
+            self.assertEqual(ev, 'tiered_fast_l2')
+            self.assertEqual(runtime.rows['Q1']['status'], 'verified_light')
+            self.assertEqual(runtime.rows['Q1']['solve']['answer'], 'alpha')
+            self.assertEqual(runtime.rows['Q2']['status'], 'verified_light')
+            self.assertEqual(runtime.rows['Q2']['solve']['answer'], 'beta')
+            self.assertEqual(runtime.counters['group_batch_solved'], 2)
+            # Independent replay passes for BOTH leader Q1 and member Q2!
+            self.assertTrue(runtime.valid(runtime.rows['Q1'], replay=True))
+            self.assertTrue(runtime.valid(runtime.rows['Q2'], replay=True))
+            # Unsolved Q3 was cleanly released back to normal scheduling!
+            self.assertNotIn('Q3', runtime._group_member_owner)
+            self.assertEqual(runtime.rows['Q3']['status'], 'pending')
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--fake-rpc']:

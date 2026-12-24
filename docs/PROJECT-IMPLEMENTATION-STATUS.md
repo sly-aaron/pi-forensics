@@ -7,7 +7,7 @@
 本文回答三个问题：**当前代码里到底实现了什么、哪个文件负责什么、离设计目标还差多少**。
 - 设计原理与目标见 [PROJECT-FRAMEWORK-DESIGN.md](PROJECT-FRAMEWORK-DESIGN.md)
 - 运行命令与参数见 [PROJECT-OVERVIEW-AND-RUNBOOK.md](PROJECT-OVERVIEW-AND-RUNBOOK.md)
-- 最新离线验收基线：**285 项通过**（2026-12-24）（`python -I -B -X utf8 scripts/accept_runtime.py` + `scripts/test_governance.py` `GOVERNANCE_OK`）
+- 最新离线验收基线：**286 项通过**（2026-12-24）（`python -I -B -X utf8 scripts/accept_runtime.py` + `scripts/test_governance.py` `GOVERNANCE_OK`）
 
 > 口径：只把代码里真实存在、且能被测试或回执验证的行为算“已实现”；设计文档中的未来目标不当作现状。历史比赛轮次（旧内核 128/82 题）与本轮程序主控运行不混算。
 
@@ -250,4 +250,5 @@
   - **温控反馈与精准防卡死**：启发式格式偏差改为单次会话内温控热反馈（`soft_fmt_nudged < 1`）；防锚定转向按连续 4 次失败/空结果温和触发（`consec_miss >= 4`，覆盖 `tool:batch`）；移除冗余截断循环死代码（精确重复调用由 `duplicates` 统一拦截）；`pf_rpc.py` 增强 DSML/fenced-JSON 兜底并跳过空行；
   - **视觉、缓存与取证工具**：`pf_content_io.py` 修复 `view_image` 读取同级 `auth.json` 真实凭据、视觉/OCR 分锁、双候选容灾与多尺度 RapidOCR 兜底，并修复跨跑 `_replay_exec()` 预挂载；`pf_bridge.py` / `pf_exec.py` 按需触发 `_ensure_mounts()`、按分区 35k 上限建索引、支持无后缀 Chromium DB 与 SQLite `-wal/-shm` 侧车负缓存；`tools/{db_inventory,win_triage,keychain_unlock,mysql_ibd_reader}.py` 修复 MySQL 8.0 `binlog.000001`、Prefetch v30/v31、LevelDB UTF-16LE、ZipCrypto 严格 `zip-check`（含防 Zip Slip）与 InnoDB 溢出 BLOB 长度；
   - **P2 卫生与 GUI 对齐**：GUI 补全 `--model-mode`、现代 runtime `Finalize`（支持 L3+L2 归档生成 `final-answers/` 与 `writeup.md`）及概览遥测指标（快通/轻复核/直出/转向/验密拦截）；统一 `tools_index.json["local_tools"]` 为规范字典结构；重写 `open_ended/SKILL.md` 对齐现代 JSON 工具契约；清理废弃 `tools/cache_extract.py`；
-  - 离线统一验收：`python -I -B -X utf8 scripts/accept_runtime.py` → **`285 / 285` 全部通过**（19 套 0 失败）+ `scripts/test_governance.py` → `GOVERNANCE_OK`。
+  - **同源题群批解、两阶段快扫与 0 轮语义勘察**：新增 `--group-size`（默认离线板块自动 3 题/组，支持 `result.json({"answers":{...}})` 一次批解 + 逐题独立回放与部分提交释放）、`--fast-sweep-tools`（Pass 1 离线 10 轮/5 分钟初筛暂挂 `pass1_deferred_hard`，Pass 2 满额保留原专家与工作目录攻坚）、`recon_summary_view()`（基于 `fs_index.jsonl.gz` 与非镜像 ZIP 0 模型调用生成 `≤2KB` 语义勘察卡注入首轮控制面）及 `pf_rpc.py` `{"tool":"tool"}` 签名自动推断；
+  - 离线统一验收：`python -I -B -X utf8 scripts/accept_runtime.py` → **`286 / 286` 全部通过**（19 套 0 失败）+ `scripts/test_governance.py` → `GOVERNANCE_OK`。

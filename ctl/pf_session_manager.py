@@ -221,17 +221,20 @@ class SessionManager:
                             else self.root / _session_id(run_id, q, role, primary, 0) / 'work')
                 bprof = dict(profile.get('budget_profile') or {})
                 if getattr(runtime, 'model_mode', 'online') == 'local' and role == 'solve':
-                    # Local models naturally finish easy/warm questions in 2-5 tool calls;
-                    # keep cost headroom (24/40) aligned with max_tool_calls=16 so large files
-                    # or multi-step chains are governed by real step/time limits, not fake cost.
+                    # Pass 1 fast-sweep cap (default 10 tool calls / 5.0 min when reopen_limit > 0)
+                    # prevents single hard questions from burning 40%+ of 90-min capacity before
+                    # all questions are swept; Pass 2 reopen restores full 16-tool / 10-min budget.
+                    fs_tools = int(getattr(runtime, 'fast_sweep_tools', 0) or 0)
+                    cap_tools = fs_tools if fs_tools > 0 else 16
+                    cap_min = (5.0 if (fs_tools > 0 and fs_tools <= 10) else 10.0)
                     if bprof.get('soft_cost', 0):
                         bprof['soft_cost'] = min(float(bprof['soft_cost']), 24.0)
                     if bprof.get('hard_cost', 0):
                         bprof['hard_cost'] = min(float(bprof['hard_cost']), 40.0)
                     if bprof.get('max_tool_calls', 0):
-                        bprof['max_tool_calls'] = min(int(bprof['max_tool_calls']), 16)
+                        bprof['max_tool_calls'] = min(int(bprof['max_tool_calls']), cap_tools)
                     if bprof.get('max_session_minutes', 0):
-                        bprof['max_session_minutes'] = min(float(bprof['max_session_minutes']), 10.0)
+                        bprof['max_session_minutes'] = min(float(bprof['max_session_minutes']), cap_min)
                 elif getattr(runtime, 'model_mode', 'online') == 'local' and role == 'verify':
                     # Local verify has verify_source_hints pointing to exact evidence paths;
                     # cap verify budgets so stuck verifiers never burn 30+ turns and starve solving.
@@ -795,6 +798,8 @@ class SessionManager:
                         if bp.get('max_tool_calls'): bp['max_tool_calls'] = min(int(bp['max_tool_calls']), 6)
                         if bp.get('max_session_minutes'): bp['max_session_minutes'] = min(float(bp['max_session_minutes']), 4.0)
                 attempt = old.attempt + 1
+                preserve_work = (reason == 'reopen_deferred_hard' and role == 'solve' and old.work_dir is not None)
+                new_work_dir = old.work_dir if preserve_work else (self.root / _session_id(self.run_id, qid, role, expert, attempt) / 'work')
                 rec = SessionRecord(
                     task_id=old.task_id, qid=qid, role=role, run_id=self.run_id,
                     expert_id=expert, expert_fallback='open_ended',
@@ -805,9 +810,33 @@ class SessionManager:
                     satisfied_capabilities=old.satisfied_capabilities,
                     missing_capabilities=(),
                     attempt=attempt, parent_session_id=old.session_id,
-                    work_dir=self.root / _session_id(self.run_id, qid, role, expert, attempt) / 'work')
+                    work_dir=new_work_dir,
+                    root_block_id=old.root_block_id if preserve_work else None)
                 self.records[(qid, role)] = rec
             self._write_routing()
+
+    def scale_group_budget(self, qid, group_k):
+        """Scale a group leader's solve budget by 1 + (k-1)*0.45 so k-question batches have fair headroom."""
+        k = max(1, int(group_k or 1))
+        if k <= 1:
+            return
+        factor = 1.0 + (k - 1) * 0.45
+        with self._lock:
+            rec = self.records.get((qid, 'solve'))
+            if rec is None or rec.attempt > 0:
+                return
+            bp = dict(rec.budget_profile or {})
+            if not bp.get('_group_scaled'):
+                if bp.get('max_tool_calls'):
+                    bp['max_tool_calls'] = min(24, max(int(bp['max_tool_calls']), int(round(int(bp['max_tool_calls']) * factor))))
+                if bp.get('max_session_minutes'):
+                    bp['max_session_minutes'] = min(14.0, round(float(bp['max_session_minutes']) * factor, 1))
+                if bp.get('soft_cost'):
+                    bp['soft_cost'] = round(float(bp['soft_cost']) * factor, 2)
+                if bp.get('hard_cost'):
+                    bp['hard_cost'] = round(float(bp['hard_cost']) * factor, 2)
+                bp['_group_scaled'] = k
+                rec.budget_profile = bp
 
     def apply_verify_tier(self, qid, tier='full'):
         """Tighten verify session budget for Tier-B lightweight review in tiered verify mode."""

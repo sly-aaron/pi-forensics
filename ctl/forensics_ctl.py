@@ -7114,6 +7114,8 @@ def cmd_runtime(args):
                          compact_turn_interval=getattr(args, 'compact_turns', 0),
                          block_sessions=getattr(args, 'block_sessions', True),
                          block_max_questions=block_max_q,
+                         group_size=getattr(args, 'group_size', 0),
+                         fast_sweep_tools=getattr(args, 'fast_sweep_tools', 0),
                          verify_mode=verify_mode,
                          max_question_tokens=getattr(args, 'max_question_tokens', 2_500_000),
                          reopen_budget_scale=getattr(args, 'reopen_budget_scale', 0.65),
@@ -7178,6 +7180,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help='关闭板块级共享会话，退回每题独立会话')
     p.add_argument('--block-max-questions', type=int, default=0,
                    help='单个子板块静态切块上限（默认 0=自然整块入场+运行期三事件动态拆分+共享 scratch/；>0 强制静态切块）')
+    p.add_argument('--group-size', type=int, default=0,
+                   help='同源题群批解规模（默认 0=离线板块模式自动 3 题/组，在线默认 1；设 1 关闭组题批解，范围 1..6）')
+    p.add_argument('--fast-sweep-tools', type=int, default=0,
+                   help='Pass 1 快扫单题工具调用初筛上限（默认 0=离线且开启回炉时自动 10 轮，超限暂挂待全卷扫完后 Pass 2 满额攻坚）')
     p.add_argument('--verify-mode', choices=['directed', 'blind', 'tiered'], default=None,
                    help='默认在线 directed、离线 tiered（Tier-A 零模型重放直通L2 / Tier-B 轻复核 / Tier-C 完整定向）；blind=无路径盲验')
     p.add_argument('--max-question-tokens', type=int, default=2_500_000,

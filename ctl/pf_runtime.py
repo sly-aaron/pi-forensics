@@ -156,7 +156,8 @@ class Runtime:
                  model_mode='online', schedule_policy='pipelined', reopen_limit=0,
                  context_limit_tokens=0, compact_soft_tokens=0, compact_turn_interval=0,
                  block_sessions=False, block_max_questions=0, verify_mode='directed',
-                 max_question_tokens=0, reopen_budget_scale=0.65, reopen_l2=None):
+                 max_question_tokens=0, reopen_budget_scale=0.65, reopen_l2=None,
+                 group_size=0, fast_sweep_tools=0):
         self.task = Path(task).resolve()
         self.root = self.task / 'runtime'
         self.media_root = Path(media_root).resolve(strict=True)
@@ -218,6 +219,20 @@ class Runtime:
         self.compact_turn_interval = max(0, int(compact_turn_interval if compact_turn_interval is not None else 0))
         self.block_sessions = bool(block_sessions)
         self.block_max_questions = max(0, min(32, int(block_max_questions or 0)))
+        raw_gs = int(group_size or 0)
+        if raw_gs > 0:
+            self.group_size = max(1, min(6, raw_gs))
+        elif self.block_sessions and self.model_mode == 'local' and mode == 'all':
+            self.group_size = 3
+        else:
+            self.group_size = 1
+        raw_fst = int(fast_sweep_tools or 0)
+        if raw_fst > 0:
+            self.fast_sweep_tools = max(4, min(24, raw_fst))
+        elif self.model_mode == 'local' and self.reopen_limit > 0 and mode == 'all':
+            self.fast_sweep_tools = 10
+        else:
+            self.fast_sweep_tools = 0
         self.verify_mode = str(verify_mode or 'directed')
         self.max_question_tokens = max(0, int(max_question_tokens or 0))
         self.reopen_budget_scale = max(0.25, min(1.0, float(reopen_budget_scale if reopen_budget_scale is not None else 0.65)))
@@ -241,6 +256,8 @@ class Runtime:
         self._counters_lock = threading.Lock()
         self._block_pitfalls = {}
         self._block_pitfalls_lock = threading.Lock()
+        self._group_member_owner = {}
+        self._group_lock = threading.Lock()
         self._evidence_tz_cache = {}
         self._evidence_tz_lock = threading.Lock()
         self._closed_early = False
@@ -303,6 +320,7 @@ class Runtime:
                              context_rotations=0,dynamic_splits=0,straggler_detaches=0,work_steals=0,
                              zero_model_direct=0,decoy_flag_nudges=0,format_gate_nudges=0,
                              pivot_nudges=0,password_verify_nudges=0,
+                             group_batch_solved=0,pass1_deferred=0,
                              sessions_by_expert={})
         self.admitted=set()
 
@@ -672,9 +690,39 @@ class Runtime:
                 ctrl['block_siblings'] = upcoming[:10]
                 ctrl['block_siblings_note'] = (
                     f'本自然板块（{rb_id}）共有 {len(upcoming) + 1} 道同源题共享同一 scratch/ 工作区；'
-                    '本次只需提交当前题答案，但首轮发现跨题关键线索（密码/解密容器路径/内存vol缓存目录/核心DB路径）时，'
+                    '发现跨题关键线索（密码/解密容器路径/内存vol缓存目录/核心DB路径）时，'
                     '请顺手合并写入 scratch/shared_facts.json（JSON字典），并把通用提取表落盘到 scratch/，供同胞题直接复用免重复开荒！'
                 )
+            group_qids = self._ensure_solve_group(r)
+            if len(group_qids) > 1:
+                ctrl['group_specs'] = [
+                    {
+                        'qid': gq,
+                        'text': str((self.specs.get(gq) or {}).get('text') or ''),
+                        'output_format': str((self.specs.get(gq) or {}).get('output_format') or ''),
+                        'question_type': str((self.specs.get(gq) or {}).get('question_type') or ''),
+                    }
+                    for gq in group_qids
+                ]
+                ctrl['group_solve_note'] = (
+                    f'【同源题群批解（本组共 {len(group_qids)} 题: {", ".join(group_qids)}）】'
+                    '请优先用 1~2 个综合 run_python 脚本一次性提取并计算本组各题所需数据，将各题最终答案写入 '
+                    'result.json({"answers":{"Q1":"值1","Q2":"值2",...}}) 后，以 '
+                    '{"answers":{"Q1":{"answer":"值1","confidence":0.95,"reason":"..."},...},"evidence":["call_id"]} 一次提交！'
+                    '支持部分提交：若某题暂时卡住，先提交已算出的题，未提交题会自动单独处理，切勿被 1 题拖死整组。'
+                )
+        if r['role'] == 'solve' and r.get('turn', 0) <= 1 and hasattr(self, 'content') and self.content is not None and hasattr(self.content, 'recon_summary_view'):
+            try:
+                allowed_srcs = {self.content.raw_item(m).get('source') for m in self.content_scope(r) if m in self.content._sources}
+                recon = self.content.recon_summary_view(allowed_srcs)
+                if recon:
+                    recon_s = json.dumps(recon, ensure_ascii=False, separators=(',', ':'))
+                    if len(recon_s) <= 2600:
+                        ctrl['recon_summary'] = recon
+                    else:
+                        ctrl['recon_summary'] = recon_s[:2500]
+            except Exception:
+                pass
         if r['role'] == 'solve':
             pitfalls = self._get_block_pitfalls(q)
             if pitfalls:
@@ -1751,7 +1799,8 @@ class Runtime:
                                          'loaded_expert_playbook',
                                          'evidence_timezone', 'timezone_rule',
                                          'pivot_notice', 'harvest_notice', 'closing_notice',
-                                         'budget_warning', 'block_siblings', 'block_siblings_note') if k in ctrl}
+                                         'budget_warning', 'block_siblings', 'block_siblings_note',
+                                         'group_specs', 'group_solve_note', 'recon_summary') if k in ctrl}
         if bool(self.content._sources):
             disc = self.content.discovery()
             scoped = self.content_scope(r)
@@ -2904,7 +2953,223 @@ class Runtime:
                 self.save(rr, self.checkpoint(rr, 'global_closing'))
         self._closed_early = True
 
+    def _ensure_solve_group(self, r):
+        """Form/return a stable same-block solve group of up to self.group_size questions."""
+        q = r['qid']
+        if r.get('role') != 'solve' or self.group_size <= 1 or not self.block_sessions:
+            return [q]
+        existing = r.get('_group_qids')
+        if isinstance(existing, list) and existing:
+            # Keep still-unsolved members plus leader
+            return [gq for gq in existing if gq == q or not self.done(self.rows.get(gq, {'status': 'pending'}))]
+        if r.get('reopen_count', 0) > 0 or r.get('turn', 0) > 0:
+            return [q]
+        spec = self.specs.get(q) or {}
+        if spec.get('evidence_mode') != 'free':
+            return [q]
+        rt_info = self.expert_routing.get(q) or {}
+        sel = [str(x).lower() for x in (rt_info.get('selected') or [])]
+        if sel and sel[0] in ('reverse', 'mem_forensics'):
+            return [q]
+        rec = self.sessions.binding(q, 'solve') if getattr(self, 'sessions', None) is not None else None
+        sb_id = (rec.block_id if rec is not None else None) or self.question_subblock.get(q)
+        rb_id = (getattr(rec, 'root_block_id', None) if rec is not None else None) or self.question_root_block.get(q) or sb_id
+        if not rb_id:
+            return [q]
+        pool_qids = list(self.subblocks.get(sb_id) or self.root_blocks.get(rb_id) or [])
+        lead_media = tuple(sorted(spec.get('media_ids') or []))
+        grp = [q]
+        with self._group_lock:
+            busy_qids = {job[0] for job in self.running.values()}
+            for cand in pool_qids:
+                if len(grp) >= self.group_size:
+                    break
+                if cand == q or cand in self.active_questions or cand in busy_qids:
+                    continue
+                if cand in self._group_member_owner and self._group_member_owner[cand] != q:
+                    continue
+                crow = self.rows.get(cand)
+                if crow is None or crow.get('status') != 'pending' or crow.get('role') != 'solve':
+                    continue
+                if crow.get('reopen_count', 0) > 0 or crow.get('solve'):
+                    continue
+                cspec = self.specs.get(cand) or {}
+                if cspec.get('evidence_mode') != 'free':
+                    continue
+                if tuple(sorted(cspec.get('media_ids') or [])) != lead_media:
+                    continue
+                cdeps = set(cspec.get('deps') or [])
+                if any(self.rows[d]['status'] != 'verified' for d in cdeps) or (cdeps & set(grp)):
+                    continue
+                crt = self.expert_routing.get(cand) or {}
+                csel = [str(x).lower() for x in (crt.get('selected') or [])]
+                if csel and csel[0] in ('reverse', 'mem_forensics'):
+                    continue
+                grp.append(cand)
+            if len(grp) > 1:
+                for gm in grp[1:]:
+                    self._group_member_owner[gm] = q
+        r['_group_qids'] = grp
+        if len(grp) > 1 and getattr(self, 'sessions', None) is not None:
+            self.sessions.scale_group_budget(q, len(grp))
+        return grp
+
+    def _release_group_members(self, leader_qid):
+        """Release any unsolved group members so they immediately re-enter normal scheduling."""
+        with self._group_lock:
+            to_del = [gm for gm, owner in self._group_member_owner.items() if owner == leader_qid]
+            for gm in to_del:
+                self._group_member_owner.pop(gm, None)
+        lrow = self.rows.get(leader_qid)
+        if isinstance(lrow, dict):
+            lrow.pop('_group_qids', None)
+
+    def _accept_group_answers(self, r, action, cards, book):
+        """Accept multi-question batch solve submission, dispatching independent per-Q receipts & L2/verify."""
+        q_lead = r['qid']
+        raw_ans_map = action.get('answers')
+        if not isinstance(raw_ans_map, dict) or not raw_ans_map:
+            return self.replan(r, 'answers 须为非空 {题号: {answer, confidence, reason}} 字典')
+        ev_list = action.get('evidence')
+        if not isinstance(ev_list, list) or not ev_list or any(not isinstance(k, str) or k not in cards for k in ev_list):
+            if book.get('bad', 0) < 2:
+                return self.replan(r, '批量提交的 evidence 须仅引用本轮已成功回执的 call_id')
+            raise ValueError('unbound_evidence')
+        allowed_qids = set(r.get('_group_qids') or [q_lead])
+        allowed_qids.add(q_lead)
+        cited_recs = [cards[cid] for cid in ev_list if cid in cards]
+        accepted_qids = []
+        rejected_notes = []
+        for raw_k, raw_v in raw_ans_map.items():
+            mq = str(raw_k or '').strip().upper()
+            if mq not in allowed_qids or mq not in self.rows or mq not in self.specs:
+                continue
+            mr = self.rows[mq]
+            if self.done(mr) or mr.get('role') != 'solve':
+                continue
+            mspec = self.specs[mq]
+            if isinstance(raw_v, dict):
+                ans_val = raw_v.get('answer')
+                conf = float(raw_v.get('confidence', action.get('confidence', 0.9)))
+                mreason = str(raw_v.get('reason') or action.get('reason') or 'group_batch_solve')
+                malts = list(raw_v.get('alternatives') or [])
+                mev = raw_v.get('evidence') if isinstance(raw_v.get('evidence'), list) and raw_v.get('evidence') else ev_list
+            else:
+                ans_val = raw_v
+                conf = float(action.get('confidence', 0.9))
+                mreason = str(action.get('reason') or 'group_batch_solve')
+                malts = []
+                mev = ev_list
+            if type(ans_val) in (int, float) and not isinstance(ans_val, bool):
+                ans_val = str(ans_val)
+            ans_str = str(ans_val or '').strip()
+            if not ans_str or not (0 <= conf <= 1):
+                rejected_notes.append(f'{mq}:答案或置信度无效')
+                continue
+            fmt_err = self._pre_submit_format_issue(mspec, ans_str)
+            if fmt_err and not r.get('_group_fmt_warned'):
+                rejected_notes.append(f'{mq}:{fmt_err[:60]}')
+                continue
+            # Match extracted values from result.json for this specific qid
+            vals = set()
+            good_cids, text_cids = [], []
+            for cid in mev:
+                rec = cards.get(cid)
+                if rec is None:
+                    continue
+                try:
+                    items = _reason_read_items(rec)
+                    rv = set(_reason_values(mspec, rec, items))
+                    if rv:
+                        vals.update(rv)
+                        good_cids.append(cid)
+                    if rec.get('tool') in ('run_python', 'run_command'):
+                        raw_doc = json.loads(Path(rec['raw_ref']).read_text(encoding='utf-8'))
+                        if raw_doc.get('result_origin') not in ('result.json', 'stdout-json'):
+                            text_cids.append(cid)
+                except Exception:
+                    pass
+            if not vals or not all(_reason_answers_equivalent(mspec, v, ans_str) for v in vals):
+                rejected_notes.append(f'{mq}:result.json缺少或与"{ans_str[:24]}"不符')
+                continue
+            clean_ev = [cid for cid in mev if cid in good_cids] if (text_cids and good_cids) else [cid for cid in mev if cid in cards]
+            if not clean_ev:
+                rejected_notes.append(f'{mq}:缺少有效回执')
+                continue
+            # Attach authenticated receipts to member row (non-leader gets shallow copy of cited receipts)
+            if mq != q_lead:
+                exist_cids = {c.get('call_id') for c in (mr.get('receipts') or {}).get('solve') or []}
+                for cid in clean_ev:
+                    if cid not in exist_cids:
+                        mr['receipts']['solve'].append(dict(cards[cid]))
+            m_action = {
+                'answer': ans_str,
+                'confidence': conf,
+                'evidence': clean_ev,
+                'artifact': {},
+                'alternatives': malts,
+                'reason': mreason,
+            }
+            mr['solve'] = m_action
+            mr.update(turn=0, attempt=0, reason='')
+            mr.pop('_solve_backup', None)
+            mr.pop('reopen_hint', None)
+            mr.pop('reopen_brief', None)
+            mr.pop('deferred', None)
+            mr['_solve_tokens_at_submit'] = int(self.q_tokens.get(mq, 0))
+            self.counters['candidates'] += 1
+            self.counters['group_batch_solved'] += 1
+            self.admitted.add(mq)
+            cand_hash = digest([m_action, mr['receipts']['solve']])
+            mr['candidate_hash'] = cand_hash
+            if self.counters['first_candidate_s'] is None:
+                self.counters['first_candidate_s'] = round(time.monotonic() - self.started, 4)
+            if self.verify_mode == 'tiered' and self.mode == 'all':
+                fast_dec = self._can_tiered_fast_l2(mr)
+                if fast_dec is not None:
+                    self.counters['tiered_fast_l2'] += 1
+                    mr.update(status='verified_light', role='verify', closing=False,
+                              candidate_hash=cand_hash, decision=fast_dec,
+                              reason=fast_dec['reason'], verify_tier='fast_l2')
+                    self.active_questions.discard(mq)
+                elif mspec.get('evidence_mode') == 'free' and (conf < 0.65 or bool(malts)):
+                    skip_reason = 'solve_alternatives_skip_verify' if malts else 'solve_low_confidence_skip_verify'
+                    mr.update(status='insufficient', role='solve', closing=False,
+                              candidate_hash=cand_hash, verify_tier='skip_low_conf', reason=skip_reason)
+                    self.active_questions.discard(mq)
+                else:
+                    mr.update(status='drafted', role='verify', closing=False, candidate_hash=cand_hash)
+                    if self.resolved_schedule == 'solve_first' or self.harvestfile.exists():
+                        self.active_questions.discard(mq)
+            else:
+                mr.update(status='drafted', role='verify', closing=False, candidate_hash=cand_hash)
+                if self.resolved_schedule == 'solve_first' or self.harvestfile.exists():
+                    self.active_questions.discard(mq)
+            if mq != q_lead:
+                self.save(mr, 'group_batch_solved')
+            accepted_qids.append(mq)
+        if not accepted_qids:
+            r['_group_fmt_warned'] = True
+            return self.replan(r, '批量提交未通过校验: ' + '; '.join(rejected_notes[:4])[:220])
+        book['fmt_nudge'] = 0; book['closing_nudge'] = 0; book['param_bad'] = 0; book['unknown_tool_bad'] = 0
+        r.pop('_fmt_grace', None); r.pop('_group_fmt_warned', None)
+        if q_lead in accepted_qids:
+            self._release_group_members(q_lead)
+            return 'tiered_fast_l2' if r.get('status') == 'verified_light' else 'group_batch_solved'
+        # Partial batch submit: non-leader members accepted, keep leader alive (or release remaining)
+        remaining_grp = [gq for gq in (r.get('_group_qids') or [q_lead]) if gq == q_lead or not self.done(self.rows.get(gq, {'status': 'pending'}))]
+        r['_group_qids'] = remaining_grp
+        with self._group_lock:
+            for gm in list(self._group_member_owner):
+                if self._group_member_owner.get(gm) == q_lead and gm not in remaining_grp:
+                    self._group_member_owner.pop(gm, None)
+        book['feedback'] = f'已收录同组题 {accepted_qids}；请继续提交剩余题 {remaining_grp}' + (f'（未通过项: {"; ".join(rejected_notes[:2])}）' if rejected_notes else '')
+        r.update(next_call=None, attempt=0)
+        return 'replan'
+
     def checkpoint(self,r,reason='budget_exhausted_checkpointed'):
+        if r.get('role') == 'solve':
+            self._release_group_members(r['qid'])
         if r.get('_light_backup'):
             self._restore_light_backup(r, f'checkpoint:{reason}')
             return 'verified_light'
@@ -2917,6 +3182,10 @@ class Runtime:
         if r.get('role') == 'solve' and not r.get('solve'):
             self._harvest_partial_clues_to_shared_facts(r, note=f'checkpoint:{reason}')
             self._record_block_pitfall(r, f'同板块前题触发 {reason}')
+            if (reason == 'budget_exhausted_checkpointed' and self.fast_sweep_tools > 0
+                    and self.reopen_limit > 0 and r.get('reopen_count', 0) == 0):
+                reason = 'pass1_deferred_hard'
+                self.counters['pass1_deferred'] += 1
         self._restore_solve_backup(r, f'checkpoint:{reason}')
         r.update(status='blocked',checkpoint=True,reason=reason,closing=False)
         return 'checkpoint'
@@ -3150,12 +3419,13 @@ class Runtime:
             if self._restore_light_backup(r, f'abstain:{gap}'):
                 return 'verified_light'
             if r.get('role') == 'solve':
+                self._release_group_members(r['qid'])
                 self._harvest_partial_clues_to_shared_facts(r, note=f'abstain:{gap}: {action["reason"]}')
                 self._record_block_pitfall(r, f'abstain({gap}): {action["reason"]}')
             self._restore_solve_backup(r, f'abstain:{gap}')
             r.update(status='insufficient',gap=gap,reason='abstained_'+gap,detail=str(action['reason'])[:500])
             return 'abstain'
-        if r.get('closing') and ('answer' not in action or 'tool' in action or 'batch' in action or kind not in (None,'candidate')):
+        if r.get('closing') and ('answer' not in action and 'answers' not in action or 'tool' in action or 'batch' in action or kind not in (None,'candidate')):
             ok_cards = [c for c in (r.get('receipts') or {}).get(role) or [] if c.get('status') == 'ok']
             if book.get('closing_nudge', 0) < 1 and ok_cards:
                 book['closing_nudge'] = int(book.get('closing_nudge', 0)) + 1
@@ -3226,6 +3496,9 @@ class Runtime:
             book['unknown_tool_bad']=0
             r.update(next_call=call,turn=r['turn']+1,reason='',attempt=0)
             return 'intent'
+        if role == 'solve' and isinstance(action.get('answers'), dict) and action['answers'] and not str(action.get('answer') or '').strip():
+            cards = {c['call_id']: c for c in r['receipts'][role] if c.get('status') == 'ok'}
+            return self._accept_group_answers(r, action, cards, book)
         if not str(action.get('answer') or '').strip() or not isinstance(action.get('evidence'),list):
             return self.checkpoint(r) if r.get('closing') else self.replan(r,'缺答案或回执引用')
         cards = {c['call_id']:c for c in r['receipts'][role] if c.get('status')=='ok'}
@@ -3353,6 +3626,7 @@ class Runtime:
         r[role] = action
         r.update(turn=0, attempt=0, reason='')
         if role == 'solve':
+            self._release_group_members(r['qid'])
             r.pop('_solve_backup', None)
             r.pop('reopen_hint', None)
             r.pop('reopen_brief', None)
@@ -3554,8 +3828,12 @@ class Runtime:
                 r.pop(k, None)
             r['ledgers'] = {}
             if getattr(self, 'sessions', None) is not None:
-                self.sessions.reset_for_reopen(q, roles=('solve', 'verify'), fallback_expert='open_ended',
-                                               reason='reopen_full', budget_scale=self.reopen_budget_scale)
+                if prev_reason == 'pass1_deferred_hard':
+                    self.sessions.reset_for_reopen(q, roles=('solve', 'verify'), fallback_expert=None,
+                                                   reason='reopen_deferred_hard', budget_scale=1.0)
+                else:
+                    self.sessions.reset_for_reopen(q, roles=('solve', 'verify'), fallback_expert='open_ended',
+                                                   reason='reopen_full', budget_scale=self.reopen_budget_scale)
         policy.ledger(r)
         self.save(r, 'reopen')
 
@@ -3880,7 +4158,7 @@ class Runtime:
                 def _reopen_rank(rr):
                     st = rr['status']
                     rsn = str(rr.get('reason') or '')
-                    if st == 'blocked' and (rr.get('solve') or rsn in ('closing_timeout', 'budget_exhausted_checkpointed')):
+                    if st == 'blocked' and (rr.get('solve') or rsn in ('pass1_deferred_hard', 'closing_timeout', 'budget_exhausted_checkpointed')):
                         tier = 0
                     elif st == 'insufficient':
                         tier = 1
@@ -3966,8 +4244,11 @@ class Runtime:
                         if crec is not None:
                             return crec.block_id if crec.attempt == 0 else None
                         return gmap.get(cq)
+                    with self._group_lock:
+                        claimed_members = set(self._group_member_owner.keys())
                     candidates=[q for q in self.order
                                 if q not in self.active_questions
+                                and q not in claimed_members
                                 and (rr:=self.rows.get(q)) is not None and not self.done(rr)
                                 and not (solve_only_phase and rr['status'] == 'drafted')
                                 and not any(self.rows[d]['status']!='verified' for d in self.specs[q]['deps'])]

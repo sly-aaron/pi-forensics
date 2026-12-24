@@ -376,6 +376,7 @@ def prompt(spec: dict, role: str, catalog: list, tools: dict, observations: list
     if free_mode:
         parts.append(
             '【证据与答案格式】free 模式最终答案必须由 run_python/run_command 将 {"answer":最终值} 写入 result.json 并引用该成功 call_id（适配器/lc_path 仅为辅助，不可单独作证据）；answer 须与回执值一致。'
+            '若 control.group_specs 含同源题群，可写 1 个综合 run_python 将多题结果写入 result.json({"answers":{"Q1":"值1","Q2":"值2"}})，并以 {"answers":{"Q1":{"answer":"值1","confidence":0.95,"reason":"..."},...},"evidence":["call_id"]} 一次提交全部或已算出的部分题。'
             '单选仅填单个大写字母("A")，多选字母序逗号分隔("A,D")，严禁附带选项正文；填空严守“答案格式”；已确定唯一答案时 alternatives 必为空 []。\n'
         )
     else:
@@ -476,6 +477,19 @@ def _values(spec, r, items):
                 raise ValueError('执行回执缺少题目检材')
         result=items[0]['value'] if items else None
         answer_keys=('answer','value','result','final_answer')
+        qid_key = str(spec.get('qid') or '').strip()
+        if isinstance(result, dict) and isinstance(result.get('answers'), dict) and qid_key:
+            ans_map = result['answers']
+            if qid_key in ans_map:
+                result = ans_map[qid_key]
+            else:
+                q_up = qid_key.upper()
+                for ak, av in ans_map.items():
+                    if str(ak).strip().upper() == q_up:
+                        result = av
+                        break
+            if isinstance(result, dict) and any(k in result for k in answer_keys):
+                result = next(result[k] for k in answer_keys if k in result)
         if field is not None:
             if isinstance(result,dict):
                 if field in result:
