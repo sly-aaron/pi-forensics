@@ -109,9 +109,7 @@ class ContentTests(unittest.TestCase):
             'disk':{'kind':'image','path':str(img),'label':'合成盘'}}),encoding='utf8')
         bridge=pf_bridge.ContentBridge(self.runtime);self.addCleanup(bridge.close);files={r['source']:r for r in bridge.discovery()['files']}
         io=pf_content_io.ContentIO(self.runtime,bridge,self.runtime.root,'solve')
-        self.assertIn('folder',files)
-        if 'disk' not in files:
-            self.skipTest('lovelycarve-cli not installed locally')
+        self.assertIn('folder',files);self.assertIn('disk',files)
         self.assertEqual(files['disk'].get('access'),'lovelycarve')
         self.assertTrue(bridge.is_image(files['disk']['id']))
         csv=[k for k,r in bridge._sources.items() if r['source']=='folder' and r['path'].endswith('rows.csv')][0]
@@ -157,8 +155,6 @@ class ContentTests(unittest.TestCase):
         image=self.media/'embedded.E01';image.write_bytes(harness.ewf_image(bytes(b)))
         (self.task/'content-sources.json').write_text(json.dumps({'disk':{'kind':'image','path':str(image)}}),encoding='utf8')
         bridge=pf_bridge.ContentBridge(self.runtime);self.addCleanup(bridge.close);items={r['source']:r['id'] for r in bridge.discovery()['files']}
-        if 'disk' not in items:
-            self.skipTest('lovelycarve-cli not installed locally')
         disk=items['disk']
         io=pf_content_io.ContentIO(self.runtime,bridge,self.runtime.root,'solve')
         ls=io.call('lc_list',{'file':disk,'path':'/part:0'},self.base/'lsdb')
@@ -284,18 +280,15 @@ class FormatProbeBridgeTests(unittest.TestCase):
         img=self.media/'pic.bin';buf=_io.BytesIO();Image.new('RGB',(6,4),'red').save(buf,'PNG');img.write_bytes(buf.getvalue())
         bad=self.media/'trunc.zip';bad.write_bytes(b'PK'+bytes([3,4])+bytes(20))
         ids=self.make([],{'pic':{'kind':'file','path':str(img)},'bad':{'kind':'file','path':str(bad)}})
-        if not (getattr(self.runtime, 'adapters', None) and (self.runtime.adapters.get('exiftool') or {}).get('available')):
-            self.skipTest('exiftool not installed locally')
         ok=self.io.call('run_adapter',{'adapter':'exiftool','file':ids['pic']},self.base/'a1')
         self.assertEqual(ok['status'],'ok',ok)
         self.assertEqual(ok['adapter_id'],'exiftool')
         self.assertTrue(self.io.valid(ok));self.assertTrue(self.io.replay(ok))
-        self.assertNotIn(str(self.base),ok['summary'])
-        if (self.runtime.adapters.get('sevenzip') or {}).get('available'):
-            gap=self.io.call('run_adapter',{'adapter':'sevenzip','file':ids['bad']},self.base/'a2')
-            self.assertIn(gap['status'],('error','empty'))
-            self.assertTrue(self.io.valid(gap))
-            self.assertFalse(self.io.replay(gap))  # only ok/empty receipts replay
+        self.assertNotIn(str(self.base),json.dumps(ok))
+        gap=self.io.call('run_adapter',{'adapter':'sevenzip','file':ids['bad']},self.base/'a2')
+        self.assertIn(gap['status'],('error','empty'))
+        self.assertTrue(self.io.valid(gap))
+        self.assertFalse(self.io.replay(gap))  # only ok/empty receipts replay
         with self.assertRaises(ValueError):self.io.call('run_adapter',{'adapter':'lovelycarve','file':ids['pic']},self.base/'a3')
         with self.assertRaises(ValueError):self.io.call('run_adapter',{'adapter':'no-such','file':ids['pic']},self.base/'a4')
     def test_adapter_rejected_as_evidence_citation(self):
@@ -304,8 +297,6 @@ class FormatProbeBridgeTests(unittest.TestCase):
         import io as _io
         img=self.media/'pic2.dat';buf=_io.BytesIO();Image.new('RGB',(5,4),'red').save(buf,'PNG');img.write_bytes(buf.getvalue())
         ids=self.make([],{'pic':{'kind':'file','path':str(img)}})
-        if not (getattr(self.runtime, 'adapters', None) and (self.runtime.adapters.get('exiftool') or {}).get('available')):
-            self.skipTest('exiftool not installed locally')
         rec=self.io.call('run_adapter',{'adapter':'exiftool','file':ids['pic']},self.base/'a5')
         spec={'qid':'Q1','text':'图片宽高','question_type':'fill_blank','answer_type':'text',
               'operation':'extract','evidence_mode':'free','media_ids':['pic']}
@@ -320,8 +311,6 @@ class FormatProbeBridgeTests(unittest.TestCase):
         mounted_pic.parent.mkdir(parents=True,exist_ok=True)
         buf=_io.BytesIO();Image.new('RGB',(8,6),'blue').save(buf,'PNG');mounted_pic.write_bytes(buf.getvalue())
         ids=self.make([],{'disk':{'kind':'image','path':str(img_file)}})
-        if 'disk' not in ids:
-            self.skipTest('lovelycarve-cli not installed locally')
         mid=ids['disk']
         class _FakeMountedLC:
             image=str(img_file)
@@ -330,8 +319,6 @@ class FormatProbeBridgeTests(unittest.TestCase):
             def read(self,path,max_bytes=1024*1024):
                 raise AssertionError('should not copy via lc_read when Dokan mounted_path exists')
         self.bridge._lc_sources['disk']=_FakeMountedLC()
-        if not (getattr(self.runtime, 'adapters', None) and (self.runtime.adapters.get('exiftool') or {}).get('available')):
-            self.skipTest('exiftool not installed locally')
         rec=self.io.call('run_adapter',{'adapter':'exiftool','lc_file':{'file':mid,'path':'/part:0/sample.png'}},self.base/'a_mnt')
         self.assertEqual(rec['status'],'ok',rec)
         self.assertTrue(rec.get('original_input'))
@@ -342,8 +329,6 @@ class FormatProbeBridgeTests(unittest.TestCase):
     def test_lc_analyze_list_run_rows_and_replay(self):
         img_file=self.media/'disk_an.img';img_file.write_bytes(b'EWF-DUMMY-AN')
         ids=self.make([],{'disk':{'kind':'image','path':str(img_file)}})
-        if 'disk' not in ids:
-            self.skipTest('lovelycarve-cli not installed locally')
         mid=ids['disk']
         class _FakeAnalyzeLC:
             image=str(img_file)
@@ -366,6 +351,21 @@ class FormatProbeBridgeTests(unittest.TestCase):
         self.assertTrue(self.io.valid(r_rows));self.assertTrue(self.io.replay(r_rows))
         with self.assertRaises(ValueError):
             self.io.call('lc_analyze',{'file':mid,'action':'run'},self.base/'an_bad')
+        # Non-deterministic parallel grep ordering must not trigger false stale_evidence on replay,
+        # while tampering the underlying disk image MUST fail replay via sources_intact().
+        grep_calls=[0]
+        def _fake_grep(pattern, path='/', **kw):
+            grep_calls[0]+=1
+            hits=[{'path':'/part:1/a.log','line':1,'text':'hit1'},{'path':'/part:1/b.log','line':2,'text':'hit2'}]
+            if grep_calls[0] % 2 == 0:
+                hits.reverse()
+            return {'items':hits,'total':2}
+        self.bridge._lc_sources['disk'].grep=_fake_grep
+        r_grep=self.io.call('lc_analyze',{'file':mid,'action':'grep','path':'/part:1','pattern':'hit'},self.base/'an_grep')
+        self.assertEqual(r_grep['status'],'ok',r_grep)
+        self.assertTrue(self.io.replay(r_grep))
+        img_file.write_bytes(b'EWF-TAMPERED-IMAGE-BYTES')
+        self.assertFalse(self.io.replay(r_grep))
 
 
 class DerivedLedgerTests(unittest.TestCase):
@@ -462,7 +462,7 @@ class ContentScopeTests(unittest.TestCase):
     def test_lc_path_citation_accepted_when_media_ids_uses_source_name(self):
         # Real-run regression: lc_path/lc_list receipts carry a content ID in
         # media_id and the logical source name in content_source.  A question
-        # scoped by source name (IMG-LINUX-01) must still accept that citation.
+        # scoped by source name (WKH-02) must still accept that citation.
         import hashlib
         import pf_reason
         with tempfile.TemporaryDirectory() as d:
@@ -470,10 +470,10 @@ class ContentScopeTests(unittest.TestCase):
             raw.write_text(json.dumps({'items':[{'value':'2026.1'}],'rows':[{'value':'2026.1'}]}),encoding='utf8')
             sha=hashlib.sha256(raw.read_bytes()).hexdigest()
             rec={'call_id':'a'*32,'tool':'lc_path','args':{'file':'c'*24,'path':'/part:1/etc/os-release'},
-                 'media_id':'c'*24,'content_source':'IMG-LINUX-01','locator':'/part:1/etc/os-release',
+                 'media_id':'c'*24,'content_source':'WKH-02','locator':'/part:1/etc/os-release',
                  'source_sha256':'b'*64,'sha256':sha,'raw_ref':str(raw),'status':'ok',
                  'role':'solve','qid':'Q1','summary':'x'}
-            spec={'qid':'Q1','text':'版本','media_ids':['IMG-LINUX-01'],'evidence_mode':'free',
+            spec={'qid':'Q1','text':'版本','media_ids':['WKH-02'],'evidence_mode':'free',
                   'answer_type':'text','operation':'extract'}
             cand={'answer':'2026.1','confidence':.95,'evidence':[rec['call_id']],
                   'artifact':{},'alternatives':[],'reason':'x'}
@@ -494,7 +494,7 @@ class ContentScopeTests(unittest.TestCase):
             for i in range(12):
                 (src_dir/f'$I{i:06d}.txt').write_text(f'item-{i}', encoding='utf-8')
             (base/'content-sources.json').write_text(json.dumps({
-                'IMG-WIN-01':{'kind':'directory','path':str(src_dir)}
+                'Com-01':{'kind':'directory','path':str(src_dir)}
             }), encoding='utf-8')
             class _Rt:
                 root=base/'runtime'; task=base; media_root=media; cancelled=lambda _:False

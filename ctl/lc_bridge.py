@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -22,56 +23,37 @@ import time
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
-import shutil as _shutil
 
 
-def _find_lc_cli() -> Path | None:
-    """Resolve lovelycarve-cli across Windows, Linux, and macOS."""
-    cands: list[Path] = []
-    env_p = os.environ.get('PF_LOVELYCARVE_CLI')
-    if env_p:
-        cands.append(Path(env_p))
-    try:
-        tp = _ROOT / 'config' / 'tool_paths.json'
-        if tp.is_file():
-            cfg = (json.loads(tp.read_text(encoding='utf-8-sig')) or {}).get('paths') or {}
-            raw = cfg.get('lovelycarve_cli')
-            if raw:
-                w = _shutil.which(str(raw))
-                cands.append(Path(w) if w else Path(str(raw)))
-    except Exception:
-        pass
-    which_lc = _shutil.which('lovelycarve-cli')
-    if which_lc:
-        cands.append(Path(which_lc))
-    bin_name = 'lovelycarve-cli.exe' if os.name == 'nt' else 'lovelycarve-cli'
-    cands.append(_ROOT / 'tools' / bin_name)
-    if os.name != 'nt':
-        cands.extend([
-            Path.home() / '.local' / 'bin' / 'lovelycarve-cli',
-            Path('/Applications/LovelyCarve.app/Contents/MacOS/lovelycarve-cli'),
-            Path.home() / 'Applications' / 'LovelyCarve.app' / 'Contents' / 'MacOS' / 'lovelycarve-cli',
-            Path('/usr/local/bin/lovelycarve-cli'),
-            Path('/opt/homebrew/bin/lovelycarve-cli'),
-        ])
-    for p in cands:
+def _resolve_lc_exe() -> Path:
+    env_p = os.environ.get('LOVELYCARVE_CLI', '').strip()
+    if env_p and Path(env_p).is_file():
+        return Path(env_p)
+    for cfg_rel, section, keys in (
+        ('config/tool_paths.json', 'paths', ('lovelycarve_cli', 'lovelycarve')),
+        ('tools/toolbox.json', 'tools', ('lovelycarve_cli', 'lovelycarve')),
+    ):
         try:
-            if p.is_file() and (os.name == 'nt' or os.access(p, os.X_OK)):
-                return p
-        except OSError:
-            continue
-    return None
+            cfg = json.loads((_ROOT / cfg_rel).read_text(encoding='utf-8-sig'))
+            sec = cfg.get(section) if isinstance(cfg, dict) else None
+            if isinstance(sec, dict):
+                for k in keys:
+                    val = sec.get(k)
+                    raw = val.get('path') if isinstance(val, dict) else val
+                    if isinstance(raw, str) and raw.strip() and Path(raw).is_file():
+                        return Path(raw)
+        except (OSError, ValueError):
+            pass
+    bundled = _ROOT / 'tools' / 'lovelycarve-cli.exe'
+    if bundled.is_file():
+        return bundled
+    found = shutil.which('lovelycarve-cli') or shutil.which('lovelycarve-cli.exe')
+    if found:
+        return Path(found)
+    return bundled
 
 
-def _import_pylc():
-    try:
-        import lovelycarve as _pylc
-        return _pylc
-    except Exception:
-        return None
-
-
-_LC = _find_lc_cli() or (_ROOT / 'tools' / ('lovelycarve-cli.exe' if os.name == 'nt' else 'lovelycarve-cli'))
+_LC = _resolve_lc_exe()
 _SUBPROC_KW = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)} if os.name == 'nt' else {}
 MAX_READ_BYTES = 32 * 1024 * 1024
 MAX_EXTRACT_BYTES = 512 * 1024 * 1024
@@ -119,23 +101,10 @@ class LCBackend:
     def __init__(self, image_path, check=None, mount_root=None):
         self.image = str(Path(image_path).resolve())
         self.check = check or (lambda: False)
-        cli = _LC if (_LC and _LC.is_file() and (os.name == 'nt' or os.access(_LC, os.X_OK))) else _find_lc_cli()
-        self._pylc_mod = None
-        self._pylc_img = None
-        self._exe = None
-        self._v17 = False
-        if cli is not None:
-            self._exe = Path(cli)
-            self._v17 = _is_v17(self._exe)
-        else:
-            pylc = _import_pylc()
-            if pylc is None:
-                raise LCError('lovelycarve_cli_missing')
-            self._pylc_mod = pylc
-            try:
-                self._pylc_img = pylc.open(self.image)
-            except Exception as exc:
-                raise LCError(f'lovelycarve_pylib_open_failed:{type(exc).__name__}') from exc
+        if not _LC.exists():
+            raise LCError('lovelycarve_cli_missing')
+        self._exe = Path(_LC)
+        self._v17 = _is_v17(self._exe)
         self.mount_root = Path(mount_root) if mount_root else None
         self._volume = None
         self._roots_cache = None
@@ -163,15 +132,7 @@ class LCBackend:
             raise LCError('lc_invalid_json')
 
     @property
-    def _use_pylib(self) -> bool:
-        return self._pylc_img is not None
-
-    @property
     def cli_version(self) -> tuple[int, int, int]:
-        if self._use_pylib:
-            ver = getattr(self._pylc_mod, '__version__', '1.7.0')
-            m = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?', str(ver))
-            return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else (1, 7, 0)
         return _lc_version(self._exe)
 
     # ----- source version -------------------------------------------------
@@ -297,6 +258,7 @@ class LCBackend:
                 opened = True
             except LCError:
                 opened = False
+                # Rotate a corrupted leftover case directory so `case new` can succeed.
                 if cdir.exists():
                     try:
                         cdir = cdir.with_name(f'{cdir.name}-{os.getpid()}-{int(time.time())}')
@@ -397,12 +359,6 @@ class LCBackend:
                     self.release_mounts()
                 except Exception:
                     pass
-            if self._pylc_img is not None:
-                try:
-                    self._pylc_img.close()
-                except Exception:
-                    pass
-                self._pylc_img = None
             if self._session:
                 try:
                     if self._v17:
@@ -414,87 +370,20 @@ class LCBackend:
                 self._session = None
 
     # ----- roots / mounts -------------------------------------------------
-    def _pylib_open_path(self, p: str):
-        """Resolve a normalized LC path (/part:0/dir/file or /dir/file) against lovelycarve pylib."""
-        img = self._pylc_img
-        if img is None:
-            raise LCError('lovelycarve_pylib_closed')
-        norm = self._norm(p)
-        if norm == '/':
-            return None, ''
-        segs = [s for s in norm.split('/') if s]
-        vols = list(getattr(img, 'volumes', ()) or ())
-        vol_map = {str(getattr(v, 'id', '')): v for v in vols if getattr(v, 'id', None)}
-        vol = None
-        rel_segs = segs
-        if segs and segs[0] in vol_map:
-            vol = vol_map[segs[0]]
-            rel_segs = segs[1:]
-        elif segs:
-            # Match by volume name if unique
-            by_name = [v for v in vols if str(getattr(v, 'name', '')) == segs[0]]
-            if len(by_name) == 1:
-                vol = by_name[0]
-                rel_segs = segs[1:]
-        if vol is None:
-            try:
-                vid = self.volume.lstrip('/')
-                vol = vol_map.get(vid) or (vols[0] if vols else None)
-            except Exception:
-                vol = vols[0] if vols else None
-        if vol is None:
-            raise LCError('no_lc_volume')
-        try:
-            vol_obj = img.volume(vol.id)
-            node = vol_obj.root if hasattr(vol_obj, 'root') else vol_obj
-        except Exception:
-            node = getattr(img, 'root', None)
-        if node is None:
-            raise LCError('no_lc_volume')
-        if not rel_segs:
-            return node, '/' + str(vol.id)
-        rel = '/'.join(rel_segs)
-        return node / rel, '/' + str(vol.id) + '/' + rel
-
-    @staticmethod
-    def _pylib_iso(val):
-        if val is None:
-            return None
-        if hasattr(val, 'isoformat'):
-            return val.isoformat()
-        return str(val)
-
     def _roots(self):
-        if self._roots_cache is not None:
+        with self._lock:
+            if self._roots_cache is not None:
+                return self._roots_cache
+            if self._v17:
+                self._ensure_session()
+                out = self._run(['ls', self._to_lc_path('/'), '--limit', '500', '--json'])
+                data = json.loads(out)
+                self._roots_cache = self._normalize_items(data.get('items') or [])
+            else:
+                out = self._run(['files', 'list', '--path', '/', '--page-size', '500'])
+                data = json.loads(out)
+                self._roots_cache = data.get('items') or []
             return self._roots_cache
-        if self._use_pylib:
-            items = []
-            for vol in (getattr(self._pylc_img, 'volumes', ()) or ()):
-                vid = str(getattr(vol, 'id', '') or '')
-                if not vid:
-                    continue
-                items.append({
-                    'id': vid,
-                    'name': str(getattr(vol, 'name', None) or vid),
-                    'kind': 'dir',
-                    'size': int(getattr(vol, 'size', 0) or 0),
-                    'filesystem': getattr(vol, 'filesystem', None),
-                    'locked': bool(getattr(vol, 'locked', False)),
-                    'path': '/' + vid,
-                    'deleted': False,
-                })
-            self._roots_cache = items
-            return self._roots_cache
-        if self._v17:
-            self._ensure_session()
-            out = self._run(['ls', self._to_lc_path('/'), '--limit', '500', '--json'])
-            data = json.loads(out)
-            self._roots_cache = self._normalize_items(data.get('items') or [])
-        else:
-            out = self._run(['files', 'list', '--path', '/', '--page-size', '500'])
-            data = json.loads(out)
-            self._roots_cache = data.get('items') or []
-        return self._roots_cache
 
     def _root_ids(self):
         ids = []
@@ -518,8 +407,7 @@ class LCBackend:
             if self._mounts is not None:
                 return self._mounts
             self._mounts = {}
-            # LovelyCarve read-only filesystem mounting requires Windows + Dokan.
-            if self._use_pylib or os.name != 'nt' or self.mount_root is None:
+            if self.mount_root is None:
                 return self._mounts
             try:
                 self.mount_root.mkdir(parents=True, exist_ok=True)
@@ -585,10 +473,12 @@ class LCBackend:
 
     def mounted_roots_map(self):
         """Return currently mounted read-only root directories {root_id: path}."""
-        if not self._mounts:
+        with self._lock:
+            mounts_snap = dict(self._mounts) if self._mounts else {}
+        if not mounts_snap:
             return {}
         out = {}
-        for rid, mp in sorted(self._mounts.items()):
+        for rid, mp in sorted(mounts_snap.items()):
             try:
                 if mp.is_dir():
                     out[rid] = str(mp)
@@ -598,27 +488,26 @@ class LCBackend:
 
     def mount_info(self):
         """Read-only mount manifest/coverage for this source (never a host path)."""
-        if self._use_pylib:
-            return {'mode': 'pylib', 'mounted_roots': 0, 'roots': [],
-                    'coverage': 'readonly_pylib_direct'}
-        mount_kind = 'dokan' if os.name == 'nt' else 'fuse'
-        if self._mounts is None:
-            return {'mode': 'uninitialized', 'mounted_roots': 0, 'roots': [],
-                    'coverage': 'readonly_mount_lazy_with_cli_fallback'}
-        mounts = self._mounts
-        mode = mount_kind if mounts else 'cli'
+        with self._lock:
+            if self._mounts is None:
+                return {'mode': 'uninitialized', 'mounted_roots': 0, 'roots': [],
+                        'coverage': 'readonly_mount_lazy_with_cli_fallback'}
+            mounts = dict(self._mounts)
+            created = set(self._mount_created)
+            errors = dict(self._mount_errors)
+        mode = 'dokan' if mounts else 'cli'
         entries = []
-        for rid in sorted(self._mount_created | set(mounts) | set(self._mount_errors)):
+        for rid in sorted(created | set(mounts) | set(errors)):
             if rid in mounts:
                 try:
                     exists = mounts[rid].is_dir()
                 except OSError:
                     exists = False
-                entries.append({'root': rid, 'mode': mount_kind if exists else 'cli',
+                entries.append({'root': rid, 'mode': 'dokan' if exists else 'cli',
                                 'mounted': bool(exists), 'reason': 'ok' if exists else 'mount_point_missing'})
             else:
                 entries.append({'root': rid, 'mode': 'cli', 'mounted': False,
-                                'reason': self._mount_errors.get(rid, 'mount_failed')})
+                                'reason': errors.get(rid, 'mount_failed')})
         return {'mode': mode, 'mounted_roots': len(mounts), 'roots': entries,
                 'coverage': 'readonly_mount_with_cli_fallback'}
 
@@ -644,9 +533,8 @@ class LCBackend:
 
     def release_mounts(self):
         """Unmount only mounts created under this instance's private mount root."""
-        if self._use_pylib or self.mount_root is None:
+        if self.mount_root is None:
             return {}
-        mount_kind = 'dokan' if os.name == 'nt' else 'fuse'
         with self._lock:
             released = []
             try:
@@ -659,6 +547,9 @@ class LCBackend:
             for m in rows:
                 if not isinstance(m, dict) or not m.get('id') or not m.get('mountPoint'):
                     continue
+                # Do NOT call Path.resolve() here: on Windows, Dokan mount points are
+                # volume reparse points that resolve to \\?\Volume{...}\ instead of
+                # the mount directory path.
                 mp = os.path.normcase(os.path.abspath(str(m['mountPoint'])))
                 if mp == root or mp.startswith(root + os.sep):
                     try:
@@ -674,7 +565,7 @@ class LCBackend:
             self._list_cache.clear()
             self._read_cache.clear()
             self._read_cache_bytes = 0
-            return {'released': released, 'mode': mount_kind}
+            return {'released': released, 'mode': 'dokan'}
 
     @staticmethod
     def _safe_rel_join(base: Path, rel: str) -> Path | None:
@@ -816,63 +707,6 @@ class LCBackend:
     def _list_via_lc(self, p, limit):
         if p == '/':
             return list(self._roots())[:limit]
-        if self._use_pylib:
-            self.check()
-            self._check_version()
-            root_ids = self._root_ids()
-            if p in root_ids or p.startswith('/part:') or p.startswith('/分区') or p.startswith('/tar:'):
-                targets = [p]
-            else:
-                targets = []
-                try:
-                    targets.append(self.volume + p)
-                except LCError:
-                    pass
-                for rid in root_ids:
-                    cand = rid + p
-                    if cand not in targets:
-                        targets.append(cand)
-            last = None
-            for target in targets:
-                try:
-                    node, base_path = self._pylib_open_path(target)
-                    items = []
-                    for entry in node.iterdir():
-                        st = entry.stat()
-                        raw_kind = str(getattr(st, 'kind', '') or '').lower()
-                        if raw_kind in ('symlink', 'dir', 'file'):
-                            kind = raw_kind
-                        elif callable(getattr(entry, 'is_symlink', None)) and entry.is_symlink():
-                            kind = 'symlink'
-                        elif callable(getattr(entry, 'is_dir', None)) and entry.is_dir():
-                            kind = 'dir'
-                        else:
-                            kind = 'file'
-                        name = str(getattr(entry, 'name', '') or '')
-                        rel = base_path.rstrip('/') + '/' + name
-                        items.append({
-                            'id': str(getattr(entry, 'id', None) or rel),
-                            'name': name,
-                            'path': rel,
-                            'kind': kind,
-                            'size': int(getattr(st, 'size', 0) or 0),
-                            'inode': getattr(st, 'inode', None),
-                            'deleted': bool(getattr(st, 'deleted', False)),
-                            'linkTarget': getattr(st, 'link_target', None),
-                            'timestamps': {
-                                'modified': self._pylib_iso(getattr(st, 'modified', None)),
-                                'accessed': self._pylib_iso(getattr(st, 'accessed', None)),
-                                'created': self._pylib_iso(getattr(st, 'created', None) or getattr(st, 'birth', None)),
-                                'mftChanged': self._pylib_iso(getattr(st, 'changed', None)),
-                            },
-                        })
-                        if len(items) >= limit:
-                            break
-                    return items
-                except Exception as exc:
-                    last = LCError(f'lc_list_failed:{type(exc).__name__}')
-                    continue
-            raise last or LCError('lc_list_failed')
         root_ids = self._root_ids()
         if p in root_ids or p.startswith('/part:') or p.startswith('/分区') or p.startswith('/tar:'):
             targets = [p]
@@ -903,43 +737,16 @@ class LCBackend:
             return items[:limit]
         raise last or LCError('lc_list_failed')
 
-    def stat(self, path):
-        resolved = self.resolve(path)
-        if self._use_pylib:
-            self.check()
-            self._check_version()
-            try:
-                node, norm_path = self._pylib_open_path(resolved)
-                st = node.stat()
-                raw_kind = str(getattr(st, 'kind', '') or '').lower()
-                if raw_kind in ('symlink', 'dir', 'file'):
-                    kind = raw_kind
-                elif callable(getattr(node, 'is_symlink', None)) and node.is_symlink():
-                    kind = 'symlink'
-                elif callable(getattr(node, 'is_dir', None)) and node.is_dir():
-                    kind = 'dir'
-                else:
-                    kind = 'file'
-                return {
-                    'id': str(getattr(node, 'id', None) or norm_path),
-                    'name': str(getattr(node, 'name', '') or ''),
-                    'path': norm_path,
-                    'kind': kind,
-                    'size': int(getattr(st, 'size', 0) or 0),
-                    'inode': getattr(st, 'inode', None),
-                    'deleted': bool(getattr(st, 'deleted', False)),
-                    'timestamps': {
-                        'modified': self._pylib_iso(getattr(st, 'modified', None)),
-                        'accessed': self._pylib_iso(getattr(st, 'accessed', None)),
-                        'created': self._pylib_iso(getattr(st, 'created', None) or getattr(st, 'birth', None)),
-                        'mftChanged': self._pylib_iso(getattr(st, 'changed', None)),
-                    },
-                }
-            except Exception as exc:
-                raise LCError(f'lc_stat_failed:{type(exc).__name__}') from exc
+    def stat(self, path, content=False, timeout=20):
+        resolved = self.resolve(path) if path and path != '/' else '/'
         if self._v17:
-            out = self._run(['stat', self._to_lc_path(resolved), '--json'])
-            data = json.loads(out)
+            self._ensure_session()
+            cmd = ['stat', self._to_lc_path(resolved)]
+            if content:
+                cmd += ['--content']
+            cmd += ['--json']
+            out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+            data = self._parse_json(out)
             if isinstance(data, dict):
                 for k in ('path', 'parent'):
                     if isinstance(data.get(k), str):
@@ -975,6 +782,7 @@ class LCBackend:
 
     def _read_from_mount(self, mount, max_bytes):
         try:
+            # Never follow symlinks inside an untrusted forensic image onto the host OS.
             if os.path.islink(mount):
                 return None
             if mount.is_dir():
@@ -1001,25 +809,6 @@ class LCBackend:
                 cand = rid + p
                 if cand not in candidates:
                     candidates.append(cand)
-        if self._use_pylib:
-            self.check()
-            self._check_version()
-            empty_hit = False
-            for target in candidates:
-                try:
-                    node, _ = self._pylib_open_path(target)
-                    with node.open() as stream:
-                        out = stream.read(max_bytes + 1)
-                except Exception:
-                    continue
-                if len(out) > max_bytes:
-                    raise LCError('lc_read_too_large')
-                if out:
-                    return bytes(out)
-                empty_hit = True
-            if empty_hit:
-                return b''
-            raise LCError('lc_read_not_found')
         empty_hit = False
         for target in candidates:
             try:
@@ -1079,45 +868,6 @@ class LCBackend:
                         pass
             self._assert_not_cancelled()
             self._check_version()
-            if self._use_pylib:
-                root_ids = self._root_ids()
-                if (p.startswith('/part:') or p.startswith('/tar:') or p in root_ids
-                        or any(p.startswith(rid + '/') for rid in root_ids)):
-                    candidates = [p]
-                else:
-                    candidates = []
-                    try:
-                        candidates.append(self.volume + p)
-                    except LCError:
-                        pass
-                    for rid in root_ids:
-                        cand = rid + p
-                        if cand not in candidates:
-                            candidates.append(cand)
-                last_err = None
-                for target in candidates:
-                    try:
-                        node, _ = self._pylib_open_path(target)
-                        h = hashlib.sha256()
-                        total = 0
-                        with node.open() as src, open(tmp, 'wb') as dst:
-                            while True:
-                                chunk = src.read(1024 * 1024)
-                                if not chunk:
-                                    break
-                                total += len(chunk)
-                                if total > max_bytes:
-                                    raise LCError('lc_read_too_large')
-                                h.update(chunk)
-                                dst.write(chunk)
-                        os.replace(tmp, dest)
-                        return total, h.hexdigest()
-                    except LCError:
-                        raise
-                    except Exception as exc:
-                        last_err = LCError(f'lc_extract_failed:{type(exc).__name__}')
-                        continue
-                raise last_err or LCError('lc_read_not_found')
             self._ensure_session()
             root_ids = self._root_ids()
             if (p.startswith('/part:') or p.startswith('/tar:') or p in root_ids
@@ -1196,12 +946,12 @@ class LCBackend:
                     last_err = LCError(str(exc))
                     continue
                 finally:
-                    for stream in (proc.stdout, proc.stderr):
-                        try:
-                            if stream and not stream.closed:
-                                stream.close()
-                        except OSError:
-                            pass
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
                 if rc == 0:
                     os.replace(tmp, dest)
                     return total, h.hexdigest()
@@ -1216,21 +966,6 @@ class LCBackend:
 
     def hash(self, path):
         resolved = self.resolve(path)
-        if self._use_pylib:
-            self.check()
-            self._check_version()
-            try:
-                node, _ = self._pylib_open_path(resolved)
-                h = hashlib.sha256()
-                with node.open() as stream:
-                    while True:
-                        chunk = stream.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                return h.hexdigest()
-            except Exception as exc:
-                raise LCError(f'lc_hash_failed:{type(exc).__name__}') from exc
         if self._v17:
             out = self._run(['hash', self._to_lc_path(resolved), '--json'])
             d = json.loads(out)
@@ -1248,22 +983,24 @@ class LCBackend:
             raise LCError('lc_v17_required')
         resolved = self.resolve(path)
         out = self._run(['inspect', self._to_lc_path(resolved), '--as', str(fmt or 'auto'), '--json'],
-                        timeout=timeout)
-        return json.loads(out)
+                        timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
 
     def identify(self, path, timeout=20):
         if not self._v17:
             raise LCError('lc_v17_required')
         resolved = self.resolve(path)
-        out = self._run(['identify', self._to_lc_path(resolved), '--json'], timeout=timeout)
-        return json.loads(out)
+        out = self._run(['identify', self._to_lc_path(resolved), '--json'],
+                        timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
 
     def sqlite_tables(self, path, timeout=25):
         if not self._v17:
             raise LCError('lc_v17_required')
         resolved = self.resolve(path)
-        out = self._run(['sqlite', 'tables', self._to_lc_path(resolved), '--json'], timeout=timeout)
-        return json.loads(out)
+        out = self._run(['sqlite', 'tables', self._to_lc_path(resolved), '--json'],
+                        timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
 
     def sqlite_query(self, path, sql, limit=50, timeout=25):
         if not self._v17:
@@ -1271,8 +1008,321 @@ class LCBackend:
         lim = max(1, min(int(limit or 50), 200))
         resolved = self.resolve(path)
         out = self._run(['sqlite', 'query', self._to_lc_path(resolved), str(sql),
-                         '--limit', str(lim), '--json'], timeout=timeout)
+                         '--limit', str(lim), '--json'], timeout=timeout, allow_incomplete=True)
         return self._parse_json(out)
+
+    def sqlite_deleted(self, path, table=None, limit=100, timeout=25):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        lim = max(1, min(int(limit or 100), 200))
+        resolved = self.resolve(path)
+        cmd = ['sqlite', 'deleted', self._to_lc_path(resolved), '--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        data = self._parse_json(out)
+        if isinstance(data, dict):
+            for k in ('items', 'records', 'rows'):
+                if isinstance(data.get(k), list):
+                    rows = data[k]
+                    if table:
+                        rows = [r for r in rows if isinstance(r, dict) and str(r.get('table') or '').lower() == str(table).lower()]
+                    data[k] = rows[:lim]
+        return data
+
+    def volumes(self, timeout=20):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        out = self._run(['volumes', '--json'], timeout=timeout, allow_incomplete=True)
+        data = self._parse_json(out)
+        items = self._normalize_items(data.get('items') or []) if isinstance(data, dict) else []
+        return {'items': items}
+
+    def encryption(self, path='/', timeout=20):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path) if path and path != '/' else '/'
+        out = self._run(['encryption', self._to_lc_path(resolved), '--json'], timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def find(self, pattern, under=None, kind=None, deleted=None, min_size=None, max_size=None, limit=200, offset=0, timeout=25):
+        """Instant native volume-index search across entire image (zero 35k Dokan walk truncation)."""
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        lim = max(1, min(int(limit or 200), 1000))
+        off = max(0, int(offset or 0))
+        cmd = ['find', str(pattern), '--limit', str(lim), '--offset', str(off)]
+        if under and str(under).strip() not in ('', '/'):
+            resolved_under = self.resolve(str(under))
+            cmd += ['--under', self._to_lc_path(resolved_under)]
+        if kind in ('file', 'dir', 'symlink'):
+            cmd += ['--type', kind]
+        if deleted is True:
+            cmd += ['--deleted']
+        elif deleted is False:
+            cmd += ['--no-deleted']
+        if min_size:
+            cmd += ['--min-size', str(min_size)]
+        if max_size:
+            cmd += ['--max-size', str(max_size)]
+        cmd += ['--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        data = self._parse_json(out)
+        items = self._normalize_items(data.get('items') or []) if isinstance(data, dict) else []
+        return {
+            'total': int((data or {}).get('total') or len(items)),
+            'truncated': bool((data or {}).get('truncated')),
+            'unindexed': list((data or {}).get('unindexed') or []),
+            'items': items[:lim],
+        }
+
+    def grep(self, pattern, path=None, regex=False, hex_mode=False, ignore_case=True,
+             name=None, max_size=None, limit=100, timeout=45):
+        """Search file contents inside the read-only image via LovelyCarve native grep."""
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        lim = max(1, min(int(limit or 100), 200))
+        cmd = ['grep', str(pattern)]
+        if path and str(path).strip() not in ('', '/'):
+            resolved_p = self.resolve(str(path))
+            cmd += [self._to_lc_path(resolved_p)]
+        if regex:
+            cmd += ['-E']
+        if hex_mode:
+            cmd += ['-X']
+        if ignore_case and not hex_mode:
+            cmd += ['-i']
+        if name:
+            cmd += ['--name', str(name)]
+        if max_size:
+            cmd += ['--max-size', str(max_size)]
+        cmd += ['--limit', str(lim), '--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        data = self._parse_json(out)
+        if isinstance(data, dict) and isinstance(data.get('items'), list):
+            data['items'] = self._normalize_items(data['items'])[:lim]
+        return data
+
+    def index_ensure(self, timeout=25):
+        """Ensure .lcx volume indexes are built for all indexable volumes (0 Dokan walk!)."""
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        vols = (self.volumes(timeout=15) or {}).get('items') or []
+        built = []
+        for v in vols:
+            vid = str(v.get('id') or '')
+            idx_st = v.get('index')
+            if not vid or vid.startswith(('unsupported:', 'diskgap:')):
+                continue
+            if idx_st == 'ready':
+                continue
+            try:
+                self._run(['index', 'build', self._to_lc_path('/' + vid), '--json'], timeout=15, allow_incomplete=True)
+                built.append(vid)
+            except LCError:
+                continue
+        if built:
+            try:
+                self._run(['tasks', 'wait', '--json'], timeout=timeout, allow_incomplete=True)
+            except LCError:
+                pass
+        return {'built': built, 'volumes': [(v.get('id'), v.get('index')) for v in (self.volumes(timeout=10) or {}).get('items', [])]}
+
+    def tree(self, path='/', depth=2, name=None, limit=200, timeout=20):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        d = max(1, min(int(depth or 2), 16))
+        lim = max(1, min(int(limit or 200), 1000))
+        resolved = self.resolve(path) if path and path != '/' else '/'
+        cmd = ['tree', self._to_lc_path(resolved), '--depth', str(d), '--limit', str(lim)]
+        if name:
+            cmd += ['--name', str(name)]
+        cmd += ['--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def text(self, path, encoding=None, offset=0, max_bytes=65536, timeout=20):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path)
+        mb = max(64, min(int(max_bytes or 65536), 512 * 1024))
+        cmd = ['text', self._to_lc_path(resolved), '--offset', str(max(0, int(offset or 0))), '--max-bytes', str(mb)]
+        if encoding:
+            cmd += ['--encoding', str(encoding)]
+        cmd += ['--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def strings(self, path, encoding='ascii', min_length=4, limit=200, timeout=25):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path)
+        enc = encoding if encoding in ('ascii', 'utf-8', 'utf-16le', 'utf-16be') else 'ascii'
+        ml = max(2, min(int(min_length or 4), 256))
+        lim = max(1, min(int(limit or 200), 1000))
+        cmd = ['strings', self._to_lc_path(resolved), '--encoding', enc, '--min-length', str(ml), '--limit', str(lim), '--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def file_hash(self, path, algo='md5,sha1,sha256', timeout=25):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path)
+        cmd = ['hash', self._to_lc_path(resolved), '--algo', str(algo or 'md5,sha1,sha256'), '--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def streams(self, path, timeout=20):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path)
+        out = self._run(['streams', self._to_lc_path(resolved), '--json'], timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def vss_ls(self, path='/', timeout=20):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path) if path and path != '/' else '/'
+        out = self._run(['vss', 'ls', self._to_lc_path(resolved), '--json'], timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def ocr(self, path, timeout=30):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path)
+        try:
+            out = self._run(['ocr', self._to_lc_path(resolved), '--json'], timeout=timeout, allow_incomplete=True)
+        except LCError as exc:
+            msg = str(exc)
+            if any(k in msg for k in ('未启用', 'build-full', 'OCR', 'ocr')):
+                raise LCError(
+                    'lc_ocr_disabled: 当前 LovelyCarve 1.7 安装包未编译内置 OCR 模块；'
+                    '请立刻改用内置多模态工具 view_image(lc_file={"file":镜像ID,"path":"'
+                    + str(resolved) + '"}) 直接看图识字，勿重试 lc_analyze(ocr)。'
+                )
+            raise
+        return self._parse_json(out)
+
+    def qr(self, path, timeout=20):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        resolved = self.resolve(path)
+        out = self._run(['qr', self._to_lc_path(resolved), '--json'], timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def timeline_ls(self, text=None, from_ts=None, to_ts=None, deleted=False, limit=100, offset=0, timeout=25):
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        # Ensure timeline is built if status says empty
+        try:
+            st = self._parse_json(self._run(['timeline', 'status', '--json'], timeout=10, allow_incomplete=True))
+            if isinstance(st, dict) and not st.get('total') and not st.get('built'):
+                self._run(['timeline', 'build', '--json'], timeout=25, allow_incomplete=True)
+        except LCError:
+            pass
+        lim = max(1, min(int(limit or 100), 200))
+        cmd = ['timeline', 'ls', '--limit', str(lim), '--offset', str(max(0, int(offset or 0)))]
+        if text:
+            cmd += ['--text', str(text)]
+        if from_ts:
+            cmd += ['--from', str(from_ts)]
+        if to_ts:
+            cmd += ['--to', str(to_ts)]
+        if deleted:
+            cmd += ['--deleted']
+        cmd += ['--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def journal(self, path, limit=100, cursor=None, timeout=30):
+        """Read NTFS USN or ext4 jbd2 filesystem journal via LovelyCarve 1.7."""
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        lim = max(1, min(int(limit or 100), 200))
+        resolved = self.resolve(path)
+        cmd = ['journal', self._to_lc_path(resolved), '--limit', str(lim)]
+        if cursor:
+            cmd += ['--cursor', str(cursor)]
+        cmd += ['--json']
+        out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+        return self._parse_json(out)
+
+    def unlock(self, path, scheme=None, password=None, recovery_password=None, timeout=45):
+        """Unlock BitLocker/LUKS/VeraCrypt/FileVault/APFS/encrypted iOS backup in the read-only LC case."""
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        with self._lock:
+            self._ensure_session()
+            if not self._session:
+                raise LCError('lc_case_required')
+            target = self._to_lc_path(path if path and path != '/' else '/')
+            cmd = ['unlock', target]
+            if scheme:
+                cmd += ['--scheme', str(scheme)]
+            tmp_pw = None
+            try:
+                if password is not None and str(password) != '':
+                    fd, tmp_pw = tempfile.mkstemp(prefix='lc_pw_', suffix='.txt')
+                    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                        fh.write(str(password))
+                    cmd += [f'--password=@{tmp_pw}']
+                elif recovery_password is not None and str(recovery_password) != '':
+                    fd, tmp_pw = tempfile.mkstemp(prefix='lc_rp_', suffix='.txt')
+                    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                        fh.write(str(recovery_password))
+                    cmd += [f'--recovery-password=@{tmp_pw}']
+                cmd += ['--json']
+                out = self._run(cmd, timeout=timeout, allow_incomplete=True)
+                self._invalidate()
+                self._roots_cache = None
+                self._volume = None
+                if self._mounts is not None and not self._mounts:
+                    self._mounts = None
+                return self._parse_json(out)
+            finally:
+                if tmp_pw:
+                    try:
+                        os.unlink(tmp_pw)
+                    except OSError:
+                        pass
+
+    def results_ls(self, timeout=20):
+        """List all already-published analyzer record types and counts (read-only)."""
+        if not self._v17:
+            raise LCError('lc_v17_required')
+        self._ensure_session()
+        if not self._session:
+            raise LCError('lc_case_required')
+        out = self._run(['results', 'ls', '--json'], timeout=timeout, allow_incomplete=True)
+        data = self._parse_json(out)
+        items = []
+        for it in (data.get('items') or []):
+            if not isinstance(it, dict):
+                continue
+            t = it.get('target') if isinstance(it.get('target'), dict) else {}
+            items.append({
+                'analyzer': it.get('analyzer'),
+                'recordType': it.get('recordType'),
+                'label': it.get('label'),
+                'count': int(it.get('count') or 0),
+                'deleted': it.get('deleted'),
+                'target': t.get('id') or '',
+                'targetLabel': t.get('label') or '',
+            })
+        return {'items': items}
 
     # ----- v1.7.0 plugin analyzer helpers (read-only, bounded) ------------
     def analyze_ls(self, timeout=30):

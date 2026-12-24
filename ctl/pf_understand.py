@@ -45,7 +45,7 @@ TYPES = [('time',r'时间|日期|何时|哪天|几点'),('count',r'数量|多少
 GUIDES = {'misc':'先用 probe_format/misc_info 按魔数确认真实格式与元数据；遇到未适配格式读取 control.format_unadapted 并 request_capability 或 run_python，不重复扫描。',
           'timeline':'【时区硬规则】先看题干是否指明时区(如UTC+0/UTC+8/香港时间/本地时间)；未指明则先查检材系统时区(TimeZoneInformation、/etc/timezone、LocalTimeZone)，严禁盲转UTC+8或直接提交未换算的UTC原值；脚本内同时打印UTC与换算后时间并核对跨天日期。日志/EVTX 可用 hayabusa/chainsaw。',
           'records':'先定记录范围、实体、字段和去重键。导出副本不能互证；SQLite 按 magics 识别，无需相信扩展名。',
-          'files':'优先目录定位，确认完整路径和所属卷，再读取最小记录；镜像内文件用 lc_list/lc_path/probe_format。',
+          'files':'优先定位完整路径和所属卷；镜像内查探遵循 control.image_rule（默认 lc_analyze），再读取最小记录。',
           'general':'先定位来源/探测格式；证据不足则使用分类 gap 弃答。'}
 ROUTE_HINTS = {'misc':['file_stego'],'timeline':['timeline_log'],'records':['server_db'],
                'files':['file_stego'],'general':['open_ended']}

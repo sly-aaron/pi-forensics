@@ -12,15 +12,14 @@ description: 隐写与容器链。适用于图片/音频/文档/压缩包/无扩
 
 ## 主路径
 
-0. **加密链 / 看图 / 坏图 Fast-Path（必走）**：
-   - 先查 `scratch/shared_facts.json`、`scratch/passwords.txt` 与 `scratch/unpacked/` 复用同板块口令/解压产物；发现口令或生日线索用 `keychain_unlock.py dict-add --file scratch/passwords.txt --items ...` 沉淀。
-   - **看图与坏 PNG**：清晰截图/身份证/修复图**首选内置 `view_image(file/lc_file/scratch_path, question)`**（直连多模态视觉，自动回退 RapidOCR）。`PIL` 报错/CRC 错/IDAT 截断时，从 `tools_index.json["local_tools"]["png_repair"]` 调 `png_repair.py --input <坏图> --out-dir scratch/png_fix` 修复后再 `view_image`。
-   - **加密容器破链**（工具路径见 `tools_index.json["local_tools"]`，调 hashcat 须 `cwd=hashcat目录`）：
-     - **VeraCrypt**：优先 `keychain_unlock.py vc-info --container <卷> --password-file <文件>`（免管理员、防引号转义、支持 `--hidden`），再 `vc-extract` 导明文 RAW（改密后可用旧头 `--master-key-hex` 直解）；
-     - **Office**：`keychain_unlock.py office-hash --input <文档>` 剥文件名前缀并识 `-m 9400/9500/9600/9700`，解密用 `msoffcrypto`；
-     - **AES ZIP（compression=99）**：必用 `pyzipper.AESZipFile`；解开立刻存 `scratch/unpacked/` 并写 `scratch/shared_facts.json`。
-1. **真实类型与拆包**：`file`+魔数（不信扩展名）、尾附加、`binwalk -e`（深度≤3）。
-2. **载体隐写**：图片先 `image_carrier.py`+`zsteg`；垃圾邮件风格长英文警惕 **SpamMimic**；音频查频谱；文档解压看 rels/media。
+0. **加密链 / 看图 / 坏图 Fast-Path**：
+   - 先复用 `scratch/shared_facts.json`、`scratch/passwords.txt` 与 `scratch/unpacked/`；新线索用 `keychain_unlock.py dict-add` 沉淀。
+   - **看图与坏 PNG**：截图/身份证/修复图**首选内置 `view_image(file/lc_file/scratch_path, question)`**（直连多模态，自动回退 RapidOCR）；`PIL` 报错/CRC 错时先跑 `png_repair.py --input <坏图> --out-dir scratch/png_fix` 再 `view_image`。
+   - **加密容器破链与“实测验真”**（路径见 `tools_index.json["local_tools"]`，调 hashcat 须 `cwd=hashcat目录`）：
+     - **线索优先**：查日历/生日、备忘录、压缩包注释、IndexedDB（`*.log/*.ldb` 注意 **UTF-16LE** 检索）与异常邮件（警惕 SpamMimic/SMO2）；多候选口令**严禁见第一个就交，必实测解开目标容器**才算真口令；缺线索时用 `keychain_unlock.py gen-dates --out scratch/dates.txt` 配 hashcat 速测 8 位日期+短数字。
+     - **VeraCrypt**：`keychain_unlock.py vc-info`/`vc-extract`（支持 `--hidden` 与改密旧头 `--master-key-hex`）；**Office**：`office-hash`+`msoffcrypto`；**AES ZIP**：必用 `pyzipper.AESZipFile`；解开立刻存 `scratch/unpacked/` 并写 `scratch/shared_facts.json`。
+1. **真实类型与拆包**：`file`+魔数、尾附加、`binwalk -e`（深度≤3）。
+2. **载体隐写**：图片 `image_carrier.py`+`zsteg`；垃圾邮件风格英文查 SpamMimic；音频查频谱；文档解压看 rels/media。
 3. **载荷判定**：文本先判编码（UTF-8/GBK/Base64/Base32/Hex），再判语言。
 
 ## 分支

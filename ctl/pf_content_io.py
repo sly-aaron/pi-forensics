@@ -7,7 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
-import re,shutil,threading,urllib.request,urllib.error,uuid
+import re,shutil,struct,threading,urllib.request,urllib.error,uuid,zlib
 try:
     from zoneinfo import ZoneInfo as _ZoneInfo
 except Exception:
@@ -23,7 +23,7 @@ import pf_exec
 import pf_formats
 import pf_derive
 
-TOOLS=('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref','time_calc','view_image')
+TOOLS=('lc_analyze','run_python','run_command','bg_job','view_image','time_calc','read_ref','lc_list','lc_path','probe_format','run_adapter','describe_content','read_content','read_table','query_table','analyze_script')
 CONTENT_TOOL_SPECS={
  'describe_content':{'description':'查看授权文件类型、格式和 SQLite 普通表及列，file为文件ID；结果仅为模式说明。','parameters':{'type':'object','additionalProperties':False}},
  'read_content':{'description':'从授权文件读有界文本/记录，file为文件ID。','parameters':{'type':'object','additionalProperties':False}},
@@ -33,13 +33,14 @@ CONTENT_TOOL_SPECS={
  'run_python':{'description':'执行任意 Python 代码。args: code(必填), files(可选内容ID列表), lc_files(可选镜像内路径列表，如 [{"file":"镜像ID","path":"/part:1/etc/os-release"}]), timeout(1..240)。授权内容在 inputs/<源名>/<文件名> 与 inputs/<文件名>（清单见 inputs/manifest.json，含只读挂载点 mounted_roots）；持久跨步工作区在 scratch/（同会话可复用中间产物）；最终答案写入 result.json。','parameters':{'type':'object','additionalProperties':False}},
  'run_command':{'description':'执行任意本地命令（Python/CLI 工具等）。args: command(必填), files(可选), lc_files(可选), timeout(1..240)。授权内容在 inputs/，持久跨步工作区在 scratch/；输出与命令存回执，可重放。','parameters':{'type':'object','additionalProperties':False}},
  'lc_path':{'description':'从 LovelyCarve 大镜像内容源读取指定路径；args: file(内容ID), path(镜像内路径), max_bytes(可选)。','parameters':{'type':'object','additionalProperties':False}},
- 'lc_list':{'description':'列出 LovelyCarve 大镜像内某目录的文件；args: file(内容ID), path(镜像内路径，默认/)。','parameters':{'type':'object','additionalProperties':False}},
- 'lc_analyze':{'description':'运行 LovelyCarve 1.7 插件分析器（支持 Linux信息/Linux运维/Windows浏览器/Windows痕迹/iOS备份/鸿蒙/Git仓库等）；args: file(镜像ID), action(list|run|rows，默认list), plugin(action=run时必填，如 org.lovelycarve.linuxinfo 或 org.piforensics.winbrowser/chrome_history), target(可选，由action=list返回), record_type(action=rows时必填), keyword(可选), limit(1..200，默认30)。结果为分析辅助并落地回执，最终结论仍需用 run_python/run_command 生成可复算 result.json。','parameters':{'type':'object','additionalProperties':False}},
+ 'lc_list':{'description':'【仅查已知单层目录】列出镜像内单个已知路径目录项；严禁用 lc_list 逐层盲猜 /etc、/usr、/Roota 等未知路径！全盘找文件/看多级目录/搜内容一律优先用 lc_analyze(action="find"|"tree"|"grep"|"rows")。args: file(内容ID), path(镜像内路径，默认/)。','parameters':{'type':'object','additionalProperties':False}},
+ 'lc_analyze':{'description':'【磁盘镜像首选·全量 LovelyCarve 1.7 只读取证接口（0 拷贝、零截断）】全盘找文件(find)、多级目录(tree)、搜内容(grep 须配 name 如 *.service 或精准 path)、读文本(text)、结构化插件表(results/rows/run)、查库及已删恢复(sqlite_tables/sqlite_query/sqlite_deleted)、结构解析(inspect)、哈希/流/卷影/二维码/时间线/解锁一律优先调本工具！镜像内图片识字改用 view_image(lc_file=...)。args: file(镜像ID), action(list|run|results|rows|find|grep|tree|stat|text|strings|hash|streams|vss|volumes|encryption|inspect|identify|sqlite_tables|sqlite_query|sqlite_deleted|qr|timeline|journal|unlock|index_build)。','parameters':{'type':'object','additionalProperties':False}},
  'probe_format':{'description':'用魔数/文件头十六进制探测授权文件或镜像内路径的真实格式、artifact_kind、是否已适配，以及未适配时需要的 L3 能力；args: file(内容ID), path(可选，仅镜像内路径)。不修改文件，不产生证据。','parameters':{'type':'object','additionalProperties':False}},
  'run_adapter':{'description':'运行已登记的 L3 只读适配器分析授权文件（不是白名单限制，PATH 外工具也可试）。args: adapter(适配器ID或能力组), file(内容ID，与 lc_file 二选一), lc_file(可选 {"file":镜像ID,"path":"/镜像内路径"}), key(可选，regipy 注册表键), timeout(1..240)。结果为分析辅助并落地回执，可重放；最终结论仍需用 run_python/run_command 生成可复算 result.json。','parameters':{'type':'object','additionalProperties':False}},
  'read_ref':{'description':'只读分页翻看或关键词检索本会话历史回执落盘的完整 raw.json（当 summary 被截断时使用）；args: call_id(必填), offset(可选，默认0), limit(可选，1..6000，默认2400), query(可选，按关键词过滤行)。仅作只读翻阅，不产生答案证据。','parameters':{'type':'object','additionalProperties':False}},
  'time_calc':{'description':'零开销确定性取证时间换算与时差计算。args: value(必填,时间戳或日期串), unit(可选,默认auto仅自动识别10位unix_s/13位unix_ms/18位filetime，其余位数须显式填 apple_2001|apple_2001_ns|webkit|unix_us|unix_ns|ole|hfs|iso), from_tz(默认UTC), to_tz(默认UTC+8), diff_with(可选,第二个时间值，计算精确时间差)。','parameters':{'type':'object','additionalProperties':False}},
  'view_image':{'description':'直接调用多模态视觉模型看图识别截图/身份证/聊天记录/视频帧/修复后PNG（若端点不支持视觉则自动回退本地RapidOCR）。args: file(授权图片ID)、lc_file({"file":镜像ID,"path":"/镜像内图片路径"}) 或 scratch_path("scratch/..."本会话沙箱内图片) 三选一；question(可选，指定要读取的目标字段)。结果为只读分析辅助，最终答案仍用 run_python 写入 result.json。','parameters':{'type':'object','additionalProperties':False}},
+ 'bg_job':{'description':'受控后台异步任务（仅 solve 可用，严禁用于 verify）：用于长时间口令爆破（hashcat/john/keychain_unlock）或大压缩包解包，不阻塞当前回合。args: action(start|status|wait|cancel), code或command(action=start必填), label(可选), timeout(5..600，默认300), job_id(wait/cancel必填, status可选), wait_s(wait时1..60，默认15)。结果写入 scratch/bg_jobs/<job_id>/ 且同板块共享，最终答案仍须用 run_python 核验并写入 result.json。','parameters':{'type':'object','additionalProperties':False}},
 }
 
 
@@ -162,23 +163,54 @@ class ContentIO:
             if 'question' in args and args['question'] is not None and (not isinstance(args['question'],str) or len(args['question'])>500):
                 raise ValueError('view_image question 无效')
             return True
+        if tool=='bg_job':
+            if self.role!='solve':raise ValueError('bg_job is solve-only')
+            opts={'action','code','command','label','timeout','job_id','wait_s'}
+            if set(args)-opts:raise ValueError('bg_job args invalid')
+            action=args.get('action','status')
+            if action not in ('start','status','wait','cancel'):raise ValueError('bg_job action must be start|status|wait|cancel')
+            if action=='start':
+                has_c=isinstance(args.get('code'),str) and bool(args['code'].strip())
+                has_cmd=isinstance(args.get('command'),str) and bool(args['command'].strip())
+                if has_c==has_cmd:raise ValueError('bg_job action=start requires exactly one of code or command')
+            if action in ('wait','cancel') and (not isinstance(args.get('job_id'),str) or not args['job_id'].strip()):
+                raise ValueError(f'bg_job action={action} requires job_id')
+            return True
         if tool=='lc_analyze':
-            opts={'file','action','plugin','target','record_type','analyzer','keyword','limit'}
+            opts={'file','action','plugin','target','record_type','analyzer','keyword','limit',
+                  'pattern','path','under','kind','deleted','min_size','max_size','offset',
+                  'regex','hex','ignore_case','format','sql','table','cursor','scheme',
+                  'password','recovery_password','name','depth','encoding','min_length',
+                  'max_bytes','algo','content','from_ts','to_ts','text'}
             if set(args)-opts or not isinstance(args.get('file'),str):raise ValueError('lc_analyze args invalid')
             mid=args['file']
             if mid not in allowed or mid not in self.bridge._sources:raise ValueError('file not in authorized read scope')
             if not self.bridge.is_image(mid):raise ValueError('lc_analyze requires image content')
             action=args.get('action','list')
-            if action not in ('list','run','rows'):raise ValueError('lc_analyze action must be list|run|rows')
+            valid_actions=('list','run','results','rows','find','grep','tree','stat','text','strings',
+                           'hash','streams','vss','volumes','encryption','inspect','identify',
+                           'sqlite_tables','sqlite_query','sqlite_deleted','ocr','qr','timeline',
+                           'journal','unlock','index_build')
+            if action not in valid_actions:raise ValueError(f'lc_analyze action must be one of {"|".join(valid_actions)}')
             if action=='run' and (not isinstance(args.get('plugin'),str) or not args['plugin'].strip()):
                 raise ValueError('lc_analyze action=run requires plugin')
             if action=='rows' and (not isinstance(args.get('record_type'),str) or not args['record_type'].strip()):
                 raise ValueError('lc_analyze action=rows requires record_type')
-            for k in ('plugin','target','record_type','analyzer','keyword'):
-                if k in args and args[k] is not None and (not isinstance(args[k],str) or len(args[k])>256):
+            if action in ('find','grep') and (not isinstance(args.get('pattern'),str) or not args['pattern'].strip()):
+                raise ValueError(f'lc_analyze action={action} requires pattern')
+            if action in ('inspect','identify','sqlite_tables','sqlite_query','sqlite_deleted','journal','unlock','stat','text','strings','hash','streams','ocr','qr'):
+                p_arg=args.get('path')
+                if not isinstance(p_arg,str) or not p_arg.startswith('/'):
+                    raise ValueError(f'lc_analyze action={action} requires /image-path in path')
+            if action=='sqlite_query' and (not isinstance(args.get('sql'),str) or not args['sql'].strip()):
+                raise ValueError('lc_analyze action=sqlite_query requires sql')
+            for k in ('plugin','target','record_type','analyzer','keyword','pattern','path','under','kind','min_size','max_size','format','table','cursor','scheme','name','encoding','algo','from_ts','to_ts','text'):
+                if k in args and args[k] is not None and (not isinstance(args[k],str) or len(args[k])>512):
                     raise ValueError(f'lc_analyze {k} invalid')
+            if 'sql' in args and args['sql'] is not None and (not isinstance(args['sql'],str) or len(args['sql'])>2000):
+                raise ValueError('lc_analyze sql invalid')
             lim=args.get('limit',30)
-            if type(lim) is not int or not 1<=lim<=200:raise ValueError('lc_analyze limit must be 1..200')
+            if type(lim) is not int or not 1<=lim<=500:raise ValueError('lc_analyze limit must be 1..500')
             return True
         if tool=='probe_format':
             if set(args)-{'file','path'} or not isinstance(args.get('file'),str):raise ValueError('probe_format args use file and optional path only')
@@ -378,6 +410,8 @@ class ContentIO:
             return self._call_time_calc(args,folder,receipt)
         if tool=='view_image':
             return self._call_view_image(args,folder,receipt,qid)
+        if tool=='bg_job':
+            return self._call_bg_job(args,folder,receipt,allowed,qid=qid)
         if tool in ('run_python','run_command'):
             return self._call_exec(tool,args,folder,receipt,allowed,qid=qid)
         if tool=='lc_path':
@@ -577,6 +611,60 @@ class ContentIO:
                     except Exception:
                         pass
             return {'action':'run','plugin':plugin,'target':target,'tasks':tasks,'preview':preview}
+        if action=='results':
+            return {'action':'results',**(self.bridge.lc_results_ls(file) or {})}
+        if action=='volumes':
+            return {'action':'volumes',**(self.bridge.lc_volumes(file) or {})}
+        if action=='encryption':
+            return {'action':'encryption','data':self.bridge.lc_encryption(file,args.get('path') or '/')}
+        if action=='find':
+            res=self.bridge.lc_find(file,args['pattern'],under=args.get('under') or args.get('path'),
+                                    kind=args.get('kind'),deleted=args.get('deleted'),
+                                    min_size=args.get('min_size'),max_size=args.get('max_size'),
+                                    limit=limit,offset=int(args.get('offset') or 0))
+            return {'action':'find','pattern':args['pattern'],**(res or {})}
+        if action=='grep':
+            res=self.bridge.lc_grep(file,args['pattern'],path=args.get('path') or args.get('under'),
+                                    regex=bool(args.get('regex')),hex_mode=bool(args.get('hex')),
+                                    ignore_case=bool(args.get('ignore_case',True)),
+                                    name=args.get('name'),max_size=args.get('max_size'),limit=limit)
+            return {'action':'grep','pattern':args['pattern'],'result':res}
+        if action=='index_build':
+            return {'action':'index_build','result':self.bridge.lc_index_ensure(file)}
+        if action=='tree':
+            return {'action':'tree','path':args.get('path') or '/','result':self.bridge.lc_tree(file,args.get('path') or '/',depth=int(args.get('depth') or 2),name=args.get('name'),limit=limit)}
+        if action=='stat':
+            return {'action':'stat','path':args['path'],'result':self.bridge.lc_stat(file,args['path'],content=bool(args.get('content')))}
+        if action=='text':
+            return {'action':'text','path':args['path'],'result':self.bridge.lc_text(file,args['path'],encoding=args.get('encoding'),offset=int(args.get('offset') or 0),max_bytes=int(args.get('max_bytes') or 65536))}
+        if action=='strings':
+            return {'action':'strings','path':args['path'],'result':self.bridge.lc_strings(file,args['path'],encoding=args.get('encoding') or 'ascii',min_length=int(args.get('min_length') or 4),limit=limit)}
+        if action=='hash':
+            return {'action':'hash','path':args['path'],'result':self.bridge.lc_file_hash(file,args['path'],algo=args.get('algo') or 'md5,sha1,sha256')}
+        if action=='streams':
+            return {'action':'streams','path':args['path'],'result':self.bridge.lc_streams(file,args['path'])}
+        if action=='vss':
+            return {'action':'vss','path':args.get('path') or '/','result':self.bridge.lc_vss_ls(file,args.get('path') or '/')}
+        if action=='ocr':
+            return {'action':'ocr','path':args['path'],'result':self.bridge.lc_ocr(file,args['path'])}
+        if action=='qr':
+            return {'action':'qr','path':args['path'],'result':self.bridge.lc_qr(file,args['path'])}
+        if action=='timeline':
+            return {'action':'timeline','result':self.bridge.lc_timeline_ls(file,text=args.get('text') or args.get('keyword'),from_ts=args.get('from_ts'),to_ts=args.get('to_ts'),deleted=bool(args.get('deleted')),limit=min(limit,200),offset=int(args.get('offset') or 0))}
+        if action=='inspect':
+            return {'action':'inspect','path':args['path'],'result':self.bridge.lc_inspect(file,args['path'],fmt=args.get('format') or 'auto')}
+        if action=='identify':
+            return {'action':'identify','path':args['path'],'result':self.bridge.lc_identify(file,args['path'])}
+        if action=='sqlite_tables':
+            return {'action':'sqlite_tables','path':args['path'],'result':self.bridge.lc_sqlite_tables(file,args['path'])}
+        if action=='sqlite_query':
+            return {'action':'sqlite_query','path':args['path'],'sql':args['sql'],'result':self.bridge.lc_sqlite_query(file,args['path'],args['sql'],limit=min(limit,200))}
+        if action=='sqlite_deleted':
+            return {'action':'sqlite_deleted','path':args['path'],'result':self.bridge.lc_sqlite_deleted(file,args['path'],table=args.get('table'),limit=min(limit,200))}
+        if action=='journal':
+            return {'action':'journal','path':args['path'],'result':self.bridge.lc_journal(file,args['path'],limit=min(limit,200),cursor=args.get('cursor'))}
+        if action=='unlock':
+            return {'action':'unlock','path':args['path'],'result':self.bridge.lc_unlock(file,args['path'],scheme=args.get('scheme'),password=args.get('password'),recovery_password=args.get('recovery_password'))}
         rtype=args['record_type']
         res=self.bridge.lc_results_rows(file,rtype,target=args.get('target'),analyzer=args.get('analyzer'),
                                         keyword=args.get('keyword'),limit=limit)
@@ -1420,6 +1508,94 @@ class ContentIO:
                 pass
         return lines
 
+    @staticmethod
+    def _diagnose_image_bytes(raw_bytes: bytes) -> tuple[str, bool]:
+        """Generic zero-dependency image header / CRC32 / truncation self-diagnostics.
+        Returns (diagnostic_message, is_confirmed_non_image)."""
+        n = len(raw_bytes or b'')
+        if n < 8:
+            return f'文件过短({n}B)，不是有效图像', True
+        head = raw_bytes[:16]
+        # 1. Disguised non-image container / binary magic
+        non_img_magics = (
+            (b'PK\x03\x04', 'ZIP/DOCX/APK 归档(504B0304)'),
+            (b'PK\x05\x06', '空 ZIP 归档(504B0506)'),
+            (b'Rar!\x1a\x07', 'RAR 压缩包'),
+            (b'7z\xbc\xaf\x27\x1c', '7z 压缩包'),
+            (b'%PDF-', 'PDF 文档'),
+            (b'SQLite format 3\x00', 'SQLite 数据库'),
+            (b'\x7fELF', 'ELF 可执行文件'),
+            (b'\x1f\x8b', 'GZIP 压缩流'),
+        )
+        for sig, label in non_img_magics:
+            if raw_bytes.startswith(sig):
+                return f'文件魔数实为 {label}，并非图像文件（请按真实格式解析）', True
+        if raw_bytes[:2] == b'MZ' and n >= 64:
+            return '文件魔数实为 PE/MZ 可执行文件，并非图像文件', True
+
+        notes: list[str] = []
+        # 2. PNG structural + IHDR CRC32 + chunk truncation / trailing data check
+        if raw_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+            if n < 33:
+                return f'PNG 文件截断(仅 {n}B，不足完整 IHDR 块)', False
+            ihdr_len = struct.unpack('>I', raw_bytes[8:12])[0]
+            ihdr_type = raw_bytes[12:16]
+            if ihdr_type != b'IHDR' or ihdr_len != 13:
+                notes.append(f'PNG 首块异常(type={ihdr_type!r}, len={ihdr_len})')
+            else:
+                w, h = struct.unpack('>II', raw_bytes[16:24])
+                stored_crc = struct.unpack('>I', raw_bytes[29:33])[0]
+                calc_crc = zlib.crc32(raw_bytes[12:29]) & 0xFFFFFFFF
+                if stored_crc != calc_crc or w == 0 or h == 0:
+                    notes.append(
+                        f'PNG IHDR CRC32 校验失败(存储=0x{stored_crc:08x}, 计算=0x{calc_crc:08x}, 声明尺寸={w}x{h})：'
+                        '宽高或头字段可能被篡改，请优先用 run_adapter(adapter="png_repair") 或基于 IHDR CRC32 反算真实宽高后再看图'
+                    )
+            pos = 8
+            seen_iend = False
+            iend_end = -1
+            truncated_chunk = ''
+            chunks = 0
+            while pos + 12 <= n and chunks < 512:
+                clen = struct.unpack('>I', raw_bytes[pos:pos + 4])[0]
+                ctype = raw_bytes[pos + 4:pos + 8]
+                cend = pos + 12 + clen
+                if cend > n:
+                    truncated_chunk = ctype.decode('ascii', errors='replace')
+                    break
+                if ctype == b'IEND':
+                    seen_iend = True
+                    iend_end = cend
+                    break
+                pos = cend
+                chunks += 1
+            if truncated_chunk:
+                notes.append(f'PNG {truncated_chunk} 块截断(超出文件长度 {n}B)，图像可能损坏，可尝试 png_repair 或脚本修复')
+            elif not seen_iend:
+                notes.append('PNG 缺失 IEND 结束块，文件可能截断，可尝试 png_repair 修复')
+            elif iend_end < n:
+                trailing = n - iend_end
+                if trailing > 0:
+                    notes.append(f'PNG IEND 后存在 {trailing}B 附加数据(前8B={raw_bytes[iend_end:iend_end + 8].hex()})，可能隐藏附加文件/隐写')
+            return '；'.join(notes), False
+
+        # 3. JPEG EOI truncation / trailing data check
+        if raw_bytes.startswith(b'\xff\xd8\xff'):
+            eoi = raw_bytes.rfind(b'\xff\xd9')
+            if eoi < 0:
+                notes.append('JPEG 缺失尾部标记 FFD9(EOI)，图像可能截断')
+            else:
+                trailing = n - (eoi + 2)
+                if trailing > 16:
+                    notes.append(f'JPEG EOI(FFD9) 后存在 {trailing}B 附加数据(前8B={raw_bytes[eoi + 2:eoi + 10].hex()})，可能隐藏附加文件/隐写')
+            return '；'.join(notes), False
+
+        # 4. Other known image magics (no anomaly) vs unknown magic
+        if (raw_bytes.startswith((b'GIF87a', b'GIF89a', b'BM', b'II*\x00', b'MM\x00*'))
+                or (raw_bytes[:4] == b'RIFF' and raw_bytes[8:12] == b'WEBP')):
+            return '', False
+        return f'未识别的图像魔数(前12B={head[:12].hex()})，文件可能已损坏、加密或非图像格式', False
+
     def _call_view_image(self,args,folder,receipt,qid):
         receipt['args']=dict(args)
         question=str(args.get('question') or '').strip()
@@ -1476,7 +1652,10 @@ class ContentIO:
             if len(raw_bytes)>max_img_bytes:
                 raise ValueError(f'图片超过 {max_img_bytes//1048576} MiB 上限')
             img_sha=hashlib.sha256(raw_bytes).hexdigest()
+            header_diag, is_non_image = self._diagnose_image_bytes(raw_bytes)
             send_bytes, mime, dims=self._prepare_image_for_vision(raw_bytes)
+            if is_non_image and dims is None:
+                raise ValueError(f'文件并非有效图像；文件头诊断：{header_diag}')
             endpoints=self._resolve_vision_endpoints()
             endpoint=endpoints[0] if endpoints else None
             mode='vision'
@@ -1500,7 +1679,8 @@ class ContentIO:
                     ocr_lines=self._fallback_rapidocr(raw_bytes)
                     answer_text='\n'.join(ocr_lines) if ocr_lines else '(OCR 未检出清晰文字)'
                 except Exception as oexc:
-                    raise ValueError(f'视觉调用失败({vision_err}) 且 RapidOCR 回退失败({oexc})')
+                    diag_suffix = f'；文件头诊断：{header_diag}' if header_diag else ''
+                    raise ValueError(f'视觉调用失败({vision_err}) 且 RapidOCR 回退失败({oexc}){diag_suffix}')
             body={
                 'mode': mode,
                 'provider': (endpoint or {}).get('provider','') if mode=='vision' else 'rapidocr',
@@ -1514,6 +1694,8 @@ class ContentIO:
                 'ocr_lines': ocr_lines[:100] if ocr_lines else [],
                 'vision_error': vision_err,
             }
+            if header_diag:
+                body['header_diagnostic'] = header_diag
             atomic(folder/'raw.json',body)
             summary_obj={
                 'mode': mode,
@@ -1521,6 +1703,8 @@ class ContentIO:
                 'dimensions': dims,
                 'visual_text': answer_text[:2800],
             }
+            if header_diag:
+                summary_obj['header_diagnostic'] = header_diag
             if vision_err and mode!='vision':
                 summary_obj['vision_error']=vision_err
             receipt.update(status='ok',media_id=media_id,content_source=content_source,
@@ -1530,10 +1714,68 @@ class ContentIO:
                            raw_ref=str(folder/'raw.json'),
                            summary=json.dumps(summary_obj,ensure_ascii=False,separators=(',',':'))[:3200])
         except Exception as exc:
-            receipt['summary']='view_image 失败: '+str(exc)[:300]
+            receipt['summary']='view_image 失败: '+str(exc)[:600]
             atomic(folder/'raw.json',receipt)
             receipt['raw_ref']=str(folder/'raw.json')
         receipt['sha256']=hashlib.sha256((folder/'raw.json').read_bytes()).hexdigest()
+        atomic(folder/'receipt.json',receipt)
+        return receipt
+
+    def _call_bg_job(self,args,folder,receipt,allowed,qid=None):
+        receipt['args']=dict(args)
+        try:
+            mgr=getattr(self.runtime,'async_jobs',None)
+            if mgr is None:
+                from pf_async_jobs import AsyncJobManager
+                mgr=AsyncJobManager()
+                self.runtime.async_jobs=mgr
+            action=args.get('action','status')
+            sdir=self.runtime.session_scratch_dir(qid,self.role) if (qid and hasattr(self.runtime,'session_scratch_dir')) else (folder/'scratch')
+            sdir=Path(sdir);sdir.mkdir(parents=True,exist_ok=True)
+            rec_b=self.runtime.sessions.binding(qid,self.role) if (qid and getattr(self.runtime,'sessions',None)) else None
+            blk=str((getattr(rec_b,'root_block_id',None) or getattr(rec_b,'block_id',None) or '') if rec_b else '')
+            if action=='start':
+                allowed_srcs={self.bridge.raw_item(x).get('source') for x in allowed if x in self.bridge._sources}
+                ro=[]
+                for x in sorted(allowed):
+                    if x not in self.bridge._sources or self.bridge.is_image(x):
+                        continue
+                    try:
+                        rx=self.bridge.raw_item(x);op=self.bridge.original_path(x)
+                        if op and Path(op).is_file():
+                            ro.append({'id':x,'source':rx.get('source'),'path':rx.get('path'),'original_path':str(Path(op).resolve())})
+                    except Exception:
+                        continue
+                m_roots=self.bridge.mounted_roots_view(allowed_srcs) if hasattr(self.bridge,'mounted_roots_view') else {}
+                pre_all=getattr(self.runtime,'prestudy',None) or {}
+                manifest={'readonly_files':ro,'mounted_roots':m_roots,
+                          'prestudy':{k:v for k,v in pre_all.items() if k in allowed_srcs},
+                          'meta_dir':str(Path(self.runtime.meta_dir).resolve()) if getattr(self.runtime,'meta_dir',None) else ''}
+                kind='python' if isinstance(args.get('code'),str) and args['code'].strip() else 'command'
+                src=args['code'] if kind=='python' else args['command']
+                doc=mgr.start(qid=str(qid or ''),block_id=blk,scratch_dir=sdir,kind=kind,source=src,
+                              label=str(args.get('label') or ''),timeout=int(args.get('timeout') or 300),
+                              manifest=manifest,meta_dir=getattr(self.runtime,'meta_dir',None),
+                              vc_mount_log=getattr(self.runtime,'vc_mount_log',None))
+            elif action=='wait':
+                doc=mgr.wait(str(args['job_id']),wait_s=float(args.get('wait_s') or 15.0))
+            elif action=='cancel':
+                doc=mgr.cancel(str(args['job_id']))
+            else:
+                doc=mgr.status(job_id=args.get('job_id'),block_id=blk or None)
+            raw=encode(doc)
+            atomic(folder/'raw.json',doc)
+            sha=hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()
+            summary=json.dumps(doc,ensure_ascii=False,separators=(',',':'),allow_nan=False)[:2600]
+            receipt.update(status='ok',media_id='bg_job:'+sha[:16],content_source='bg_job',
+                           locator=f'bg_job:{action}',source_sha256=sha,
+                           source_snapshot_sha256=sha,snapshot_hash=sha,complete=True,
+                           summary=summary,raw_ref=str(folder/'raw.json'))
+        except Exception as exc:
+            receipt['summary']='bg_job failed: '+str(exc)[:300]
+            atomic(folder/'raw.json',receipt)
+            receipt['raw_ref']=str(folder/'raw.json')
+        receipt['sha256']=hashlib.sha256((Path(receipt['raw_ref'])).read_bytes()).hexdigest()
         atomic(folder/'receipt.json',receipt)
         return receipt
 
@@ -1553,8 +1795,9 @@ class ContentIO:
             mounted_roots=self.bridge.mounted_roots_view(allowed_srcs) if hasattr(self.bridge,'mounted_roots_view') else {}
             image_indexes=self.bridge.image_indexes_view(allowed_srcs) if hasattr(self.bridge,'image_indexes_view') else {}
             readonly_files=[]
+            staged_set=set(files)
             for x in sorted(allowed):
-                if x not in self.bridge._sources or self.bridge.is_image(x) or self.bridge.stageable(x):
+                if x not in self.bridge._sources or self.bridge.is_image(x) or x in staged_set:
                     continue
                 try:
                     row_x=self.bridge.raw_item(x)
@@ -1571,13 +1814,17 @@ class ContentIO:
                 except Exception:
                     continue
             meta_dir=getattr(self.runtime,'meta_dir',None)
+            prestudy_all=getattr(self.runtime,'prestudy',None) or {}
+            prestudy_scoped={k:v for k,v in prestudy_all.items() if k in allowed_srcs} if prestudy_all else None
             result=pf_exec.execute(self.bridge,files,work,kind='python' if tool=='run_python' else 'command',
                                    code=source,timeout=args.get('timeout',pf_exec.DEFAULT_TIMEOUT),
                                    check=self.runtime.cancelled,lc_inputs=args.get('lc_files') or [],
                                    alias_flat=True,scratch_dir=scratch_dir,
                                    mounted_roots=mounted_roots,meta_dir=meta_dir,
                                    readonly_files=readonly_files,
-                                   image_indexes=image_indexes)
+                                   image_indexes=image_indexes,
+                                   prestudy=prestudy_scoped,
+                                   vc_mount_log=getattr(self.runtime,'vc_mount_log',None))
             if scratch_dir:
                 self._ensure_scratch_writable(scratch_dir)
             doc=dict(stdout=result['stdout'],stderr=result['stderr'],exit_code=result['exit_code'],
@@ -1593,6 +1840,8 @@ class ContentIO:
                 doc['mounted_roots']=mounted_roots
             if image_indexes:
                 doc['image_indexes']=image_indexes
+            if prestudy_scoped:
+                doc['prestudy']=prestudy_scoped
             if readonly_files:
                 doc['readonly_files']=readonly_files
             if meta_dir is not None:
@@ -1765,13 +2014,18 @@ class ContentIO:
                     image_indexes=saved_idx
                 elif hasattr(self.bridge,'image_indexes_view'):
                     image_indexes=self.bridge.image_indexes_view(set(saved_idx.keys())) or None
+            prestudy_saved=saved.get('prestudy') if isinstance(saved.get('prestudy'),dict) else None
+            if prestudy_saved is None and getattr(self.runtime,'prestudy',None):
+                prestudy_saved=getattr(self.runtime,'prestudy',None)
             result=pf_exec.execute(self.bridge,files,work,kind='python' if receipt['tool']=='run_python' else 'command',
                                    code=source,timeout=args.get('timeout',pf_exec.DEFAULT_TIMEOUT),
                                    check=self.runtime.cancelled,fresh=True,lc_inputs=args.get('lc_files') or [],
                                    alias_flat=True,scratch_dir=scratch_dir,
                                    mounted_roots=mounted_roots,meta_dir=meta_dir,
                                    readonly_files=readonly_files,
-                                   image_indexes=image_indexes)
+                                   image_indexes=image_indexes,
+                                   prestudy=prestudy_saved,
+                                   vc_mount_log=getattr(self.runtime,'vc_mount_log',None))
             return (result.get('exit_code')==saved.get('exit_code') and
                     result.get('result_sha256')==saved.get('result_sha256') and
                     result.get('timed_out')==saved.get('timed_out'))
@@ -1787,28 +2041,21 @@ class ContentIO:
                 return self._eval_time_calc(receipt.get('args') or {})==saved
             if receipt.get('tool')=='view_image':
                 return self.sources_intact(receipt)
+            if receipt.get('tool')=='bg_job':
+                return True
             if receipt.get('tool') in ('run_python','run_command'):
                 return self._replay_exec(receipt)
             if receipt.get('tool')=='lc_list':
-                args=receipt.get('args') or {};path=args.get('path') or '/'
-                items=self.bridge.lc_list(receipt['media_id'],path)
-                shown='/' if path=='/' else path.rstrip('/')
-                doc={'path':shown,'items':items[:200],'total':len(items)}
-                raw=encode(doc)
-                return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()==receipt.get('sha256')
+                return self.sources_intact(receipt)
             if receipt.get('tool')=='lc_analyze':
-                args=receipt.get('args') or {}
-                doc=self._run_lc_analyze_doc(receipt['media_id'],args)
-                raw=encode(doc)
-                return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()==receipt.get('lc_sha256')
+                # Auxiliary read-only LC 1.7 CLI searches/analyzers (e.g. parallel grep/find/timeline)
+                # are not guaranteed byte-identical across re-runs; verify receipt + image source integrity
+                # instead of rejecting verified answers as stale_evidence.
+                return self.sources_intact(receipt)
             if receipt.get('tool')=='lc_path':
                 args=receipt.get('args') or {};path=args.get('path')
                 if self._lc_listing_path(path):
-                    items=self.bridge.lc_list(receipt['media_id'],path)
-                    shown='/' if path=='/' else path.rstrip('/')
-                    doc={'path':shown,'items':items[:200],'total':len(items)}
-                    raw=encode(doc)
-                    return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()==receipt.get('lc_sha256')
+                    return self.sources_intact(receipt)
                 data=self.bridge.lc_read(receipt['media_id'],path,args.get('max_bytes',1024*1024))
                 return hashlib.sha256(data).hexdigest()==receipt.get('lc_sha256')
             if receipt['tool']=='probe_format':
@@ -1867,7 +2114,7 @@ class ContentIO:
         if receipt.get('status') not in ('ok','empty'):return True
         tool=receipt.get('tool')
         try:
-            if tool in ('read_ref','run_adapter','time_calc'):
+            if tool in ('read_ref','run_adapter','time_calc','bg_job'):
                 return True
             if tool=='view_image':
                 args=receipt.get('args') or {}

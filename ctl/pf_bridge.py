@@ -22,6 +22,15 @@ def _safe_mount_name(value):
     return (text or 'src')[:60]
 
 
+def _prestudy_dir_key(value):
+    raw = str(value or 'src')
+    cleaned = re.sub(r'[^A-Za-z0-9_.-]+', '_', raw).strip('._')
+    if cleaned and cleaned == raw and len(cleaned) <= 48:
+        return cleaned
+    tag = hashlib.sha256(raw.encode('utf-8', errors='replace')).hexdigest()[:8]
+    return f'{(cleaned or "src")[:40]}_{tag}'
+
+
 _DERIVED_LOCK = threading.RLock()
 
 
@@ -738,11 +747,17 @@ class ContentBridge:
                 if miss_key in self._lc_sidecar_missing:
                     continue
             # Fast mounted existence check to avoid spawning CLI subprocesses for absent sidecars
-            mp = self.lc_mounted_path(file, sp)
-            if mp is not None and not mp.is_file():
-                with self._lc_extract_guard:
-                    self._lc_sidecar_missing.add(miss_key)
-                continue
+            row_f = self._sources.get(file)
+            lc_f = self._lc_sources.get(row_f.get('source')) if row_f else None
+            if lc_f is not None and getattr(lc_f, '_mounts', None):
+                try:
+                    mp_cand = lc_f._mount_for(sp)
+                    if mp_cand is not None and not mp_cand.exists():
+                        with self._lc_extract_guard:
+                            self._lc_sidecar_missing.add(miss_key)
+                        continue
+                except Exception:
+                    pass
             try:
                 cpath, sz, sha = self.lc_extract_cached(file, sp, max_bytes=max_bytes)
                 if sz > 0:
@@ -756,11 +771,13 @@ class ContentBridge:
                 continue
         return out
 
-    def ensure_fs_index(self, source_name, max_per_root=35000, max_depth=10):
+    def ensure_fs_index(self, source_name, max_per_root=50000, max_depth=10, max_per_top_dir=10000):
         """Build a single-flight gzipped JSONL directory index once per mounted image source.
 
-        Lazily initializes mounts if needed, enforces a per-partition entry cap so /part:1
-        never starves /part:2, and checks runtime cancellation while walking.
+        Enforces per-top-directory quotas so one giant folder (_dde_data or Roota)
+        can never starve sibling top-level folders, exempts critical forensic paths
+        (/etc/systemd, /etc/nginx, /usr/local/bin, /var/www, /var/lib/mysql, /home, /Users),
+        and records truncated_dirs explicitly.
         """
         if source_name in self._fs_indexes:
             idx_p = self._fs_indexes[source_name]
@@ -789,7 +806,7 @@ class ContentBridge:
                 if r.get('lc') and r.get('source') == source_name and r.get('source_hash'):
                     ver = str(r['source_hash'])[:12]
                     break
-            idx_dir = self.root / 'image-index' / f'{_safe_mount_name(source_name)}_{ver}'
+            idx_dir = self.root / 'image-index' / f'{_safe_mount_name(source_name)}_{ver}_v3'
             idx_path = idx_dir / 'fs_index.jsonl.gz'
             if idx_path.is_file() and idx_path.stat().st_size > 20:
                 self._fs_indexes[source_name] = str(idx_path)
@@ -798,8 +815,22 @@ class ContentBridge:
             skip_dirs = {
                 'winsxs', 'system volume information', 'node_modules',
                 '$patchcache$', 'servicing', 'assembly', 'installer',
-                'proc', 'sys', 'dev', 'run',
+                'proc', 'sys', 'dev', 'run', '__pycache__',
+                'locale', 'icons', 'themes', 'firmware', 'terminfo', 'zoneinfo',
+                'dpkg', 'apt', 'man', 'fonts', 'doc', 'headers', 'include',
             }
+            skip_path_parts = ('/ostree/repo', '/usr/share', '/usr/lib', '/usr/include', '/lib/modules', '/var/cache', '/var/lib/dpkg', '/var/lib/apt', '/linglong/layers')
+            pri_high = {
+                '_dde_data', 'home', 'users', 'root', 'var', 'etc', 'opt', 'srv',
+                'data', 'media', 'overlay', 'www', 'mysql', 'log', 'desktop',
+                'documents', 'downloads', 'appdata', 'programdata', 'sdcard', 'storage',
+            }
+            pri_low = {'usr', 'lib', 'lib64', 'roota', 'ostree', 'windows', 'program files', 'program files (x86)', 'snap', 'boot'}
+            exempt_forensic = (
+                '/etc/systemd', '/etc/nginx', '/etc/cron', '/etc/init', '/usr/local/bin',
+                '/var/www', '/var/lib/mysql', '/var/log', '/home/', '/users/', '/_dde_data/home',
+                '/autostart', '/opt/', '/srv/', '/var/lib/docker/volumes', '/var/lib/docker/overlay2',
+            )
             tmp_path = idx_dir / f'.fs_index.{os.getpid()}.{threading.get_ident()}.tmp'
             check_cancel = getattr(self.runtime, 'cancelled', lambda: False)
             try:
@@ -811,17 +842,37 @@ class ContentBridge:
                                 continue
                             root_cnt = 0
                             truncated = False
+                            top_counts: dict[str, int] = {}
+                            truncated_dirs: list[str] = []
                             base_depth = len(rp.parts)
                             for dp, dn, fn in os.walk(str(rp), followlinks=False):
                                 if check_cancel():
                                     raise InterruptedError('fs_index_cancelled')
                                 cur_p = Path(dp)
                                 depth = len(cur_p.parts) - base_depth
+                                rel_dir = '' if depth == 0 else cur_p.relative_to(rp).as_posix()
+                                top_key = rel_dir.split('/', 1)[0] if rel_dir else ''
+                                rel_low = f'/{rel_dir}'.lower() if rel_dir else '/'
+                                is_exempt = any(ex in rel_low for ex in exempt_forensic)
+                                if top_key and not is_exempt and top_counts.get(top_key, 0) >= max_per_top_dir:
+                                    dn[:] = [d for d in dn if d.lower() in ('etc', 'systemd', 'nginx', 'home', 'users', 'var', 'www', 'mysql', 'local', 'bin', 'overlay', 'autostart')]
+                                    if f'{vroot}/{top_key}' not in truncated_dirs:
+                                        truncated_dirs.append(f'{vroot}/{top_key}')
+                                    continue
                                 if depth >= max_depth:
                                     dn[:] = []
                                 else:
-                                    dn[:] = [d for d in dn if d.lower() not in skip_dirs]
-                                rel_dir = '' if depth == 0 else cur_p.relative_to(rp).as_posix()
+                                    kept = []
+                                    for d in dn:
+                                        dl = d.lower()
+                                        if dl in skip_dirs:
+                                            continue
+                                        child_rel = f'/{rel_dir}/{d}'.lower() if rel_dir else f'/{d}'.lower()
+                                        if any(sp in child_rel for sp in skip_path_parts):
+                                            continue
+                                        kept.append(d)
+                                    kept.sort(key=lambda d: (0 if d.lower() in pri_high else (2 if d.lower() in pri_low else 1), d.lower()))
+                                    dn[:] = kept
                                 for name in fn:
                                     rel = f'{rel_dir}/{name}' if rel_dir else name
                                     sz = -1
@@ -831,13 +882,19 @@ class ContentBridge:
                                         pass
                                     gz.write(json.dumps({'r': vroot, 'p': rel, 's': sz}, ensure_ascii=False, separators=(',', ':')) + '\n')
                                     root_cnt += 1
+                                    if top_key:
+                                        top_counts[top_key] = top_counts.get(top_key, 0) + 1
+                                        if not is_exempt and top_counts[top_key] >= max_per_top_dir:
+                                            if f'{vroot}/{top_key}' not in truncated_dirs:
+                                                truncated_dirs.append(f'{vroot}/{top_key}')
+                                            break
                                     if root_cnt >= max_per_root:
                                         truncated = True
                                         break
                                 if truncated:
                                     break
-                            if truncated:
-                                gz.write(json.dumps({'r': vroot, '_truncated': True, 'cap': max_per_root}, ensure_ascii=False, separators=(',', ':')) + '\n')
+                            if truncated or truncated_dirs:
+                                gz.write(json.dumps({'r': vroot, '_truncated': truncated, 'cap': max_per_root, 'truncated_dirs': truncated_dirs}, ensure_ascii=False, separators=(',', ':')) + '\n')
                 if idx_path.exists():
                     try:
                         os.chmod(idx_path, 0o666)
@@ -859,18 +916,38 @@ class ContentBridge:
 
     @staticmethod
     def _build_recon_from_index(idx_path: Path) -> dict:
-        """Build a compact <=2KB semantic forensic recon card from fs_index.jsonl.gz (0 model calls)."""
+        """Build a compact <=2KB high-signal semantic forensic recon card from fs_index.jsonl.gz (0 model calls)."""
         buckets = {
             'large_suspicious': [],
             'databases': [],
             'backups_containers': [],
             'server_configs_logs': [],
+            'user_highlights': [],
             'indexeddb_notes': [],
         }
+        seen_b: dict[str, set[str]] = {k: set() for k in buckets}
+        trunc_dirs: list[str] = []
+
+        def _add(bname: str, val: str, cap: int):
+            if len(buckets[bname]) < cap and val not in seen_b[bname]:
+                seen_b[bname].add(val)
+                buckets[bname].append(val)
+        noise_dirs = (
+            '/ostree/', '/usr/lib/', '/usr/share/', '/usr/include/', '/usr/bin/', '/usr/sbin/',
+            '/lib/modules/', '/lib/firmware/', '/proc/', '/sys/', '/snap/', '/var/cache/',
+            '/var/lib/apt/', '/var/lib/dpkg/', '/windows/winsxs/', '/windows/system32/',
+            '/windows/syswow64/', 'node_modules/', '__pycache__/', '/site-packages/', '/dist-packages/',
+        )
+        nginx_boiler = {
+            'koi-utf', 'koi-win', 'win-utf', 'mime.types', 'fastcgi_params', 'fastcgi.conf',
+            'proxy_params', 'scgi_params', 'uwsgi_params',
+        }
         non_media_ext = {'.xlsx', '.xls', '.docx', '.doc', '.txt', '.dat', '.bin', '.hc', '.tc', '.vc', '.img', ''}
-        db_pri = ('manifest.db', 'workbench.db', 'diary.mdb', 'photos.sqlite', 'activitiescache.db',
-                  'sms.db', 'callhistory', 'mimaguanjia', 'accounts', 'history.db', 'notes.sqlite',
-                  'local.db', 'local_favorite.db', 'tracker_bindings', 'enmicromsg', 'wcdb_contact', 'message_')
+        db_pri = ('manifest.db', 'photos.sqlite', 'activitiescache.db',
+                  'sms.db', 'callhistory', 'accounts', 'history.db', 'notes.sqlite',
+                  'local.db', 'enmicromsg', 'wcdb_contact',
+                  'message_', 'chat.db', 'app.db', 'data.db')
+        user_markers = ('/desktop/', '/documents/', '/downloads/', '/home/', '/users/', '/桌面/', '/文档/', '/_dde_data/')
         try:
             with gzip.open(idx_path, 'rt', encoding='utf-8', errors='replace') as gz:
                 for line in gz:
@@ -878,50 +955,81 @@ class ContentBridge:
                         it = json.loads(line)
                     except Exception:
                         continue
-                    if it.get('_truncated'):
+                    if it.get('_truncated') or it.get('truncated_dirs'):
+                        for td in (it.get('truncated_dirs') or []):
+                            if td not in trunc_dirs:
+                                trunc_dirs.append(td)
                         continue
                     r = str(it.get('r') or '')
                     p = str(it.get('p') or '')
                     sz = int(it.get('s') or 0)
                     full = f'{r}/{p}' if r else p
-                    low = full.lower()
+                    low = full.lower().replace('\\', '/')
                     name = p.rsplit('/', 1)[-1].lower()
                     ext = ('.' + name.rsplit('.', 1)[1]) if '.' in name else ''
-                    # 1. Suspicious large non-media files (>= 8 MiB) in user/desktop/doc dirs or containers
-                    if sz >= 8 * 1024 * 1024 and ext in non_media_ext and any(k in low for k in ('desktop', 'document', 'download', 'home/', 'users/', '桌面', '文档')):
-                        if len(buckets['large_suspicious']) < 8:
-                            buckets['large_suspicious'].append(f'{full} ({sz // (1024*1024)}MB)')
-                    # 2. High-value forensic databases
+                    if any(nd in low for nd in noise_dirs) or ext in ('.pyc', '.so', '.mo') or name.startswith(('initramfs', 'vmlinuz')):
+                        continue
+                    in_user = any(k in low for k in user_markers)
+                    in_docker = ('/docker/overlay2/' in low or '/docker/volumes/' in low)
+                    if sz >= 8 * 1024 * 1024 and ext in non_media_ext and in_user:
+                        _add('large_suspicious', f'{full} ({sz // (1024*1024)}MB)', 8)
                     if ext in ('.sqlite', '.sqlite3', '.db', '.mdb', '.storedata') or name in ('history', 'web data', 'login data'):
-                        is_hi = any(k in name for k in db_pri)
-                        if is_hi and len(buckets['databases']) < 16:
-                            buckets['databases'].append(full)
-                    # 3. Backups, plists, encrypted containers
-                    if name in ('manifest.plist', 'info.plist', 'spammimic-offline.html') or ext in ('.hc', '.tc', '.vc', '.kdbx', '.rar', '.7z') or (ext == '.zip' and any(k in low for k in ('desktop', 'download', 'home/', 'users/', 'backup', '桌面'))):
-                        if len(buckets['backups_containers']) < 14:
-                            buckets['backups_containers'].append(full)
-                    # 4. Server configs, binlogs, auth logs, git reflog, systemd
-                    if ('/etc/nginx/' in low or '/etc/systemd/system/' in low or '/var/lib/mysql/binlog' in low
+                        is_hi = any(k in name for k in db_pri) or in_user or '/var/www/' in low or '/opt/' in low or '/srv/' in low or in_docker
+                        if is_hi:
+                            tag = f' [docker, {sz // 1024}KB]' if (in_docker and sz > 0) else (' [docker]' if in_docker else '')
+                            _add('databases', f'{full}{tag}', 16)
+                    if name in ('manifest.plist', 'info.plist') or ext in ('.hc', '.tc', '.vc', '.kdbx', '.rar', '.7z') or (ext == '.zip' and (in_user or 'backup' in low)):
+                        _add('backups_containers', full, 12)
+                    is_nginx_real = ('/etc/nginx/' in low and name not in nginx_boiler and '/modules-enabled/' not in low and '/modules-available/' not in low)
+                    if (is_nginx_real or '/etc/systemd/system/' in low or '/autostart/' in low
+                            or '/var/lib/mysql/binlog' in low or 'binlog.' in name
                             or low.endswith('/etc/fstab') or low.endswith('/var/log/auth.log')
-                            or low.endswith('.git/logs/head') or name.endswith('.ibd')):
-                        if len(buckets['server_configs_logs']) < 16:
-                            buckets['server_configs_logs'].append(full)
-                    # 5. IndexedDB / LevelDB / diary / calendar / notes
-                    if ('indexeddb' in low and ext in ('.log', '.ldb')) or ('local extension settings' in low and ext in ('.log', '.ldb')) or any(k in low for k in ('diary', 'calendar', 'vic-diary', 'uos-ai', 'doubao')):
-                        if len(buckets['indexeddb_notes']) < 10:
-                            buckets['indexeddb_notes'].append(full)
+                            or low.endswith('.git/logs/head') or name.endswith('.ibd')
+                            or (name.endswith('.sql') and (in_user or in_docker or '/var/www/' in low or '/opt/' in low or '/var/backups/' in low))
+                            or ('/var/www/' in low and ext in ('.py', '.php', '.js', '.json', '.db', '.sqlite', '.env', '.conf', '.mp4'))):
+                        tag = f' [docker, {sz // 1024}KB]' if (in_docker and sz > 0) else (' [docker]' if in_docker else '')
+                        _add('server_configs_logs', f'{full}{tag}', 16)
+                    if in_user and (ext in ('.sh', '.desktop', '.ps1', '.bat', '.key', '.pem') or any(k in low for k in ('autostart', '.ssh/', 'ssh/', '.bash_history', '.zsh_history'))):
+                        _add('user_highlights', full, 10)
+                    if (('indexeddb' in low or 'local extension settings' in low or 'leveldb' in low) and ext in ('.log', '.ldb')) or (in_user and any(k in low for k in ('diary', 'calendar', 'notes', 'memo', 'notebook'))):
+                        _add('indexeddb_notes', full, 10)
         except Exception:
             pass
-        return {k: v for k, v in buckets.items() if v}
+        out = {k: v for k, v in buckets.items() if v}
+        if trunc_dirs:
+            out['truncated_dirs'] = trunc_dirs[:8]
+            out['index_note'] = '部分目录达配额上限；全盘精确检索请用 lc_analyze(action="find", pattern="...") 零截断查询！'
+        if out:
+            out['_v'] = 3
+        return out
 
     def recon_summary_view(self, allowed_sources=None):
         """Return compact <=2KB semantic forensic recon card per allowed source (0 model calls)."""
         out = {}
+        pre_root = self.root / 'prestudy'
         for name, lc in sorted(self._lc_sources.items()):
             if allowed_sources is not None and name not in allowed_sources:
                 continue
             if lc is None:
                 continue
+            # Prefer zero-truncation LC 1.7 pre-study card (0 Dokan walk!) when present
+            lc_pre_card_p = pre_root / f'img_{_prestudy_dir_key(name)}' / 'lc_recon.json'
+            if not lc_pre_card_p.is_file():
+                lc_pre_card_p = pre_root / f'img_{_safe_mount_name(name)}' / 'lc_recon.json'
+            if lc_pre_card_p.is_file():
+                try:
+                    lcp = json.loads(lc_pre_card_p.read_text(encoding='utf-8'))
+                    if isinstance(lcp, dict) and lcp.get('_v') == 1:
+                        merged = dict(lcp.get('recon') or {})
+                        if lcp.get('lc_results'):
+                            merged['lc_results'] = lcp['lc_results']
+                        if lcp.get('targets'):
+                            merged['lc_targets'] = [f"{t.get('id')}({t.get('label')})" for t in lcp['targets'][:3]]
+                        if merged:
+                            out[name] = merged
+                            continue
+                except Exception:
+                    pass
             idx_str = self.ensure_fs_index(name)
             if not idx_str:
                 continue
@@ -930,7 +1038,9 @@ class ContentBridge:
             card = None
             if rec_p.is_file():
                 try:
-                    card = json.loads(rec_p.read_text(encoding='utf-8'))
+                    loaded = json.loads(rec_p.read_text(encoding='utf-8'))
+                    if isinstance(loaded, dict) and loaded.get('_v') == 3:
+                        card = loaded
                 except Exception:
                     card = None
             if card is None:
@@ -939,35 +1049,82 @@ class ContentBridge:
                     rec_p.write_text(json.dumps(card, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
                 except OSError:
                     pass
-            if card:
-                out[name] = card
-        # Also peek non-image ZIP archives quickly (<0.3s, namelist only, no extraction)
+            merged = {k: v for k, v in (card or {}).items() if k != '_v'}
+            if merged:
+                out[name] = merged
         for mid, row in sorted(self._sources.items()):
             src = row.get('source')
             if allowed_sources is not None and src not in allowed_sources:
                 continue
             if row.get('lc') or src in out:
                 continue
-            orig = row.get('original_path') or ''
-            if isinstance(orig, str) and orig.lower().endswith('.zip') and Path(orig).is_file():
+            pre_sum_p = pre_root / _prestudy_dir_key(src) / 'summary.json'
+            if not pre_sum_p.is_file():
+                pre_sum_p = pre_root / re.sub(r'[^A-Za-z0-9_.-]+', '_', str(src or '')) / 'summary.json'
+            if pre_sum_p.is_file():
+                try:
+                    ps = json.loads(pre_sum_p.read_text(encoding='utf-8'))
+                    if isinstance(ps, dict):
+                        out[src] = {
+                            'archive_index': ps.get('archive_index'),
+                            'total_entries': ps.get('total_entries'),
+                            'extracted_dir': ps.get('extracted_dir'),
+                            'extracted_files': (ps.get('extracted_files') or [])[:12],
+                        }
+                        continue
+                except Exception:
+                    pass
+            try:
+                orig_p = self.original_path(mid)
+                orig = str(orig_p) if orig_p is not None else ''
+            except Exception:
+                orig = ''
+            low_o = orig.lower() if isinstance(orig, str) else ''
+            if low_o.endswith('.zip') and Path(orig).is_file():
                 try:
                     import zipfile
                     with zipfile.ZipFile(orig, 'r') as zf:
-                        names = zf.namelist()[:60]
-                    hi = [n for n in names if any(k in n.lower() for k in ('manifest', 'info.plist', '.info.json', '.db', '.sqlite', 'backup'))][:12]
+                        names = zf.namelist()[:120]
+                    hi = [n for n in names if any(k in n.lower() for k in ('manifest', 'info.plist', '.info.json', '.db', '.sqlite', '.storedata', 'backup', 'sms', 'callhistory', 'accounts'))][:14]
                     if hi:
                         out[src] = {'archive_highlights': hi, 'total_entries_sampled': len(names)}
+                except Exception:
+                    pass
+            elif low_o.endswith(('.rar', '.7z')) and Path(orig).is_file():
+                try:
+                    import subprocess
+                    import pf_prestudy as _pfp
+                    sz_bin = _pfp._find_7z()
+                    if sz_bin:
+                        cp = subprocess.run([sz_bin, 'l', '-ba', orig], capture_output=True, text=True, timeout=3, encoding='utf-8', errors='replace')
+                        if cp.returncode == 0 and cp.stdout:
+                            lines = [ln.strip() for ln in cp.stdout.splitlines() if ln.strip()]
+                            names = [ln.split(None, 4)[-1] for ln in lines[:400] if len(ln.split(None, 4)) >= 5]
+                            hi = [n for n in names if any(k in n.lower() for k in ('manifest', 'info.plist', 'sms.db', 'callhistory', 'accounts', 'addressbook', 'notes', 'photos.sqlite', 'chat', '.db', '.sqlite', '.storedata'))][:14]
+                            if hi:
+                                out[src] = {'archive_highlights': hi, '7z_path': sz_bin, 'total_entries_sampled': len(names)}
                 except Exception:
                     pass
         return out
 
     def image_indexes_view(self, allowed_sources=None):
-        """Return ready local fs_index.jsonl.gz paths per allowed mounted image source."""
+        """Return ready local fs_index.jsonl.gz paths (skips slow Dokan walk when LC 1.7 prestudy is ready)."""
         out = {}
+        pre_root = self.root / 'prestudy'
         for name, lc in sorted(self._lc_sources.items()):
             if allowed_sources is not None and name not in allowed_sources:
                 continue
             if lc is None:
+                continue
+            cached = self._fs_indexes.get(name)
+            if cached and Path(cached).is_file():
+                out[name] = cached
+                continue
+            # When LC 1.7 native .lcx find + prestudy card is already built, don't block Turn 1 for 45s walking Dokan!
+            if getattr(lc, '_v17', False) and (
+                (pre_root / f'img_{_prestudy_dir_key(name)}' / 'lc_recon.json').is_file()
+                or (pre_root / f'img_{_safe_mount_name(name)}' / 'lc_recon.json').is_file()
+            ):
                 continue
             p = self.ensure_fs_index(name)
             if p:
@@ -1027,6 +1184,121 @@ class ContentBridge:
         lc=self._lc_for(file)
         if not hasattr(lc,'results_rows'):raise ValueError('lc_analyze unavailable')
         return lc.results_rows(record_type,target=target,analyzer=analyzer,keyword=keyword,limit=limit)
+
+    def lc_results_ls(self,file):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'results_ls'):raise ValueError('lc_results_ls unavailable')
+        return lc.results_ls()
+
+    def lc_volumes(self,file):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'volumes'):raise ValueError('lc_volumes unavailable')
+        return lc.volumes()
+
+    def lc_encryption(self,file,path='/'):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'encryption'):raise ValueError('lc_encryption unavailable')
+        return lc.encryption(path)
+
+    def lc_find(self,file,pattern,under=None,kind=None,deleted=None,min_size=None,max_size=None,limit=200,offset=0):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'find'):raise ValueError('lc_find unavailable')
+        return lc.find(pattern,under=under,kind=kind,deleted=deleted,min_size=min_size,max_size=max_size,limit=limit,offset=offset)
+
+    def lc_grep(self,file,pattern,path=None,regex=False,hex_mode=False,ignore_case=True,name=None,max_size=None,limit=100):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'grep'):raise ValueError('lc_grep unavailable')
+        return lc.grep(pattern,path=path,regex=regex,hex_mode=hex_mode,ignore_case=ignore_case,name=name,max_size=max_size,limit=limit)
+
+    def lc_index_ensure(self,file):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'index_ensure'):raise ValueError('lc_index_ensure unavailable')
+        return lc.index_ensure()
+
+    def lc_tree(self,file,path='/',depth=2,name=None,limit=200):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'tree'):raise ValueError('lc_tree unavailable')
+        return lc.tree(path,depth=depth,name=name,limit=limit)
+
+    def lc_stat(self,file,path,content=False):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'stat'):raise ValueError('lc_stat unavailable')
+        return lc.stat(path,content=content)
+
+    def lc_text(self,file,path,encoding=None,offset=0,max_bytes=65536):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'text'):raise ValueError('lc_text unavailable')
+        return lc.text(path,encoding=encoding,offset=offset,max_bytes=max_bytes)
+
+    def lc_strings(self,file,path,encoding='ascii',min_length=4,limit=200):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'strings'):raise ValueError('lc_strings unavailable')
+        return lc.strings(path,encoding=encoding,min_length=min_length,limit=limit)
+
+    def lc_file_hash(self,file,path,algo='md5,sha1,sha256'):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'file_hash'):raise ValueError('lc_file_hash unavailable')
+        return lc.file_hash(path,algo=algo)
+
+    def lc_streams(self,file,path):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'streams'):raise ValueError('lc_streams unavailable')
+        return lc.streams(path)
+
+    def lc_vss_ls(self,file,path='/'):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'vss_ls'):raise ValueError('lc_vss_ls unavailable')
+        return lc.vss_ls(path)
+
+    def lc_ocr(self,file,path):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'ocr'):raise ValueError('lc_ocr unavailable')
+        return lc.ocr(path)
+
+    def lc_qr(self,file,path):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'qr'):raise ValueError('lc_qr unavailable')
+        return lc.qr(path)
+
+    def lc_timeline_ls(self,file,text=None,from_ts=None,to_ts=None,deleted=False,limit=100,offset=0):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'timeline_ls'):raise ValueError('lc_timeline_ls unavailable')
+        return lc.timeline_ls(text=text,from_ts=from_ts,to_ts=to_ts,deleted=deleted,limit=limit,offset=offset)
+
+    def lc_inspect(self,file,path,fmt='auto'):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'inspect'):raise ValueError('lc_inspect unavailable')
+        return lc.inspect(path,fmt=fmt)
+
+    def lc_identify(self,file,path):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'identify'):raise ValueError('lc_identify unavailable')
+        return lc.identify(path)
+
+    def lc_sqlite_tables(self,file,path):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'sqlite_tables'):raise ValueError('lc_sqlite_tables unavailable')
+        return lc.sqlite_tables(path)
+
+    def lc_sqlite_query(self,file,path,sql,limit=50):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'sqlite_query'):raise ValueError('lc_sqlite_query unavailable')
+        return lc.sqlite_query(path,sql,limit=limit)
+
+    def lc_sqlite_deleted(self,file,path,table=None,limit=100):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'sqlite_deleted'):raise ValueError('lc_sqlite_deleted unavailable')
+        return lc.sqlite_deleted(path,table=table,limit=limit)
+
+    def lc_journal(self,file,path,limit=100,cursor=None):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'journal'):raise ValueError('lc_journal unavailable')
+        return lc.journal(path,limit=limit,cursor=cursor)
+
+    def lc_unlock(self,file,path,scheme=None,password=None,recovery_password=None):
+        lc=self._lc_for(file)
+        if not hasattr(lc,'unlock'):raise ValueError('lc_unlock unavailable')
+        return lc.unlock(path,scheme=scheme,password=password,recovery_password=recovery_password)
 
     def read_rows(self,file,table=None,limit=10000):
         entry=self.extract(file);kind=entry['kind'];path=Path(entry['dir'])/entry['material_name']

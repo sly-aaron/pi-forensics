@@ -21,7 +21,7 @@ CAPS = {
     'metadata':['file_stat','sha256','misc_info','probe_format'], 'text':['read_lines','search'],
     'records':['read_csv','read_json','search'], 'aggregate':['analyze'],
     'navigation':['locate_records','catalog_page'],
-    'content':['describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter']}
+    'content':['lc_analyze','run_python','run_command','bg_job','view_image','time_calc','read_ref','describe_content','read_content','read_table','query_table','analyze_script','lc_path','lc_list','probe_format','run_adapter']}
 ROUTES = {'misc':['metadata','content'],'records':['records','aggregate','content'],'files':['metadata','navigation','content'],
           'timeline':['records','text','evtx_timeline'],'general':['navigation','content'],
           'disk':['content','disk_filesystem'],'memory':['memory_analysis'],'network':['pcap_analysis'],

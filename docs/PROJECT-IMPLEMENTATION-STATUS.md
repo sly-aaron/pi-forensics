@@ -5,7 +5,8 @@
 > 2026-12-24 更新：完成全量三路代码审计加固（修复专家自定义章节透传、增量/切题控制字段透传、时区探测/回放预挂载/视觉 `auth.json` 鉴权与容灾、MySQL 8.0 binlog/Prefetch v30/LevelDB UTF-16LE/SQLite `-wal` 侧车、`keychain_unlock zip-check`）、格式温控热反馈、防锚定转向与 P2 卫生清理（GUI `--model-mode` / 现代 runtime `Finalize` / 新遥测指标、统一 `tools_index.json` 字典结构、现代化 `open_ended/SKILL.md`），最新离线验收 **285 项全部通过**；详见 §10 与 [AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md](AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md)。
 
 本文回答三个问题：**当前代码里到底实现了什么、哪个文件负责什么、离设计目标还差多少**。
-- 设计原理与目标见 [PROJECT-FRAMEWORK-DESIGN.md](PROJECT-FRAMEWORK-DESIGN.md)
+- 现役完整架构与端到端运行逻辑见 [ARCHITECTURE-AND-RUNTIME-LOGIC.md](ARCHITECTURE-AND-RUNTIME-LOGIC.md)（2026-12-24 最新）
+- 设计原理与演进历程见 [PROJECT-FRAMEWORK-DESIGN.md](PROJECT-FRAMEWORK-DESIGN.md)
 - 运行命令与参数见 [PROJECT-OVERVIEW-AND-RUNBOOK.md](PROJECT-OVERVIEW-AND-RUNBOOK.md)
 - 最新离线验收基线：**286 项通过**（2026-12-24）（`python -I -B -X utf8 scripts/accept_runtime.py` + `scripts/test_governance.py` `GOVERNANCE_OK`）
 

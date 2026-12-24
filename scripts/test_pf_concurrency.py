@@ -2935,9 +2935,12 @@ class TestModulesABCD(unittest.TestCase):
         got_auth = []
         class _AuthHandler(BaseHTTPRequestHandler):
             def do_POST(self):
+                n = int(self.headers.get('Content-Length', 0) or 0)
+                if n > 0:
+                    self.rfile.read(n)
                 got_auth.append(self.headers.get('Authorization', ''))
                 out = json.dumps({'choices': [{'message': {'content': 'OK_AUTH'}}]}).encode('utf-8')
-                self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+                self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(out))); self.end_headers()
                 self.wfile.write(out)
             def log_message(self, *a): pass
         srv = HTTPServer(('127.0.0.1', 0), _AuthHandler)
@@ -3111,9 +3114,26 @@ class TestModulesABCD(unittest.TestCase):
             self.assertEqual([x['qid'] for x in ctrl1.get('group_specs', [])], ['Q1', 'Q2', 'Q3'])
             self.assertEqual(runtime._group_member_owner.get('Q2'), 'Q1')
             self.assertEqual(runtime._group_member_owner.get('Q3'), 'Q1')
-            self.assertGreaterEqual(runtime.sessions.binding('Q1', 'solve').budget_profile['max_tool_calls'], 18)
+            self.assertEqual(runtime.sessions.binding('Q1', 'solve').budget_profile['max_tool_calls'], 14)
             mid = sorted(runtime.content_scope({'qid': 'Q1'}))[0]
             cio = runtime._get_reader('Q1', 'solve')
+            # Batch submit without result.json triggers friendly _fmt_grace (not hard bad+=1 / handoff)
+            rec_norj = cio.call('run_python', {
+                'code': "print('alpha beta')",
+                'files': [mid],
+            }, runtime.run_dir / 'Q1' / 'solve' / '0', allowed={mid}, qid='Q1')
+            r1['receipts']['solve'].append(rec_norj)
+            ev_grace = runtime.accept(r1, {'action': {
+                'answers': {
+                    'Q1': {'answer': 'alpha', 'confidence': 0.95, 'reason': 'batch1'},
+                    'Q2': {'answer': 'beta', 'confidence': 0.96, 'reason': 'batch2'},
+                },
+                'evidence': [rec_norj['call_id']],
+            }})
+            self.assertEqual(ev_grace, 'replan')
+            self.assertTrue(r1.get('_fmt_grace'))
+            self.assertEqual(r1['ledgers']['solve'].get('bad', 0), 0)
+            self.assertIn('"Q1":"alpha"', r1['ledgers']['solve'].get('feedback', ''))
             rec = cio.call('run_python', {
                 'code': "import json; json.dump({'answers': {'Q1': 'alpha', 'Q2': 'beta'}}, open('result.json', 'w'))",
                 'files': [mid],
@@ -3140,6 +3160,436 @@ class TestModulesABCD(unittest.TestCase):
             self.assertNotIn('Q3', runtime._group_member_owner)
             self.assertEqual(runtime.rows['Q3']['status'], 'pending')
         finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_bg_job_survives_steps_job_object_kills_grandchild_and_vc_cleanup(self):
+        import inspect, subprocess, pf_exec, lc_bridge
+        # 1) lc_bridge.LCBackend.stat has unified signature (content=False, timeout=20)
+        sig = inspect.signature(lc_bridge.LCBackend.stat)
+        self.assertIn('content', sig.parameters)
+        self.assertIn('timeout', sig.parameters)
+        # 2) pf_exec Job Object kills spawned grandchild process on parent exit
+        wdir = self.base / 'job_obj_test' / 'work'
+        wdir.mkdir(parents=True)
+        pid_file = wdir / 'grandchild.pid'
+        code = (
+            "import subprocess, sys, time, pathlib\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+            "time.sleep(0.2)\n"
+        )
+        res = pf_exec.run_process(code, wdir, timeout=10, kind='python', source=code)
+        self.assertEqual(res['exit_code'], 0)
+        self.assertTrue(pid_file.is_file())
+        gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
+        # Give OS a moment to reap terminated job member, then confirm grandchild is dead
+        time.sleep(0.3)
+        if os.name == 'nt':
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, gc_pid)
+            alive = False
+            if h:
+                wait_rc = ctypes.windll.kernel32.WaitForSingleObject(h, 0)
+                ctypes.windll.kernel32.CloseHandle(h)
+                alive = (wait_rc == 0x102)  # WAIT_TIMEOUT -> still running
+            self.assertFalse(alive, f'grandchild PID {gc_pid} leaked after run_process exit!')
+        # 3) vc_mount.py --dismount-log safety guard never touches non-VeraCrypt real drives (e.g. C:)
+        vc_log = self.base / 'vc_mounts_test.jsonl'
+        vc_log.write_text(
+            json.dumps({'event': 'mount', 'letter': 'C', 'volume': 'fake'}) + '\n'
+            + json.dumps({'event': 'mount', 'letter': 'Q', 'volume': 'fake'}) + '\n'
+            + json.dumps({'event': 'dismount', 'letter': 'Q'}) + '\n',
+            encoding='utf-8',
+        )
+        cp = subprocess.run(
+            [sys.executable, '-I', '-B', '-X', 'utf8', str(ROOT / 'tools' / 'vc_mount.py'),
+             '--dismount-log', str(vc_log), '--timeout', '5'],
+            capture_output=True, text=True, timeout=15, encoding='utf-8',
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
+        doc = json.loads(cp.stdout.strip().splitlines()[-1])
+        self.assertTrue(doc['ok'])
+        self.assertEqual(doc['dismounted'], [])
+        if os.name == 'nt':
+            self.assertTrue(any(x.get('letter') == 'C' for x in doc.get('skipped', [])))
+        self.assertFalse(vc_log.exists())
+        # 4) Verify collect() / schedule() in pf_runtime.py do NOT close self.async_jobs mid-run
+        task = self.base / 'case_bg_live'
+        media = self.base / 'media_bg_live'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'a.txt').write_text('hello\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'a': {'kind': 'file', 'path': str(media / 'a.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('读取内容', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['a']}})
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-bg-live', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_bg_live'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-bg-live'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            self.assertIsNotNone(runtime.async_jobs)
+            cio = runtime._get_reader('Q1', 'solve')
+            scope = runtime.content_scope(runtime.rows['Q1'])
+            rec_bg = cio.call('bg_job', {'action': 'start', 'code': 'import time; time.sleep(5); print("DONE")', 'timeout': 30},
+                              runtime.run_dir / 'Q1' / 'solve' / 'bg1', allowed=scope, qid='Q1')
+            self.assertEqual(rec_bg['status'], 'ok', rec_bg)
+            job_id = json.loads(rec_bg['summary'])['job_id']
+            # Simulate a model step completing through collect(): async_jobs MUST remain alive!
+            class _FakeFut:
+                def result(self):
+                    return {'action': {'tool': 'read_content', 'args': {'file': sorted(scope)[0]}},
+                            'usage': {'totalTokens': 10}, 'model_turns': 1}
+            fut = _FakeFut()
+            runtime.running[fut] = ('Q1', (runtime.store.epoch, runtime.rows['Q1']['revision']), [], 'model', time.monotonic())
+            runtime.collect(fut)
+            self.assertIsNotNone(runtime.async_jobs, 'collect() prematurely closed async_jobs!')
+            st_bg = runtime.async_jobs.status(job_id=job_id)
+            self.assertEqual(st_bg['status'], 'running')
+            # 5) Verify CONTROL_FIELD_SCOPE contract table guarantees key control fields survive inc/switch
+            import pf_prompts
+            inc_keys = set(pf_prompts.control_keys_for('inc'))
+            sw_keys = set(pf_prompts.control_keys_for('switch'))
+            for k in ('pivot_notice', 'harvest_notice', 'closing_notice', 'loaded_expert_playbook'):
+                self.assertIn(k, inc_keys)
+                self.assertIn(k, sw_keys)
+            for k in ('evidence_timezone', 'block_pitfalls', 'recon_summary', 'group_specs', 'shared_facts'):
+                self.assertIn(k, sw_keys)
+        finally:
+            if getattr(runtime, 'async_jobs', None) is not None:
+                runtime.async_jobs.close()
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_generalization_no_exam_hardcoding_and_generic_docker_db_discovery(self):
+        import gzip
+        import pf_prestudy
+        import pf_bridge
+
+        banned = (
+            'vic-diary', 'mimaguanjia', 'vsynth-data', 'uos-ai', 'doubao',
+            'spammimic-offline', 'diary.mdb', 'workbench.db', 'tracker_bindings',
+            'local_favorite.db', 'vyg-', '线索视频', '目标成片',
+        )
+        for rel in ('ctl/pf_prestudy.py', 'ctl/pf_bridge.py', 'ctl/pf_subcluster.py'):
+            src = (ROOT / rel).read_text(encoding='utf-8')
+            for tok in banned:
+                self.assertNotIn(tok, src, f'exam-specific token {tok!r} leaked into {rel}')
+
+        # Generic archive DB extraction: arbitrary app .mdb/.sqlite3 accepted, OS noise rejected
+        self.assertTrue(pf_prestudy._is_core_archive_member('AppData/custom_vault/records.mdb', 4096))
+        self.assertTrue(pf_prestudy._is_core_archive_member('home/alice/notes/journal.sqlite3', 8192))
+        self.assertFalse(pf_prestudy._is_core_archive_member('usr/lib/python3/test.sqlite3', 4096))
+
+        # Generic Docker overlay2/volumes + user DB discovery in recon card
+        idx_p = self.base / 'generic_fs_index.jsonl.gz'
+        rows = [
+            {'r': '/part:1', 'p': 'var/lib/docker/overlay2/abc123/diff/var/lib/mysql/erp/orders.ibd', 's': 65536},
+            {'r': '/part:1', 'p': 'var/lib/docker/volumes/app_data/_data/service.db', 's': 16384},
+            {'r': '/part:1', 'p': 'var/lib/docker/volumes/db_bak/_data/dump.sql', 's': 32768},
+            {'r': '/part:1', 'p': 'home/bob/Documents/custom_notes.mdb', 's': 12288},
+        ]
+        with gzip.open(idx_p, 'wt', encoding='utf-8') as gz:
+            for row in rows:
+                gz.write(json.dumps(row) + '\n')
+        recon = pf_bridge.ContentBridge._build_recon_from_index(idx_p)
+        dbs = recon.get('databases') or []
+        srv = recon.get('server_configs_logs') or []
+        self.assertTrue(any('service.db' in x and '[docker' in x for x in dbs), dbs)
+        self.assertTrue(any('custom_notes.mdb' in x for x in dbs), dbs)
+        self.assertTrue(any('orders.ibd' in x and '[docker' in x for x in srv), srv)
+        self.assertTrue(any('dump.sql' in x and '[docker' in x for x in srv), srv)
+
+    def test_view_image_header_and_crc_self_diagnostics(self):
+        import struct
+        import zlib
+        import pf_content_io
+
+        def _make_chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack('>I', len(data)) + ctype + data + struct.pack('>I', crc)
+
+        sig = b'\x89PNG\r\n\x1a\n'
+        ihdr_data = struct.pack('>IIBBBBB', 4, 4, 8, 2, 0, 0, 0)
+        idat_data = zlib.compress(b'\x00' + b'\x00\x00\x00' * 4)
+        valid_png = sig + _make_chunk(b'IHDR', ihdr_data) + _make_chunk(b'IDAT', idat_data) + _make_chunk(b'IEND', b'')
+
+        # 1) Valid PNG -> clean diagnostic
+        diag_ok, non_img_ok = pf_content_io.ContentIO._diagnose_image_bytes(valid_png)
+        self.assertEqual(diag_ok, '')
+        self.assertFalse(non_img_ok)
+
+        # 2) Tampered PNG height (breaks IHDR CRC32) -> reports IHDR CRC32 + png_repair hint
+        tampered_png = bytearray(valid_png)
+        tampered_png[20:24] = struct.pack('>I', 2)  # tamper height without updating CRC
+        diag_crc, non_img_crc = pf_content_io.ContentIO._diagnose_image_bytes(bytes(tampered_png))
+        self.assertFalse(non_img_crc)
+        self.assertIn('IHDR CRC32', diag_crc)
+        self.assertIn('png_repair', diag_crc)
+
+        # 3) PNG with appended hidden ZIP after IEND -> reports trailing data
+        stego_png = valid_png + b'PK\x03\x04' + b'X' * 64
+        diag_trail, non_img_trail = pf_content_io.ContentIO._diagnose_image_bytes(stego_png)
+        self.assertFalse(non_img_trail)
+        self.assertIn('IEND 后存在 68B 附加数据', diag_trail)
+
+        # 4) Disguised ZIP renamed as .png -> fails fast in _call_view_image without Vision API
+        zip_fake = b'PK\x03\x04' + b'\x00' * 64
+        diag_zip, non_img_zip = pf_content_io.ContentIO._diagnose_image_bytes(zip_fake)
+        self.assertTrue(non_img_zip)
+        self.assertIn('ZIP/DOCX/APK', diag_zip)
+
+        # 5) Truncated JPEG missing EOI
+        trunc_jpg = b'\xff\xd8\xff\xe0' + b'\x00' * 32
+        diag_jpg, non_img_jpg = pf_content_io.ContentIO._diagnose_image_bytes(trunc_jpg)
+        self.assertFalse(non_img_jpg)
+        self.assertIn('FFD9(EOI)', diag_jpg)
+
+        # 6) End-to-end _call_view_image integration: disguised ZIP fails fast; broken PNG appends header_diag
+        task = self.base / 'case_vi_diag'
+        media = self.base / 'media_vi_diag'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'disguised.png').write_bytes(zip_fake)
+        (media / 'broken.png').write_bytes(bytes(tampered_png))
+        (task / 'content-sources.json').write_text(json.dumps({
+            'disguised': {'kind': 'file', 'path': str(media / 'disguised.png')},
+            'broken': {'kind': 'file', 'path': str(media / 'broken.png')},
+        }), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('查看图片', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {
+            'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+            'evidence_mode': 'free', 'media_ids': ['disguised', 'broken'],
+        }})
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-vi-diag', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_vi_diag'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-vi-diag'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            cio = runtime._get_reader('Q1', 'solve')
+            scope = runtime.content_scope(runtime.rows['Q1'])
+            id_by_src = {cio.bridge.raw_item(m)['source']: m for m in scope}
+            with mock.patch.object(cio, '_resolve_vision_endpoints', return_value=[]):
+                rec_zip = cio.call('view_image', {'file': id_by_src['disguised']}, runtime.run_dir / 'vi_zip', allowed=scope, qid='Q1')
+                self.assertEqual(rec_zip['status'], 'error')
+                self.assertIn('ZIP/DOCX/APK', rec_zip['summary'])
+                with mock.patch.object(cio, '_fallback_rapidocr', side_effect=RuntimeError('cannot identify image')):
+                    rec_brk = cio.call('view_image', {'file': id_by_src['broken']}, runtime.run_dir / 'vi_brk', allowed=scope, qid='Q1')
+                self.assertEqual(rec_brk['status'], 'error')
+                self.assertIn('IHDR CRC32', rec_brk['summary'])
+                self.assertIn('png_repair', rec_brk['summary'])
+        finally:
+            if getattr(runtime, 'async_jobs', None) is not None:
+                runtime.async_jobs.close()
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_closing_without_evidence_auto_bind_and_grace(self):
+        import hashlib
+        task = self.base / 'case_close_ev'
+        media = self.base / 'media_close_ev'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('FLAG_42\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('提取值', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('提取值2', encoding='utf-8')
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']},
+            'Q2': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']},
+        })
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-close-ev', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_close_ev'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-close-ev'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            # Case A: Q1 is closing, model omitted evidence=[], but a prior ok run_python receipt ALREADY wrote matching result.json
+            r1 = runtime.rows['Q1']
+            r1['status'] = 'solving'; r1['closing'] = True
+            raw_p = runtime.run_dir / 'q1_ok.json'
+            raw_b = json.dumps({
+                'result_origin': 'result.json',
+                'result': {'answer': 'FLAG_42'},
+                'inputs': [{'id': 'ev'}],
+            }).encode('utf-8')
+            raw_p.write_bytes(raw_b)
+            rec1 = {
+                'call_id': 'c_match_1', 'tool': 'run_python', 'status': 'ok',
+                'raw_ref': str(raw_p), 'sha256': hashlib.sha256(raw_b).hexdigest(),
+                'source_sha256': 'a' * 64, 'media_id': 'ev', 'media_ids': ['ev'],
+                'args': {'files': ['ev']}, 'summary': '{}',
+            }
+            r1['receipts']['solve'].append(rec1)
+            out_a = runtime.accept(r1, {'action': {
+                'answer': 'FLAG_42', 'confidence': 0.92, 'evidence': [],
+                'artifact': {}, 'alternatives': [], 'reason': 'closing forgot evidence',
+            }})
+            self.assertEqual(out_a, 'candidate')
+            self.assertEqual(r1['solve']['evidence'], ['c_match_1'])
+            self.assertEqual(r1['solve']['answer'], 'FLAG_42')
+
+            # Case B: Q2 is closing, evidence=[], prior receipt is stdout-only (no matching result.json) -> 1 grace turn, then insufficient
+            r2 = runtime.rows['Q2']
+            r2['status'] = 'solving'; r2['closing'] = True
+            raw_p2 = runtime.run_dir / 'q2_txt.json'
+            raw_b2 = json.dumps({'result_origin': 'stdout-text', 'stdout': 'other', 'inputs': [{'id': 'ev'}]}).encode('utf-8')
+            raw_p2.write_bytes(raw_b2)
+            rec2 = {
+                'call_id': 'c_helper_2', 'tool': 'read_content', 'status': 'ok',
+                'raw_ref': str(raw_p2), 'sha256': hashlib.sha256(raw_b2).hexdigest(),
+                'source_sha256': 'b' * 64, 'media_id': 'ev', 'media_ids': ['ev'],
+                'args': {'file': 'ev'}, 'summary': '{}',
+            }
+            r2['receipts']['solve'].append(rec2)
+            out_b1 = runtime.accept(r2, {'action': {
+                'answer': 'NEED_JSON', 'confidence': 0.85, 'evidence': [],
+                'artifact': {}, 'alternatives': [], 'reason': 'closing no json yet',
+            }})
+            self.assertEqual(out_b1, 'replan')
+            self.assertFalse(r2['closing'])
+            self.assertTrue(r2.get('_fmt_grace'))
+            # If the grace turn still ends in closing with empty evidence -> cleanly terminates as closing_without_evidence
+            r2['closing'] = True
+            out_b2 = runtime.accept(r2, {'action': {
+                'answer': 'NEED_JSON', 'confidence': 0.85, 'evidence': [],
+                'artifact': {}, 'alternatives': [], 'reason': 'still unbound',
+            }})
+            self.assertEqual(out_b2, 'insufficient')
+            self.assertEqual(r2['reason'], 'closing_without_evidence')
+        finally:
+            if getattr(runtime, 'async_jobs', None) is not None:
+                runtime.async_jobs.close()
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
+
+    def test_deep_audit_fixes_bg_job_candidate_norm_zero_ans_choice_and_prestudy_keys(self):
+        import hashlib
+        import pf_reason
+        import pf_prestudy
+        import pf_bridge
+
+        # 1) pf_runtime imports subprocess cleanly
+        self.assertTrue(hasattr(rt, 'subprocess'))
+
+        # 2) Chinese prestudy dir keys match identically across pf_prestudy & pf_bridge without collision
+        self.assertEqual(pf_prestudy._safe_dir_name('检材2'), pf_bridge._prestudy_dir_key('检材2'))
+        self.assertNotEqual(pf_prestudy._safe_dir_name('手机备份'), pf_prestudy._safe_dir_name('电脑镜像'))
+        self.assertEqual(pf_prestudy._safe_dir_name('WKH-02'), 'WKH-02')
+
+        # 3) pf_reason._values extracts group answers[qid] even when spec['field'] is set
+        raw_grp = self.base / 'grp_field.json'
+        raw_gb = json.dumps({'result_origin': 'result.json', 'result': {'answers': {'Q5': 'ok_val'}}, 'inputs': [{'id': 'm1'}]}).encode('utf-8')
+        raw_grp.write_bytes(raw_gb)
+        rec_grp = {'call_id': 'a' * 32, 'tool': 'run_python', 'status': 'ok', 'raw_ref': str(raw_grp),
+                   'sha256': hashlib.sha256(raw_gb).hexdigest(), 'media_id': 'm1', 'args': {'files': ['m1']}}
+        spec_grp = {'qid': 'Q5', 'evidence_mode': 'free', 'field': 'some_col', 'media_ids': ['m1']}
+        self.assertEqual(list(pf_reason._values(spec_grp, rec_grp, pf_reason._read_items(rec_grp))), ['ok_val'])
+
+        # 4) Choice questions with count/datetime answer_type pass check_format and time_normalized verify
+        spec_ch_cnt = {'qid': 'Q6', 'question_type': 'single_choice', 'answer_type': 'count', 'output_format': 'A', 'evidence_mode': 'free'}
+        self.assertIsNone(pf_reason.check_format(spec_ch_cnt, 'A'))
+        spec_ch_dt = {'qid': 'Q7', 'question_type': 'single_choice', 'answer_type': 'datetime', 'evidence_mode': 'free', 'media_ids': ['m1']}
+        raw_s = self.base / 'ch_s.json'; raw_sb = json.dumps({'result_origin': 'result.json', 'result': {'answer': 'B'}, 'inputs': [{'id': 'm1'}], 'k': 1}).encode('utf-8'); raw_s.write_bytes(raw_sb)
+        raw_v = self.base / 'ch_v.json'; raw_vb = json.dumps({'result_origin': 'result.json', 'result': {'answer': 'B'}, 'inputs': [{'id': 'm1'}], 'k': 2}).encode('utf-8'); raw_v.write_bytes(raw_vb)
+        rec_s = {'call_id': '1' * 32, 'role': 'solve', 'qid': 'Q7', 'tool': 'run_python', 'status': 'ok', 'locator': 'exec',
+                 'raw_ref': str(raw_s), 'sha256': hashlib.sha256(raw_sb).hexdigest(), 'source_sha256': 'a' * 64, 'media_id': 'm1', 'args': {'files': ['m1']}}
+        rec_v = {'call_id': '2' * 32, 'role': 'verify', 'qid': 'Q7', 'tool': 'run_python', 'status': 'ok', 'locator': 'exec',
+                 'raw_ref': str(raw_v), 'sha256': hashlib.sha256(raw_vb).hexdigest(), 'source_sha256': 'a' * 64, 'media_id': 'm1', 'args': {'files': ['m1']}}
+        cand_s = {'answer': 'B', 'confidence': 0.95, 'evidence': [rec_s['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'ok'}
+        cand_v = {'answer': 'B', 'confidence': 0.95, 'evidence': [rec_v['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'ok'}
+        dec_ch = pf_reason.decide(spec_ch_dt, cand_s, cand_v, [rec_s], [rec_v], verify_profile='time_normalized')
+        self.assertEqual(dec_ch['status'], 'verified', dec_ch)
+
+        # 5) bg_job targets/step_cost/media_id/decide + accept() numeric 0 + candidate canonicalization + empty generator guard
+        task = self.base / 'case_audit_deep'
+        media = self.base / 'media_audit_deep'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('0\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('总数是多少？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {'Q1': {'question_type': 'fill_blank', 'answer_type': 'count', 'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']}})
+        runtime = rt.Runtime(task, media, None, model_key='fake', pool_root=self.base / 'pool-audit-deep', workers=1, model_slots=1, budget=300)
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_audit_deep'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-audit-deep'
+            runtime.started = time.monotonic(); runtime.end = runtime.started + 300
+            runtime.store.start({}); runtime.prepare()
+            r1 = runtime.rows['Q1']
+            r1['status'] = 'solving'
+            r1['next_call'] = {'tool': 'bg_job', 'args': {'action': 'status'}}
+            self.assertEqual(runtime.targets(r1), [])
+            self.assertGreater(runtime.step_cost(r1, 'tool')[0], 0.0)
+            r1['next_call'] = None
+            cio = runtime._get_reader('Q1', 'solve')
+            scope = runtime.content_scope(r1)
+            rec_bg = cio.call('bg_job', {'action': 'status'}, runtime.run_dir / 'Q1' / 'solve' / 'bg_st', allowed=scope, qid='Q1')
+            self.assertEqual(rec_bg['status'], 'ok')
+            self.assertTrue(rec_bg.get('media_id', '').startswith('bg_job:'))
+            self.assertTrue(cio.sources_intact(rec_bg))
+            r1['receipts']['solve'].append(rec_bg)
+            # Non-scalar run_python (empty _reason_values generator) must NOT auto-bind during closing!
+            raw_empty = runtime.run_dir / 'empty_py.json'
+            raw_eb = json.dumps({'result_origin': 'result.json', 'result': {'items': [1, 2]}, 'inputs': [{'id': 'ev'}]}).encode('utf-8')
+            raw_empty.write_bytes(raw_eb)
+            rec_empty = {'call_id': 'e' * 32, 'role': 'solve', 'qid': 'Q1', 'tool': 'run_python', 'status': 'ok', 'locator': 'exec',
+                         'raw_ref': str(raw_empty), 'sha256': hashlib.sha256(raw_eb).hexdigest(),
+                         'source_sha256': 'a' * 64, 'media_id': 'ev', 'args': {'files': ['ev']}}
+            r1['receipts']['solve'].append(rec_empty)
+            r1['closing'] = True
+            res_grace = runtime.accept(r1, {'action': {'answer': 0, 'confidence': 0.9, 'evidence': []}})
+            self.assertEqual(res_grace, 'replan', 'empty _reason_values generator must NOT falsely auto-bind')
+            # Real run_python returning numeric 0 + extra LLM keys + missing artifact/reason + dup evidence -> canonicalized cleanly!
+            raw_z = runtime.run_dir / 'zero_py.json'
+            raw_zb = json.dumps({'result_origin': 'result.json', 'result': {'answer': 0}, 'inputs': [{'id': 'ev'}]}).encode('utf-8')
+            raw_z.write_bytes(raw_zb)
+            rec_z = {'call_id': 'f' * 32, 'role': 'solve', 'qid': 'Q1', 'tool': 'run_python', 'status': 'ok', 'locator': 'exec',
+                     'raw_ref': str(raw_z), 'sha256': hashlib.sha256(raw_zb).hexdigest(),
+                     'source_sha256': 'a' * 64, 'media_id': 'ev', 'args': {'files': ['ev']}}
+            r1['receipts']['solve'].append(rec_z)
+            r1['closing'] = False
+            res_zero = runtime.accept(r1, {'action': {
+                'answer': 0, 'confidence': None, 'evidence': [rec_z['call_id'], rec_z['call_id']],
+                'extra_llm_note': 'strip_me',
+            }})
+            self.assertEqual(res_zero, 'candidate')
+            self.assertEqual(r1['solve']['answer'], '0')
+            self.assertEqual(r1['solve']['evidence'], [rec_z['call_id']])
+            self.assertTrue(pf_reason._candidate(r1['solve']))
+            # Verify decide() handles bg_job receipt sitting in solve_receipts without KeyError!
+            raw_zv = runtime.run_dir / 'zero_v.json'
+            raw_zvb = json.dumps({'result_origin': 'result.json', 'result': {'answer': 0}, 'inputs': [{'id': 'ev'}], 'v': 1}).encode('utf-8')
+            raw_zv.write_bytes(raw_zvb)
+            rec_zv = {'call_id': 'd' * 32, 'role': 'verify', 'qid': 'Q1', 'tool': 'run_python', 'status': 'ok', 'locator': 'exec',
+                      'raw_ref': str(raw_zv), 'sha256': hashlib.sha256(raw_zvb).hexdigest(),
+                      'source_sha256': 'a' * 64, 'media_id': 'ev', 'args': {'files': ['ev']}}
+            r1['solve']['confidence'] = 0.95
+            cand_zv = {'answer': '0', 'confidence': 0.95, 'evidence': [rec_zv['call_id']], 'artifact': {}, 'alternatives': [], 'reason': 'ok'}
+            dec_bg = pf_reason.decide(runtime.specs['Q1'], r1['solve'], cand_zv, r1['receipts']['solve'], [rec_zv])
+            self.assertEqual(dec_bg['status'], 'verified', dec_bg)
+        finally:
+            if getattr(runtime, 'async_jobs', None) is not None:
+                runtime.async_jobs.close()
             if getattr(runtime, 'sessions', None) is not None:
                 runtime.sessions.close()
             runtime.store.__exit__(None, None, None)

@@ -99,7 +99,7 @@ def _attach_dir_link(link_path: Path, target_dir: Path) -> bool:
 
 def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=True,
                  scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None,
-                 image_indexes=None):
+                 image_indexes=None, prestudy=None):
     """Copy authorized extracted materials into work/inputs and write manifest.
 
     lc_inputs are image paths read through the Artifact Access Layer (LovelyCarve)
@@ -266,16 +266,66 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
         doc['image_indexes'] = image_indexes
     if readonly_files:
         doc['readonly_files'] = readonly_files
+    if prestudy:
+        doc['prestudy'] = prestudy
     if meta_dir is not None and Path(meta_dir).is_dir():
         doc['meta_dir'] = str(Path(meta_dir))
     (inputs / 'manifest.json').write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding='utf-8')
     return manifest
 
 
+_LOCAL_TOOL_DIRS_CACHE: list[str] | None = None
+
+
+def _local_tool_path_dirs() -> list[str]:
+    """Resolve and cache parent directories of all registered local_tools executables."""
+    global _LOCAL_TOOL_DIRS_CACHE
+    if _LOCAL_TOOL_DIRS_CACHE is not None:
+        return _LOCAL_TOOL_DIRS_CACHE
+    dirs: list[str] = []
+    seen: set[str] = set()
+    try:
+        proj_root = Path(__file__).resolve().parents[1]
+        tools_dir = proj_root / 'tools'
+        if tools_dir.is_dir():
+            s = str(tools_dir.resolve())
+            seen.add(s.casefold())
+            dirs.append(s)
+        import pf_adapters
+        lt = pf_adapters.local_tool_paths(proj_root) or {}
+        for info in lt.values():
+            raw = info.get('path') if isinstance(info, dict) else str(info or '')
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                parent = str(p.parent.resolve())
+                key = parent.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    dirs.append(parent)
+    except Exception:
+        pass
+    _LOCAL_TOOL_DIRS_CACHE = dirs
+    return dirs
+
+
 def _env(extra=None):
     keep = ('PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'HOME',
             'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'PATHEXT', 'COMSPEC')
     env = {k: os.environ[k] for k in keep if k in os.environ}
+    # Inject all registered local_tools directories (hashcat, john, 7z, tshark, bkcrack, lovelycarve-cli, etc.)
+    # after existing system PATH so Windows system utilities are never shadowed while shutil.which() works out of the box.
+    tool_dirs = _local_tool_path_dirs()
+    if tool_dirs:
+        cur_path = env.get('PATH', '')
+        cur_seen = {p.strip().casefold() for p in cur_path.split(os.pathsep) if p.strip()}
+        add = [d for d in tool_dirs if d.casefold() not in cur_seen]
+        if add:
+            env['PATH'] = (cur_path + os.pathsep + os.pathsep.join(add)) if cur_path else os.pathsep.join(add)
+    proj_tools = Path(__file__).resolve().parents[1] / 'tools'
+    if proj_tools.is_dir():
+        env['PF_TOOLS_DIR'] = str(proj_tools.resolve())
     env.update(PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
     if extra:
         for k, v in extra.items():
@@ -388,6 +438,98 @@ def _outputs(work):
     return result
 
 
+def _win_job_create():
+    """Create a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (returns (kernel, job) or (None, None))."""
+    if os.name != 'nt':
+        return None, None
+    try:
+        import ctypes as ct
+        from ctypes import wintypes as wt
+
+        class _Limits(ct.Structure):
+            _fields_ = [('times', ct.c_int64 * 2), ('flags', wt.DWORD),
+                        ('working_sets', ct.c_size_t * 2), ('active', wt.DWORD),
+                        ('affinity', ct.c_size_t), ('priority', wt.DWORD),
+                        ('scheduling', wt.DWORD), ('io', ct.c_uint64 * 6),
+                        ('memory', ct.c_size_t * 4)]
+
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateJobObjectW.restype = wt.HANDLE
+        kernel.CreateJobObjectW.argtypes = [ct.c_void_p, wt.LPCWSTR]
+        job = wt.HANDLE(kernel.CreateJobObjectW(None, None))
+        if not job:
+            return None, None
+        limits = _Limits()
+        limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(job, 9, ct.byref(limits), ct.sizeof(limits)):
+            kernel.CloseHandle(job)
+            return None, None
+        return kernel, job
+    except Exception:
+        return None, None
+
+
+def _win_job_spawn(argv, *, cwd, env, stdout, stderr, stdin=subprocess.DEVNULL):
+    """Spawn a child process inside a Windows Job Object so every grandchild is killed on close."""
+    no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+    if os.name != 'nt':
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=stdin,
+                                stdout=stdout, stderr=stderr, start_new_session=True)
+        return proc, None, None
+    kernel, job = _win_job_create()
+    if job is None:
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=stdin,
+                                stdout=stdout, stderr=stderr, creationflags=no_win)
+        return proc, None, None
+    proc = None
+    try:
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=stdin,
+                                stdout=stdout, stderr=stderr,
+                                creationflags=no_win | 0x4)  # CREATE_SUSPENDED
+        resume = ct.WinDLL('ntdll').NtResumeProcess
+        resume.argtypes = [wt.HANDLE]
+        handle = wt.HANDLE(int(proc._handle))
+        assigned = bool(kernel.AssignProcessToJobObject(job, handle))
+        if resume(handle) != 0:
+            raise OSError('NtResumeProcess failed')
+        if not assigned:
+            kernel.CloseHandle(job)
+            return proc, None, None
+        return proc, kernel, job
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        try:
+            kernel.TerminateJobObject(job, 1)
+            kernel.CloseHandle(job)
+        except Exception:
+            pass
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=stdin,
+                                stdout=stdout, stderr=stderr, creationflags=no_win)
+        return proc, None, None
+
+
+def _win_job_close(kernel, job, *, terminate=True):
+    """Terminate all remaining descendant processes in the Job Object and close its handle."""
+    if kernel is None or job is None:
+        return
+    if terminate:
+        try:
+            kernel.TerminateJobObject(job, 1)
+        except Exception:
+            pass
+    try:
+        kernel.CloseHandle(job)
+    except Exception:
+        pass
+
+
 def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='python', source='', extra_env=None):
     """Run arbitrary Python/command in work; return bounded result metadata."""
     work = Path(work)
@@ -411,9 +553,8 @@ def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='pyt
     cancelled = False
     exit_code = None
     with stdout_path.open('wb') as out, stderr_path.open('wb') as err:
-        kw = dict(creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)) if os.name == 'nt' else {}
-        proc = subprocess.Popen(argv, cwd=str(cwd), env=_env(extra_env), stdin=subprocess.DEVNULL,
-                                stdout=out, stderr=err, start_new_session=(os.name != 'nt'), **kw)
+        proc, job_kernel, job_handle = _win_job_spawn(
+            argv, cwd=cwd, env=_env(extra_env), stdout=out, stderr=err, stdin=subprocess.DEVNULL)
         try:
             while True:
                 code = proc.poll()
@@ -422,14 +563,21 @@ def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='pyt
                     break
                 if check():
                     cancelled = True
+                    _win_job_close(job_kernel, job_handle, terminate=True)
+                    job_kernel = job_handle = None
                     _kill(proc)
                     break
                 if time.monotonic() - started > timeout:
                     timed_out = True
+                    _win_job_close(job_kernel, job_handle, terminate=True)
+                    job_kernel = job_handle = None
                     _kill(proc)
                     break
                 time.sleep(.025)
         finally:
+            # Always terminate any surviving grandchild processes (e.g., bf_worker.py / hashcat)
+            # when the tool turn ends so no orphan process outlives the run!
+            _win_job_close(job_kernel, job_handle, terminate=True)
             if proc.poll() is None:
                 _kill(proc)
     stdout, out_cut = _read_cap(stdout_path)
@@ -454,7 +602,7 @@ def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='pyt
 def execute(bridge, ids, work, *, kind='python', code='', timeout=DEFAULT_TIMEOUT,
             check=None, fresh=False, lc_inputs=None, alias_flat=True,
             scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None,
-            image_indexes=None):
+            image_indexes=None, prestudy=None, vc_mount_log=None):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     sdir = Path(scratch_dir) if scratch_dir else None
@@ -463,12 +611,14 @@ def execute(bridge, ids, work, *, kind='python', code='', timeout=DEFAULT_TIMEOU
                             alias_flat=alias_flat, scratch_dir=sdir,
                             mounted_roots=mounted_roots, meta_dir=meta_dir,
                             readonly_files=readonly_files,
-                            image_indexes=image_indexes)
+                            image_indexes=image_indexes, prestudy=prestudy)
     extra_env = {}
     if sdir is not None:
         extra_env['PF_SCRATCH_DIR'] = str(sdir.resolve())
     if meta_dir is not None:
         extra_env['PF_META_DIR'] = str(Path(meta_dir).resolve())
+    if vc_mount_log is not None:
+        extra_env['PF_VC_MOUNT_LOG'] = str(Path(vc_mount_log).resolve())
     result = run_process(code, work, timeout=timeout, check=check, kind=kind, source=code, extra_env=extra_env)
     result['inputs'] = manifest
     if sdir is not None:

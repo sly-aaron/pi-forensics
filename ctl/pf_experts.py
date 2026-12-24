@@ -226,9 +226,9 @@ def _text_of(spec):
 def _carrier_expert_for_disk_image(text: str) -> str:
     """Pick the best filesystem/OS entry expert when evidence is a mounted disk image."""
     t = str(text or '').casefold()
-    if any(k in t for k in ('iphone', 'ios', 'android', 'whatsapp', 'wechat', '微信', '手机备份', 'fc-01')):
+    if any(k in t for k in ('iphone', 'ios', 'android', 'whatsapp', 'wechat', '微信', '手机备份')):
         return 'mobile_app_db'
-    if any(k in t for k in ('windows', 'ntuser', 'registry', '注册表', 'evtx', 'mft', 'sam', 'c:\\', 'com-01')):
+    if any(k in t for k in ('windows', 'ntuser', 'registry', '注册表', 'evtx', 'mft', 'sam', 'c:\\')):
         return 'win_artifact'
     return 'server_db'
 

@@ -1,6 +1,8 @@
 # π-forensics 框架设计说明
 
-2026-12-22 · 框架设计文档（与运行手册分离）
+2026-12-24 · 框架设计文档（与运行手册分离）
+
+> **最新现役架构与运行逻辑全景（必读）**：见 [ARCHITECTURE-AND-RUNTIME-LOGIC.md](ARCHITECTURE-AND-RUNTIME-LOGIC.md)（完整覆盖 L0–L9 真实代码映射、`prepare → schedule → RPC执行 → tiered验证 → freeze` 端到端闭环、在线/离线模式差异与当前架构诊断）。
 
 本文讲**为什么这样设计、边界画在哪、核心分层架构与机制落地**。安装、命令、参数、日志位置见 [PROJECT-OVERVIEW-AND-RUNBOOK.md](PROJECT-OVERVIEW-AND-RUNBOOK.md)；并发与会话-专家专项架构见 [AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md](AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md)；分项进度状态见 [PROJECT-IMPLEMENTATION-STATUS.md](PROJECT-IMPLEMENTATION-STATUS.md)。
 

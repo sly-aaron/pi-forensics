@@ -225,8 +225,13 @@ class SessionManager:
                     # prevents single hard questions from burning 40%+ of 90-min capacity before
                     # all questions are swept; Pass 2 reopen restores full 16-tool / 10-min budget.
                     fs_tools = int(getattr(runtime, 'fast_sweep_tools', 0) or 0)
-                    cap_tools = fs_tools if fs_tools > 0 else 16
-                    cap_min = (5.0 if (fs_tools > 0 and fs_tools <= 10) else 10.0)
+                    gsz = int(getattr(runtime, 'group_size', 1) or 1)
+                    # Give the scout (first question) of each natural block full headroom in single-Q mode
+                    # so archive extraction / initial recon never gets choked at 10 tools.
+                    rb_list = (getattr(runtime, 'root_blocks', None) or {}).get(rb_id) or []
+                    is_scout = bool(gsz <= 1 and rb_list and rb_list[0] == q)
+                    cap_tools = (16 if is_scout else (fs_tools if fs_tools > 0 else 16))
+                    cap_min = (9.0 if is_scout else (5.0 if (fs_tools > 0 and fs_tools <= 10) else 10.0))
                     if bprof.get('soft_cost', 0):
                         bprof['soft_cost'] = min(float(bprof['soft_cost']), 24.0)
                     if bprof.get('hard_cost', 0):
@@ -816,27 +821,74 @@ class SessionManager:
             self._write_routing()
 
     def scale_group_budget(self, qid, group_k):
-        """Scale a group leader's solve budget by 1 + (k-1)*0.45 so k-question batches have fair headroom."""
+        """Give a k-question batch modest initial headroom without defeating Pass-1 fast-sweep."""
         k = max(1, int(group_k or 1))
         if k <= 1:
             return
-        factor = 1.0 + (k - 1) * 0.45
         with self._lock:
             rec = self.records.get((qid, 'solve'))
             if rec is None or rec.attempt > 0:
                 return
             bp = dict(rec.budget_profile or {})
             if not bp.get('_group_scaled'):
-                if bp.get('max_tool_calls'):
-                    bp['max_tool_calls'] = min(24, max(int(bp['max_tool_calls']), int(round(int(bp['max_tool_calls']) * factor))))
-                if bp.get('max_session_minutes'):
-                    bp['max_session_minutes'] = min(14.0, round(float(bp['max_session_minutes']) * factor, 1))
+                base_tc = int(bp.get('max_tool_calls') or 0)
+                if base_tc > 0:
+                    if base_tc <= 12:
+                        # Pass-1 fast-sweep: keep tight cap (e.g. 10 -> 14 for k=3) so a single hard Q cannot burn 19 tools
+                        bp['max_tool_calls'] = min(14, base_tc + 2 * (k - 1))
+                    else:
+                        factor = 1.0 + (k - 1) * 0.35
+                        bp['max_tool_calls'] = min(22, max(base_tc, int(round(base_tc * factor))))
+                base_min = float(bp.get('max_session_minutes') or 0)
+                if base_min > 0:
+                    if base_min <= 6.0:
+                        bp['max_session_minutes'] = min(7.0, round(base_min + 0.75 * (k - 1), 1))
+                    else:
+                        bp['max_session_minutes'] = min(13.0, round(base_min * (1.0 + (k - 1) * 0.35), 1))
+                cost_factor = 1.0 + (k - 1) * 0.25 if (base_tc and base_tc <= 12) else (1.0 + (k - 1) * 0.35)
                 if bp.get('soft_cost'):
-                    bp['soft_cost'] = round(float(bp['soft_cost']) * factor, 2)
+                    bp['soft_cost'] = round(float(bp['soft_cost']) * cost_factor, 2)
                 if bp.get('hard_cost'):
-                    bp['hard_cost'] = round(float(bp['hard_cost']) * factor, 2)
+                    bp['hard_cost'] = round(float(bp['hard_cost']) * cost_factor, 2)
                 bp['_group_scaled'] = k
                 rec.budget_profile = bp
+
+    def reward_group_progress(self, qid, solved_count=1):
+        """Grant modest bonus headroom when a batch leader lands partial sibling answers."""
+        n = max(1, int(solved_count or 1))
+        with self._lock:
+            rec = self.records.get((qid, 'solve'))
+            if rec is None or rec.attempt > 0:
+                return
+            bp = dict(rec.budget_profile or {})
+            if bp.get('max_tool_calls'):
+                bp['max_tool_calls'] = min(24, int(bp['max_tool_calls']) + 3 * n)
+            if bp.get('max_session_minutes'):
+                bp['max_session_minutes'] = min(14.0, round(float(bp['max_session_minutes']) + 1.5 * n, 1))
+            if bp.get('soft_cost'):
+                bp['soft_cost'] = round(float(bp['soft_cost']) + 6.0 * n, 2)
+            if bp.get('hard_cost'):
+                bp['hard_cost'] = round(float(bp['hard_cost']) + 10.0 * n, 2)
+            rec.budget_profile = bp
+
+    def grant_progress_grace(self, qid, role='solve', extra_tools=2, extra_minutes=1.5):
+        """Grant a one-time finishing grace when a question just made active tool progress."""
+        with self._lock:
+            rec = self.records.get((qid, role))
+            if rec is None:
+                return False
+            bp = dict(rec.budget_profile or {})
+            if bp.get('_progress_grace_used'):
+                return False
+            if bp.get('max_tool_calls'):
+                bp['max_tool_calls'] = int(bp['max_tool_calls']) + int(extra_tools)
+            if bp.get('max_session_minutes'):
+                bp['max_session_minutes'] = round(float(bp['max_session_minutes']) + float(extra_minutes), 1)
+            if bp.get('hard_cost'):
+                bp['hard_cost'] = round(float(bp['hard_cost']) + 6.0, 2)
+            bp['_progress_grace_used'] = True
+            rec.budget_profile = bp
+            return True
 
     def apply_verify_tier(self, qid, tier='full'):
         """Tighten verify session budget for Tier-B lightweight review in tiered verify mode."""

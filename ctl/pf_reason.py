@@ -365,7 +365,7 @@ def prompt(spec: dict, role: str, catalog: list, tools: dict, observations: list
     if content_mode:
         parts.append(
             '【工具与工作区】control.content.files 的 id 为文件 ID（content 工具传 file，run_python/run_command 的 files 传 ID 列表，省略默认全授权非镜像文件）；'
-            '大镜像(E01/RAW)先看 control.image_tree 与 inputs/manifest.json["image_indexes"]（已建本地 gzip 全盘目录索引 fs_index.jsonl.gz，搜文件直接读索引免 os.walk 挂载盘），传代码分析用 lc_files:[{"file":"镜像ID","path":"/part:N/..."}]（自动磁盘热缓存并成组附带 SQLite -wal/-shm），严禁将镜像 ID 放入 files。'
+            '大镜像(E01/RAW/VMDK/TAR)优先用 lc_analyze(action="find"|"tree"|"grep"|"rows"|"text"|"sqlite_*") 与 control.recon_summary/image_tree 直接检索（严禁逐层 lc_list 盲翻或对挂载盘 os.walk；仅旧版非 1.7 挂载才会额外提供 manifest.json["image_indexes"]），传代码分析用 lc_files:[{"file":"镜像ID","path":"/part:N/..."}]（自动磁盘热缓存并成组附带 SQLite -wal/-shm），严禁将镜像 ID 放入 files。'
             '命令用 python（非 python3）；同会话共享持久 scratch/，授权输入在 inputs/（manifest.json 含 mounted_roots 只读挂载、image_indexes 与 meta_dir）；截断回执用 read_ref(call_id,offset/limit/query) 翻看；'
             '看图识字优先用内置 view_image(file/lc_file/scratch_path,question) 直接调用多模态视觉（自动回退RapidOCR），时间戳换算/时差直接用内置 time_calc(value,unit,to_tz,diff_with)。\n'
         )
@@ -413,7 +413,7 @@ def _read_items(r):
     if r.get('tool')=='analyze_script':
         if set(body)!={'result','stats'}:raise ValueError('脚本原始结果结构无效')
         return [{'value':body['result']}]
-    if r.get('tool') in ('describe_content','probe_format','run_adapter','lc_analyze','read_ref','time_calc','view_image'):
+    if r.get('tool') in ('describe_content','probe_format','run_adapter','lc_analyze','read_ref','time_calc','view_image','bg_job'):
         return []
     if r.get('tool') in ('lc_path','lc_list'):
         # Directory listing JSON: rows are the listed entries; free mode
@@ -478,17 +478,20 @@ def _values(spec, r, items):
         result=items[0]['value'] if items else None
         answer_keys=('answer','value','result','final_answer')
         qid_key = str(spec.get('qid') or '').strip()
+        from_answers = False
         if isinstance(result, dict) and isinstance(result.get('answers'), dict) and qid_key:
             ans_map = result['answers']
             if qid_key in ans_map:
                 result = ans_map[qid_key]
+                from_answers = True
             else:
                 q_up = qid_key.upper()
                 for ak, av in ans_map.items():
                     if str(ak).strip().upper() == q_up:
                         result = av
+                        from_answers = True
                         break
-            if isinstance(result, dict) and any(k in result for k in answer_keys):
+            if from_answers and isinstance(result, dict) and any(k in result for k in answer_keys):
                 result = next(result[k] for k in answer_keys if k in result)
         if field is not None:
             if isinstance(result,dict):
@@ -503,6 +506,8 @@ def _values(spec, r, items):
                     else:return
             elif isinstance(result,list) and str(field).isdecimal() and 1<=int(field)<=len(result):
                 result=result[int(field)-1]
+            elif from_answers and (_scalar(result) or (type(result) in (int, float) and math.isfinite(result))):
+                pass
             else:return
         elif isinstance(result,dict):
             for key in answer_keys:
@@ -618,8 +623,13 @@ def check_format(spec,answer):
     fmt=spec.get('output_format')
     if not isinstance(fmt,str) or not fmt.strip():return None
     value=answer.strip();kind=spec.get('answer_type')
-    if kind in ('int','count','size') and not re.fullmatch(r'[+-]?\d+',value):return '整数格式'
-    if kind in ('amount','float','number') and not re.fullmatch(r'[+-]?\d+(?:\.\d+)?',value):return '数值格式'
+    is_choice_spec = (
+        spec.get('question_type') in ('single_choice', 'multi_choice', 'multiple_choice', 'choice')
+        and bool(re.fullmatch(r'[A-Ha-h](?:[\s,，、]*[A-Ha-h])*', value))
+    )
+    if not is_choice_spec:
+        if kind in ('int','count','size') and not re.fullmatch(r'[+-]?\d+',value):return '整数格式'
+        if kind in ('amount','float','number') and not re.fullmatch(r'[+-]?\d+(?:\.\d+)?',value):return '数值格式'
     want=re.search(
         r'(?:固定长度\s*\d+|长度\s*[=为]?\s*\d+|'
         r'(?<!保留)(?<!小数点后)(?<!精确到)\d+\s*位(?![\s]*(?:小数|系统|整数|端口|地址|掩码|进制|架构|操作)))',
@@ -702,7 +712,7 @@ def _candidate(c):
             and all(map(_nonempty, ids)) and len(set(ids)) == len(ids)
             and type(c['confidence']) in (float, int) and 0 <= c['confidence'] <= 1)
 def _cards(spec, role, candidate, receipts, seen, versions):
-    content_helpers = ('probe_format','run_adapter','lc_analyze','read_ref','time_calc','view_image')
+    content_helpers = ('probe_format','run_adapter','lc_analyze','read_ref','time_calc','view_image','bg_job')
     helper_ids = {r.get('call_id') for r in receipts
                   if isinstance(r, dict) and r.get('tool') in content_helpers}
     cited_all = set(candidate['evidence'])
@@ -712,12 +722,12 @@ def _cards(spec, role, candidate, receipts, seen, versions):
         raise ValueError('仅引用辅助回执，缺少可复核正文/执行回执')
     cards, observed = {}, set()
     free = spec.get('evidence_mode') == 'free'
-    content_tools = ('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref','time_calc','view_image')
+    content_tools = ('describe_content','read_content','read_table','query_table','analyze_script','run_python','run_command','lc_path','lc_list','lc_analyze','probe_format','run_adapter','read_ref','time_calc','view_image','bg_job')
     valid_content = set()
     for r in receipts:
         if r.get('status') != 'ok':
             continue
-        cid, mid = r['call_id'], r['media_id']
+        cid, mid = r['call_id'], r.get('media_id') or ''
         if (not _nonempty(cid) or cid in seen or r['raw_ref'] in seen
                 or r.get('role', role) != role or r.get('qid', spec['qid']) != spec['qid']):
             raise ValueError('重复或跨轮引用')
@@ -843,9 +853,9 @@ def _decide_core(spec: dict, solve: dict, verify: dict, solve_receipts: list[dic
         if fmt:
             return _result('insufficient', '格式约束未满足: ' + fmt, float(conf))
         if conf < 0.8:
-            # Mid-confidence solve (0.65..0.79) independently confirmed by high-confidence
+            # Mid-confidence solve (0.55..0.79) independently confirmed by high-confidence
             # blind verify (>=0.85) with exact recomputable receipts promotes to L2 verified_light.
-            if a_ok and b_ok and not has_alt and solve['confidence'] >= 0.65 and verify['confidence'] >= 0.85:
+            if a_ok and b_ok and not has_alt and solve['confidence'] >= 0.55 and verify['confidence'] >= 0.85:
                 pct = max(80, min(88, int(round(verify['confidence'] * 100)) - 7))
                 result = _result(
                     'verified_light',
@@ -925,7 +935,8 @@ def decide(spec: dict, solve: dict, verify: dict, solve_receipts: list[dict],
         if int(result.get('source_count') or 0) < 2:
             return _result('insufficient', 'verify_profile=cross_source 需要至少两个独立来源',
                            float(result.get('conf') or 0.))
-    if profile == 'time_normalized' and spec.get('answer_type') in ('time', 'datetime'):
+    is_choice_q = spec.get('question_type') in ('single_choice', 'multi_choice', 'multiple_choice', 'choice')
+    if profile == 'time_normalized' and spec.get('answer_type') in ('time', 'datetime') and not is_choice_q:
         ofmt = str(spec.get('output_format') or '').strip()
         qtxt_t = str(spec.get('text') or '')
         m_ex_t = re.search(r'[【\[（(]\s*(?:答案格式|格式示例|格式要求|输出格式)\s*[：:]\s*([^】\]）)\n]{2,60})', qtxt_t)
