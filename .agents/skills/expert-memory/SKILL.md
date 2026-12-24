@@ -12,14 +12,14 @@ description: 内存取证。适用于 Windows 内存镜像（.raw/.mem/.vmem）�
 
 ## 工具
 
-- `<PROGRAMS_DIR>`（**必须绝对路径**，cmd 的 `vol` 是显示卷标的内置命令）
+- `D:\Programs\Python\Python313\Scripts\vol.EXE`（**必须绝对路径**，cmd 的 `vol` 是显示卷标的内置命令）
 - 符号表已缓存（`%APPDATA%\volatility3`），首次分析会自动转 ISF
 - 静默：`-q` 关闭进度输出
 
 ## 常用命令
 
 ```bash
-VOL="<PROGRAMS_DIR>"
+VOL="D:\Programs\Python\Python313\Scripts\vol.EXE"
 IMG=<memory.raw>
 OUT=work/<QX>
 
@@ -51,7 +51,7 @@ MCP 等价：`mcp__pf-tools__memory_plugin(image, plugin)`。
 
 ## 其他内存工具（本机）
 
-- **MemProcFS 5.16.5**：`<FORENSIC_TOOL_PATH>`（挂载内存为文件系统，适合大规模浏览）
+- **MemProcFS 5.16.5**：`<TOOLS_DIR>/digital-forensics\Lovelymem_20251109\Tools\MemProcFs\MemProcFS.exe`（挂载内存为文件系统，适合大规模浏览）
 - **LovelyMem 2.4.5**：`...\LovelymemLuxe.exe`（GUI，含 MemProcFS）
 - **Volatility 2.6**：`...\autopsy\autopsy\Volatility\volatility_2.6_win64_standalone.exe`（旧插件）
 - **HRSword 6**：IR/rootkit/内存（GUI）

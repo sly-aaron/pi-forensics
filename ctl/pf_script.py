@@ -197,8 +197,9 @@ class _Eval:
         self.steps += cost
         if self.steps > MAX_STEPS:
             raise ScriptError('执行步数超限')
-        if self.steps % 1024 < cost:
-            self.check()
+        if self.steps == cost or self.steps % 1024 < cost:
+            if self.check():
+                raise ScriptError('已取消')
 
     def depth(self, env, depth):
         if depth > MAX_DEPTH:
@@ -348,7 +349,14 @@ class _Eval:
         return True
 
     def n_Subscript(self, node, env, depth):
-        value=self.eval(node.value,env,depth); index=self.eval(node.slice,env,depth)
+        value=self.eval(node.value,env,depth)
+        if isinstance(node.slice, ast.Slice):
+            lo = None if node.slice.lower is None else self.eval(node.slice.lower, env, depth)
+            hi = None if node.slice.upper is None else self.eval(node.slice.upper, env, depth)
+            st = None if node.slice.step is None else self.eval(node.slice.step, env, depth)
+            index = slice(lo, hi, st)
+        else:
+            index=self.eval(node.slice,env,depth)
         try:
             if isinstance(value,(str,list,tuple)):
                 if isinstance(index,slice):
@@ -386,6 +394,8 @@ class _Eval:
     def n_DictComp(self, node, env, depth):
         out={}
         for pair in self._comp(node,env,depth,pair=True):
+            if type(pair[0]) not in (str,int,float,bool,type(None)):
+                raise ScriptError('字典键必须为标量')
             out[pair[0]]=pair[1]
         return out
 
@@ -430,12 +440,20 @@ class _Eval:
                     if len(args)!=1: raise ScriptError('join 参数无效')
                     items=list(self._iter(args[0]))
                     if len(items)>MAX_ITEMS or not all(type(x) is str for x in items): raise ScriptError('join 参数无效')
+                    est = sum(len(x) for x in items) + len(target) * max(0, len(items) - 1)
+                    if est > MAX_STR: raise ScriptError('字符串过长')
                     out=target.join(items)
                     if len(out)>MAX_STR: raise ScriptError('字符串过长')
                     return out
                 if name in ('replace','split','rsplit','find','rfind','count','startswith','endswith'):
                     if not 1<=len(args)<=2 or not all(isinstance(a,(str,int)) and not isinstance(a,bool) for a in args):
                         raise ScriptError('方法参数类型无效')
+                    if name == 'replace' and len(args) >= 2 and isinstance(args[0], str) and isinstance(args[1], str):
+                        old_s, new_s = args[0], args[1]
+                        if len(new_s) > len(old_s):
+                            occ = target.count(old_s) if old_s else (len(target) + 1)
+                            if len(target) + occ * (len(new_s) - len(old_s)) > MAX_STR:
+                                raise ScriptError('字符串过长')
                 elif args:
                     raise ScriptError('方法参数数量无效')
                 out=getattr(target,name)(*args)
@@ -526,6 +544,7 @@ class _Eval:
             out={}
             for pair in items:
                 if not isinstance(pair,(list,tuple)) or len(pair)!=2: raise ScriptError('dict 项无效')
+                if type(pair[0]) not in (str,int,float,bool,type(None)): raise ScriptError('字典键必须为标量')
                 out[pair[0]]=pair[1]
             return out
         if name in ('any','all'):
@@ -547,9 +566,11 @@ class _Eval:
             return list(zip(*seqs))
         if name=='range':
             if not 1<=len(args)<=3 or kw or any(type(x) is not int for x in args): raise ScriptError('range 参数无效')
-            try: r=range(*args)
-            except ValueError: raise ScriptError('range 参数无效') from None
-            if len(r)>MAX_ITEMS: raise ScriptError('range 过大')
+            try:
+                r=range(*args)
+                if len(r)>MAX_ITEMS: raise ScriptError('range 过大')
+            except (ValueError, OverflowError):
+                raise ScriptError('range 过大或参数无效') from None
             return r
         raise ScriptError('函数不在白名单: '+name)
 

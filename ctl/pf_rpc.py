@@ -32,7 +32,7 @@ import threading
 import time
 from pathlib import Path
 
-from pf_session import SessionError, _check_rate, _object
+from pf_session import SessionError, _check_rate, _object, _unique
 
 
 class _PersistentProcess:
@@ -92,6 +92,12 @@ class _PersistentProcess:
                     proc.wait(timeout=1)
                 except Exception:
                     pass
+                for stream in (proc.stdin, proc.stdout):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
                 raise
             self._kernel, self._wt, self._job = kernel, wt, job
             self.proc = proc
@@ -120,6 +126,7 @@ class _PersistentProcess:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=0.5)
                 except Exception:
                     pass
             try:
@@ -129,8 +136,7 @@ class _PersistentProcess:
             self._job = None
         else:
             try:
-                if proc.poll() is None:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, OSError):
                 try:
                     proc.kill()
@@ -214,20 +220,20 @@ def _load_json_tolerant(raw_val: str):
     if not text:
         raise ValueError('empty')
     candidates = [text]
-    fixed_esc = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', text)
+    fixed_esc = re.sub(r'\\(["\\/bfnrtu])|\\', lambda m: m.group(0) if m.group(1) else r'\\\\', text)
     if fixed_esc != text:
         candidates.append(fixed_esc)
     for cand in candidates:
         try:
-            return json.loads(cand)
+            return json.loads(cand, object_pairs_hook=_unique)
         except ValueError:
             pass
         try:
-            return json.loads(cand, strict=False)
+            return json.loads(cand, strict=False, object_pairs_hook=_unique)
         except ValueError:
             pass
         try:
-            dec = json.JSONDecoder(strict=False)
+            dec = json.JSONDecoder(strict=False, object_pairs_hook=_unique)
             obj, end = dec.raw_decode(cand)
             rest = cand[end:].strip()
             if not rest or set(rest) <= {'}', ']'}:
@@ -594,11 +600,14 @@ class PiRpcSession:
 
     @property
     def alive(self):
-        return bool(self._tree is not None and self._tree.alive() and not self._closed)
+        tree = self._tree
+        return bool(tree is not None and tree.alive() and not self._closed)
 
     @property
     def pid(self):
-        return self._tree.proc.pid if self._tree is not None and self._tree.proc is not None else None
+        tree = self._tree
+        proc = tree.proc if tree is not None else None
+        return proc.pid if proc is not None else None
 
     # ----- lifecycle --------------------------------------------------------
     def start(self):
@@ -623,9 +632,18 @@ class PiRpcSession:
             except OSError:
                 self._stderr_handle = None
             tree = _PersistentProcess(command, cwd=directory, env=env, stderr=self._stderr_handle)
-            proc = tree.start()
+            try:
+                proc = tree.start()
+            except BaseException:
+                if self._stderr_handle is not None:
+                    try:
+                        self._stderr_handle.close()
+                    except Exception:
+                        pass
+                    self._stderr_handle = None
+                raise
             self._tree = tree
-            self._queue = queue.Queue()
+            self._queue = queue.Queue(maxsize=4096)
             self._reader = threading.Thread(target=self._read_loop, args=(proc, self._queue),
                                             name='pf-rpc-reader', daemon=True)
             self._reader.start()
@@ -634,17 +652,24 @@ class PiRpcSession:
             return proc
 
     def _read_loop(self, proc, q):
+        max_line = 16 * 1024 * 1024
         try:
             stream = proc.stdout
             while True:
-                line = stream.readline()
+                line = stream.readline(max_line + 1)
                 if not line:
+                    break
+                if len(line) > max_line and not line.endswith(b'\n'):
+                    q.put(('oversize', None))
                     break
                 q.put(('line', line))
         except Exception:
             pass
         finally:
-            q.put(('eof', None))
+            try:
+                q.put_nowait(('eof', None))
+            except Exception:
+                pass
 
     def _shutdown_locked(self):
         tree = self._tree
@@ -669,37 +694,51 @@ class PiRpcSession:
             self._shutdown_locked()
 
     def _send(self, record):
-        tree = self._tree
-        if tree is None or not tree.alive() or tree.proc is None or tree.proc.stdin is None:
-            raise SessionError('pi_error', 'rpc process exited')
         payload = json.dumps(record, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
         try:
             with self._lock:
+                tree = self._tree
+                if tree is None or not tree.alive() or tree.proc is None or tree.proc.stdin is None:
+                    raise SessionError('pi_error', 'rpc process exited')
                 tree.proc.stdin.write(payload)
                 tree.proc.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as exc:
+        except SessionError:
+            raise
+        except (BrokenPipeError, OSError, ValueError, AttributeError) as exc:
             raise SessionError('pi_error', 'rpc stdin write failed') from exc
 
     def _abort_quietly(self):
-        tree = self._tree
-        if tree is None or not tree.alive() or tree.proc is None or tree.proc.stdin is None:
-            return
         try:
-            tree.proc.stdin.write(b'{"type":"abort"}\n')
-            tree.proc.stdin.flush()
+            with self._lock:
+                tree = self._tree
+                if tree is None or not tree.alive() or tree.proc is None or tree.proc.stdin is None:
+                    return
+                tree.proc.stdin.write(b'{"type":"abort"}\n')
+                tree.proc.stdin.flush()
         except Exception:
             pass
+
+    def _drain_queue(self, q):
+        while q is not None:
+            try:
+                kind, _ = q.get_nowait()
+                if kind == 'eof':
+                    raise SessionError('pi_error', 'rpc process exited')
+            except queue.Empty:
+                break
 
     # ----- one prompt turn --------------------------------------------------
     def _process_record(self, rec, state, req_id, step_mode):
         kind = rec.get('type')
         if not isinstance(kind, str):
             raise SessionError('invalid_result')
+        if any(rec.get(k) in (429, '429') for k in ('status', 'statusCode', 'code')):
+            _check_rate(rec)
         if kind == 'response':
             if rec.get('id') == req_id or rec.get('id') is None:
                 if not rec.get('success'):
                     detail = rec.get('error') or rec.get('message') or ''
-                    _check_rate(str(detail))
+                    _check_rate(rec)
                     raise SessionError('pi_error', str(detail)[:300] or 'rpc prompt rejected')
                 data = rec.get('data') if isinstance(rec.get('data'), dict) else {}
                 if data.get('disposition') == 'handled':
@@ -707,21 +746,24 @@ class PiRpcSession:
                 state['response_ok'] = True
             return
         if kind == 'extension_error':
+            _check_rate(rec)
             raise SessionError('pi_error', str(rec.get('error') or 'extension_error')[:300])
         if kind in ('auto_retry_start', 'auto_retry_end'):
             detail = rec.get('errorMessage') or rec.get('finalError') or ''
             if detail:
-                _check_rate(str(detail))
-                if kind == 'auto_retry_end' and rec.get('success') is False:
-                    raise SessionError('pi_error', str(detail)[:300])
+                _check_rate(rec)
+            if kind == 'auto_retry_end' and rec.get('success') is False:
+                _check_rate(rec)
+                raise SessionError('pi_error', str(detail)[:300] or 'auto_retry_failed')
             return
         if kind and ('error' in kind or kind in ('rate_limited',)):
             detail = rec.get('error') or rec.get('errorMessage') or rec.get('message') or ''
-            _check_rate(str(detail))
+            _check_rate(rec)
             raise SessionError('pi_error', str(detail)[:300] or kind)
         if rec.get('error') or rec.get('errorMessage'):
-            _check_rate(str(rec.get('error') or rec.get('errorMessage')))
-            raise SessionError('pi_error', str(rec.get('errorMessage'))[:300])
+            detail = rec.get('error') or rec.get('errorMessage')
+            _check_rate(rec)
+            raise SessionError('pi_error', str(detail)[:300])
         if kind in ('tool_execution_start', 'tool_execution_end', 'tool_execution_update'):
             if step_mode:
                 raise SessionError('invalid_result', 'unexpected tool event')
@@ -741,7 +783,7 @@ class PiRpcSession:
             if msg.get('errorMessage') or reason in ('error', 'aborted'):
                 if reason == 'aborted' and state.get('aborted'):
                     return
-                _check_rate(str(msg.get('errorMessage') or reason))
+                _check_rate(msg)
                 raise SessionError('pi_error', str(msg.get('errorMessage') or reason)[:300])
             content = msg.get('content')
             if isinstance(content, list):
@@ -759,7 +801,7 @@ class PiRpcSession:
             if isinstance(msg, dict) and msg.get('role') == 'assistant':
                 if msg.get('errorMessage') or msg.get('stopReason') in ('error', 'aborted'):
                     if not (msg.get('stopReason') == 'aborted' and state.get('aborted')):
-                        _check_rate(str(msg.get('errorMessage') or msg.get('stopReason')))
+                        _check_rate(msg)
                         raise SessionError('pi_error', str(msg.get('errorMessage') or msg.get('stopReason'))[:300])
                 else:
                     state['turns'] += 1
@@ -774,6 +816,16 @@ class PiRpcSession:
                             state['last_text'] = text
                     elif step_mode:
                         raise SessionError('invalid_result', 'unexpected tool call')
+            elif isinstance(state['pending'], dict):
+                pend = state['pending']
+                state['turns'] += 1
+                _add_usage(state['usage'], pend.get('usage') or {})
+                if isinstance(pend.get('model'), str):
+                    state['actual']['model'] = pend.get('model')
+                if isinstance(pend.get('provider'), str):
+                    state['actual']['provider'] = pend.get('provider')
+                if pend.get('text') and not pend.get('has_tool'):
+                    state['last_text'] = pend['text']
             state['pending'] = None
             return
         if kind == 'agent_end':
@@ -784,6 +836,7 @@ class PiRpcSession:
                 for msg in reversed(messages):
                     if isinstance(msg, dict) and msg.get('role') == 'assistant':
                         if msg.get('errorMessage') or msg.get('stopReason') in ('error', 'aborted'):
+                            _check_rate(msg)
                             raise SessionError('pi_error', str(msg.get('errorMessage') or msg.get('stopReason'))[:300])
                         state['turns'] += 1
                         _add_usage(state['usage'], msg.get('usage') or {})
@@ -819,10 +872,13 @@ class PiRpcSession:
         start = time.monotonic()
         cancelled = cancelled or (lambda: False)
         deadline = start + max(0.05, float(timeout))
-        self._closed = False
-        if self._tree is None or not self._tree.alive():
-            if self.cwd is None and directory is not None:
+        with self._lock:
+            if self._closed:
+                raise SessionError('session_closed')
+            need_start = (self._tree is None or not self._tree.alive())
+            if need_start and self.cwd is None and directory is not None:
                 self.cwd = Path(directory)
+        if need_start:
             self.start()
         if not isinstance(prompt, str):
             raise SessionError('invalid_result', 'prompt must be text')
@@ -838,6 +894,10 @@ class PiRpcSession:
             with self._lock:
                 self._seq += 1
                 req_id = f'pf-{self._seq}'
+                q = self._queue
+            if q is None:
+                raise SessionError('pi_error', 'rpc process exited')
+            self._drain_queue(q)
             state = dict(pending=None, usage=_empty_usage(), turns=0, last_text=None,
                          actual={}, settled=False, response_ok=False, tool_events=[],
                          compactions=0, compaction_tokens_before=0,
@@ -853,11 +913,14 @@ class PiRpcSession:
                         raise SessionError('cancelled')
                     if remaining <= 0:
                         raise SessionError('timeout')
-                    kind, payload = self._queue.get(timeout=min(0.05, remaining))
+                    kind, payload = q.get(timeout=min(0.05, remaining))
                 except queue.Empty:
                     continue
+                if kind == 'oversize':
+                    raise SessionError('invalid_result', 'rpc line exceeded 16 MiB')
                 if kind == 'eof':
-                    code = self._tree.proc.poll() if self._tree and self._tree.proc else None
+                    tree = self._tree
+                    code = tree.proc.poll() if tree and tree.proc else None
                     raise SessionError('pi_error', f'rpc process exited ({code})')
                 try:
                     text = payload.decode('utf-8')
@@ -930,14 +993,24 @@ class PiRpcSession:
         with self._lock:
             self._seq += 1
             req_id = f'new-{self._seq}'
-        self._send({'id': req_id, 'type': 'new_session'})
+            q = self._queue
+        if q is None:
+            return False
+        try:
+            self._drain_queue(q)
+        except SessionError:
+            return False
+        try:
+            self._send({'id': req_id, 'type': 'new_session'})
+        except SessionError:
+            return False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                kind, payload = self._queue.get(timeout=0.05)
+                kind, payload = q.get(timeout=0.05)
             except queue.Empty:
                 continue
-            if kind == 'eof':
+            if kind in ('eof', 'oversize'):
                 return False
             try:
                 rec = _object(payload.decode('utf-8'))

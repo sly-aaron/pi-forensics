@@ -224,8 +224,9 @@ def _tree(command, **kwargs):
             yield proc
         finally:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
                 pass
             proc.wait()
 

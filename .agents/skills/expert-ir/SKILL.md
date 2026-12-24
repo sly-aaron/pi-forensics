@@ -14,13 +14,13 @@ description: 应急响应与主机痕迹。适用于 Windows 主机/内存的入
 
 | 工具 | 路径 | 用途 |
 |---|---|---|
-| SysinternalsSuite | `<TOOLS_DIR>` | autoruns/procdump/tcpview/pslist 等 |
-| HRSword | `<TOOLS_DIR>` | 火绒剑：进程/服务/驱动/网络 |
-| FullEventLogView | `<TOOLS_DIR>` | EVTX 快速查看 |
-| Chainsaw | `<FORENSIC_TOOL_PATH>` | EVTX 规则扫描（Sigma） |
-| Hayabusa | `<FORENSIC_TOOL_PATH>` | EVTX 检测/时间线 |
-| log2timeline / psort | `<FORENSIC_TOOL_PATH>` | plaso 超级时间线 |
-| LovelyHawk | `<TOOLS_DIR>` | 主机排查 |
+| SysinternalsSuite | `<TOOLS_DIR>\incident-response\SysinternalsSuite` | autoruns/procdump/tcpview/pslist 等 |
+| HRSword | `<TOOLS_DIR>\incident-response\HRSword\HRSword.exe` | 火绒剑：进程/服务/驱动/网络 |
+| FullEventLogView | `<TOOLS_DIR>\incident-response\fulleventlogview-x64\FullEventLogView.exe` | EVTX 快速查看 |
+| Chainsaw | `<TOOLS_DIR>/digital-forensics\chainsaw\chainsaw\chainsaw.exe` | EVTX 规则扫描（Sigma） |
+| Hayabusa | `<TOOLS_DIR>/digital-forensics\hayabusa\hayabusa-4.4.0-win-x64.exe` | EVTX 检测/时间线 |
+| log2timeline / psort | `<TOOLS_DIR>/digital-forensics\plaso\log2timeline.bat` | plaso 超级时间线 |
+| LovelyHawk | `<TOOLS_DIR>\incident-response\LovelyHawk_dev.exe` | 主机排查 |
 | Volatility2/3 | 见 expert-memory | 内存侧 |
 | Autopsy/dissect | 见 expert-windows | 磁盘侧 |
 
@@ -34,9 +34,9 @@ description: 应急响应与主机痕迹。适用于 Windows 主机/内存的入
 
 ```bash
 # Chainsaw：先看有哪些规则，再扫描导出的 EVTX 目录
-"<FORENSIC_TOOL_PATH>" hunt "work/<QX>/evtx" --rules "<FORENSIC_TOOL_PATH>"
+"<TOOLS_DIR>/digital-forensics\chainsaw\chainsaw\chainsaw.exe" hunt "work/<QX>/evtx" --rules "<TOOLS_DIR>/digital-forensics\chainsaw\chainsaw\rules"
 # Hayabusa：JSONL 时间线
-"<FORENSIC_TOOL_PATH>" csv-timeline -d "work/<QX>/evtx" -o "work/<QX>/hayabusa.csv" -w
+"<TOOLS_DIR>/digital-forensics\hayabusa\hayabusa-4.4.0-win-x64.exe" csv-timeline -d "work/<QX>/evtx" -o "work/<QX>/hayabusa.csv" -w
 
 ## 证据纪律
 

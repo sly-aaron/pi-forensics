@@ -53,11 +53,19 @@ CONTEXT_KEEP_TEXT = 240
 
 
 def read_status(task):
-    root = task / 'runtime'
-    try:
-        view = json.loads((root / 'status.json').read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return {'state': 'idle'}
+    root = Path(task) / 'runtime'
+    path = root / 'status.json'
+    view = None
+    for attempt in range(5):
+        try:
+            view = json.loads(path.read_text(encoding='utf-8'))
+            break
+        except FileNotFoundError:
+            return {'state': 'idle'}
+        except (PermissionError, OSError, ValueError):
+            if attempt == 4:
+                return {'state': 'idle'}
+            time.sleep(0.01 * (attempt + 1))
     if view['state'] == 'running':
         owner = Permit(root / 'owner.lock')
         if owner.acquire():
@@ -67,10 +75,11 @@ def read_status(task):
 
 
 def stop(task):
-    view = read_status(task)
+    task_p = Path(task)
+    view = read_status(task_p)
     if view['state'] != 'running':
         return view['state']
-    atomic(task / 'runtime' / ('stop-' + view['run_id']), {'requested': time.time()})
+    atomic(task_p / 'runtime' / ('stop-' + view['run_id']), {'requested': time.time()})
     return 'stop_requested'
 
 
@@ -115,8 +124,9 @@ def select(specs, task, questions=None, blocks=None):
     keys = set(specs)
     if blocks:
         ids = {b.upper() for b in ([blocks] if isinstance(blocks, str) else blocks)}
-        data = json.loads((task / 'blocks.json').read_text(encoding='utf-8-sig'))['blocks']
-        matched = [b for b in data if str(b['id']).upper() in ids]
+        raw_b = json.loads((Path(task) / 'blocks.json').read_text(encoding='utf-8-sig'))
+        data = raw_b.get('blocks', []) if isinstance(raw_b, dict) else (raw_b if isinstance(raw_b, list) else [])
+        matched = [b for b in data if isinstance(b, dict) and str(b.get('id', '')).upper() in ids]
         if {str(b['id']).upper() for b in matched} != ids:
             raise ValueError('未知板块')
         keys = {str(q).upper() for b in matched for q in b['questions']}
@@ -220,11 +230,15 @@ class Runtime:
         self.subblocks = {}
         self.question_subblock = {}
         self.root_blocks = {}
+        self.root_block_titles = {}
         self.question_root_block = {}
         self.block_recon_ready = set()
         self._dynamic_subblock_seq = {}
         self._callback_contexts = {}
         self._callback_lock = threading.Lock()
+        self._readers_lock = threading.Lock()
+        self._counters_lock = threading.Lock()
+        self._closed_early = False
         self._image_trees = {}
         self._local_image_trees = self._image_trees
         self._local_tree_lock = threading.Lock()
@@ -281,7 +295,7 @@ class Runtime:
                              tiered_fast_l2=0,tiered_light_verify=0,
                              freeze_reused_audits=0,freeze_replayed=0,
                              closing_nudges=0,token_cap_stops=0,
-                             dynamic_splits=0,straggler_detaches=0,work_steals=0,
+                             context_rotations=0,dynamic_splits=0,straggler_detaches=0,work_steals=0,
                              sessions_by_expert={})
         self.admitted=set()
 
@@ -424,6 +438,61 @@ class Runtime:
             except Exception:
                 continue
         return None
+
+    def _harvest_partial_clues_to_shared_facts(self, r, note=''):
+        """Auto-save partial forensic clues from a solve abstain/checkpoint into block shared_facts.json.
+
+        Strictly solve-only: verify sessions never read or write solve scratch/shared_facts.json.
+        """
+        if not isinstance(r, dict) or r.get('role') != 'solve' or not self.block_sessions:
+            return False
+        q = str(r.get('qid') or '').strip()
+        if not q:
+            return False
+        paths = []
+        summaries = []
+        for card in (r.get('receipts') or {}).get('solve') or []:
+            if not isinstance(card, dict) or card.get('status') not in ('ok', 'empty'):
+                continue
+            args = card.get('args') if isinstance(card.get('args'), dict) else {}
+            p = args.get('path')
+            if isinstance(p, str) and p.startswith('/') and p != '/' and p not in paths:
+                paths.append(p[:140])
+            sm = str(card.get('summary') or '').strip()
+            if sm and sm not in summaries:
+                summaries.append(sm[:160])
+        clean_note = re.sub(r'\s+', ' ', str(note or '')).strip()[:200]
+        if not clean_note and not paths and not summaries:
+            return False
+        entry = {}
+        if clean_note:
+            entry['note'] = clean_note
+        if paths:
+            entry['paths'] = paths[:5]
+        if summaries:
+            entry['last_obs'] = summaries[-2:]
+        sdir = self.session_scratch_dir(q, 'solve')
+        try:
+            sdir.mkdir(parents=True, exist_ok=True)
+            fp = sdir / 'shared_facts.json'
+            data = {}
+            if fp.is_file():
+                try:
+                    loaded = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            data[f'_partial_{q}'] = entry
+            # Keep at most 8 _partial_* entries so shared_facts.json stays compact.
+            pkeys = [k for k in data if str(k).startswith('_partial_')]
+            if len(pkeys) > 8:
+                for old_k in pkeys[:-8]:
+                    data.pop(old_k, None)
+            atomic(fp, data)
+            return True
+        except OSError:
+            return False
 
     def _verify_yield_rank(self, r):
         """Rank verify candidates by expected L3 conversion yield (higher = run first)."""
@@ -579,9 +648,12 @@ class Runtime:
                 )
         if r['role'] == 'solve' and self.model_mode == 'local':
             ctrl['local_efficiency_rule'] = (
-                '【离线效率模式】当前本地模型单步约15~25秒，严禁多轮单行脚本逐个查表名/列名/单字段！'
+                '【离线效率模式】当前本地模型单步约15~25秒，严禁多轮单行脚本逐个查表名/列名/单字段，更严禁连续多次 lc_list 逐层盲翻目录（inputs/manifest.json["mounted_roots"] 已有本地只读挂载盘时，1次 run_python 批量扫描目标子目录并落盘索引到 scratch/，但严禁对整盘 /tar: 或 /part:1 无限制 os.walk 导致60s超时——先列顶层目录再定向遍历 media/0、data/<包名>、property、Users、part_2 并加深度/数量上限）！'
                 '单次 run_python 必须合并探查多表多字段并提取目标数据；禁对 SOFTWARE/SYSTEM 整库递归 regipy walk（改用 get_key 精确路径或二进制关键词搜索再定位键，避免240s超时）；'
+                '大内存镜像/超大非镜像文件无需 files 暂存，直接用 files=[] 在 run_python 中读取 inputs/manifest.json["readonly_files"] 里的 original_path 分块流式读取；'
                 '大镜像文件经 lc_files 暂存或 lc-mount 读取后可顺手复制到 scratch/ 供同胞题复用；'
+                'AES加密ZIP必须用 pyzipper.AESZipFile（标准 zipfile 会报错），加密Office用 msoffcrypto；图片/身份证/截图 OCR 首选 RapidOCR（from rapidocr_onnxruntime import RapidOCR; res,_=RapidOCR()(img)，纯本地 ONNX 远强于 easyocr，空结果时试旋转90/180/270°、2x放大或裁剪）；'
+                '提交答案务必逐字严扣【答案格式：...】示例（如示例 4.25.0 只留三段版本号 3.10.0 不带 -1160.el7 后缀；问工具名不带 .zip/版本号；有多个恢复密钥/备份文件时须核对盘符/目标再取；FQDN/请求头/路径严格匹配示例标点与大小写）；'
                 '一旦脚本已算出答案（含单选字母 A/B/C/D），务必在同一次脚本末尾直接写 result.json({"answer":值}) 或末行 print(json.dumps({"answer":值})) 走 stdout-json，严禁只 print 纯文本导致二次补跑浪费 2 轮，争取 2~5 轮收敛本题。'
             )
         if r['role'] == 'solve' and r.get('reopen_hint'):
@@ -638,16 +710,18 @@ class Runtime:
                         p = '/' + p
                     root_paths.append(p)
             tree['/'] = root_paths[:8]
-            hot_dirs = {'users', 'home', 'etc', 'var', 'root', 'windows', 'opt', 'srv', 'mobile', 'logs'}
+            hot_dirs = {'users', 'home', 'etc', 'var', 'root', 'windows', 'opt', 'srv', 'www', 'mobile', 'logs', 'media', 'property', 'system', 'data'}
             user_parents = {'users', 'home'}
-            for rp in root_paths[:4]:
+            # Pass 1: record EVERY top-level partition root (/part:0, /part:1, /part:2, /tar:) FIRST
+            # so trimming inline control['image_tree'] never drops later partitions like /part:2!
+            pending_subdirs = []
+            for rp in root_paths[:6]:
                 try:
                     entries = lc.listdir(rp, limit=80) or []
                 except Exception:
                     continue
                 dirs_list = []
                 files_list = []
-                subdirs = []
                 for it in entries:
                     nm = str(it.get('name') or '').strip()
                     if not nm or nm.startswith('$') or nm in ('.', '..'):
@@ -657,65 +731,72 @@ class Runtime:
                     if is_dir:
                         dirs_list.append(nm + '/')
                         if nm.lower() in hot_dirs:
-                            subdirs.append((nm, rp.rstrip('/') + '/' + nm))
+                            pending_subdirs.append((nm, rp.rstrip('/') + '/' + nm))
                     else:
                         files_list.append(nm)
-                tree[rp] = dirs_list[:20] + files_list[:8]
-                for nm, sp in subdirs[:6]:
-                    try:
-                        sub_entries = lc.listdir(sp, limit=60) or []
-                    except Exception:
+                tree[rp] = dirs_list[:20] + files_list[:10]
+            # Pass 2: expand hot subdirs (persisted in full to meta/image_trees.json)
+            for nm, sp in pending_subdirs[:14]:
+                try:
+                    sub_entries = lc.listdir(sp, limit=60) or []
+                except Exception:
+                    continue
+                snames = []
+                for sit in sub_entries:
+                    snm = str(sit.get('name') or '').strip()
+                    if not snm or snm.startswith('$') or snm in ('.', '..'):
                         continue
-                    snames = []
-                    for sit in sub_entries:
-                        snm = str(sit.get('name') or '').strip()
-                        if not snm or snm.startswith('$') or snm in ('.', '..'):
-                            continue
-                        sk = str(sit.get('kind') or '')
-                        is_sdir = sk in ('dir', 'directory', 'folder')
-                        snames.append(snm + ('/' if is_sdir else ''))
-                        if is_sdir and nm.lower() in user_parents and snm.lower() not in ('public', 'default', 'default user', 'all users') and len(tree) < 16:
-                            up = sp + '/' + snm
-                            try:
-                                uent = lc.listdir(up, limit=40) or []
-                                tree[up] = [str(u.get('name') or '') + ('/' if str(u.get('kind') or '') in ('dir','directory','folder') else '')
-                                            for u in uent if str(u.get('name') or '') and not str(u.get('name') or '').startswith('$')][:20]
-                            except Exception:
-                                pass
-                    tree[sp] = snames[:25]
-                    if nm.lower() == 'windows' and len(tree) < 18:
-                        for win_sub in ('System32/config', 'System32/Tasks'):
-                            wp = sp + '/' + win_sub
-                            try:
-                                went = lc.listdir(wp, limit=30) or []
-                                if went:
-                                    tree[wp] = [str(w.get('name') or '') for w in went if str(w.get('name') or '') and not str(w.get('name') or '').startswith('$')][:16]
-                            except Exception:
-                                pass
-                    if nm.lower() == 'var' and len(tree) < 18:
-                        vp = sp + '/log'
+                    sk = str(sit.get('kind') or '')
+                    is_sdir = sk in ('dir', 'directory', 'folder')
+                    snames.append(snm + ('/' if is_sdir else ''))
+                    if is_sdir and nm.lower() in user_parents and snm.lower() not in ('public', 'default', 'default user', 'all users') and len(tree) < 24:
+                        up = sp + '/' + snm
                         try:
-                            vent = lc.listdir(vp, limit=30) or []
-                            if vent:
-                                tree[vp] = [str(v.get('name') or '') for v in vent if str(v.get('name') or '') and not str(v.get('name') or '').startswith('$')][:20]
+                            uent = lc.listdir(up, limit=40) or []
+                            tree[up] = [str(u.get('name') or '') + ('/' if str(u.get('kind') or '') in ('dir','directory','folder') else '')
+                                        for u in uent if str(u.get('name') or '') and not str(u.get('name') or '').startswith('$')][:20]
                         except Exception:
                             pass
+                tree[sp] = snames[:25]
+                if nm.lower() == 'windows' and len(tree) < 26:
+                    for win_sub in ('System32/config', 'System32/Tasks'):
+                        wp = sp + '/' + win_sub
+                        try:
+                            went = lc.listdir(wp, limit=30) or []
+                            if went:
+                                tree[wp] = [str(w.get('name') or '') for w in went if str(w.get('name') or '') and not str(w.get('name') or '').startswith('$')][:16]
+                        except Exception:
+                            pass
+                if nm.lower() == 'var' and len(tree) < 26:
+                    vp = sp + '/log'
+                    try:
+                        vent = lc.listdir(vp, limit=30) or []
+                        if vent:
+                            tree[vp] = [str(v.get('name') or '') for v in vent if str(v.get('name') or '') and not str(v.get('name') or '').startswith('$')][:20]
+                    except Exception:
+                        pass
         except Exception:
             pass
+        # Persist the FULL un-truncated tree to meta/image_trees.json before trimming the inline prompt copy.
+        full_tree = dict(tree)
+        inline_tree = dict(tree)
         try:
-            while len(tree) > 2 and len(json.dumps(tree, ensure_ascii=False, separators=(',', ':'))) > 2200:
-                tree.pop(next(reversed(tree)))
+            while len(inline_tree) > 2 and len(json.dumps(inline_tree, ensure_ascii=False, separators=(',', ':'))) > 2200:
+                inline_tree.pop(next(reversed(inline_tree)))
         except Exception:
             pass
         with self._local_tree_lock:
-            self._image_trees[source_name] = tree
-            snapshot = dict(self._image_trees)
-        if getattr(self, 'meta_dir', None) is not None and tree:
+            self._image_trees[source_name] = inline_tree
+            if not hasattr(self, '_image_trees_full'):
+                self._image_trees_full = {}
+            self._image_trees_full[source_name] = full_tree
+            snapshot = dict(self._image_trees_full)
+        if getattr(self, 'meta_dir', None) is not None and full_tree:
             try:
                 atomic(self.meta_dir / 'image_trees.json', snapshot)
             except OSError:
                 pass
-        return tree
+        return inline_tree
 
     _local_image_tree = _image_tree
 
@@ -738,13 +819,16 @@ class Runtime:
         questions = {}
         for q, r in {**self.previous, **self.rows}.items():
             dec = r.get('decision') or {}
-            questions[q] = dict(in_scope=q in self.keys, status=r['status'], reason=r['reason'], version=r['version'],
-                                answer=r['solve'].get('answer', ''), conf=dec.get('conf'),
-                                confidence_pct=dec.get('confidence_pct'), tier=dec.get('tier'),
-                                role=r['role'], turn=r['turn'], revision=r['revision'],cost=self.costs.get(q),
-                                tokens=self.q_tokens.get(q, 0), reopen_count=r.get('reopen_count', 0),
-                                token_cap_hit=bool(r.get('token_cap_hit', False)),
-                                checkpoint=r.get('checkpoint',False),gap=r.get('gap'))
+            qrow = dict(in_scope=q in self.keys, status=r['status'], reason=r['reason'], version=r['version'],
+                        answer=r['solve'].get('answer', ''), conf=dec.get('conf'),
+                        confidence_pct=dec.get('confidence_pct'), tier=dec.get('tier'),
+                        role=r['role'], turn=r['turn'], revision=r['revision'],cost=self.costs.get(q),
+                        tokens=self.q_tokens.get(q, 0), reopen_count=r.get('reopen_count', 0),
+                        token_cap_hit=bool(r.get('token_cap_hit', False)),
+                        checkpoint=r.get('checkpoint',False),gap=r.get('gap'))
+            if r.get('detail'):
+                qrow['detail'] = str(r['detail'])[:300]
+            questions[q] = qrow
         mounts={}
         if hasattr(self,'content') and self.content is not None:
             for name,lc in sorted(getattr(self.content,'_lc_sources',{}).items()):
@@ -757,15 +841,17 @@ class Runtime:
                 format_gaps=self.content.format_gaps()
         except Exception:
             format_gaps=[]
-        if getattr(self,'sessions',None) is not None:
-            try:
-                sm=self.sessions.summary()
-                for k,v in sm.items():
-                    if k!='mode': self.counters[k]=v
-                self.counters['sessions_active_peak']=max(int(self.counters.get('sessions_active_peak') or 0),
-                                                          int(sm.get('sessions_active') or 0))
-            except Exception:
-                pass
+        with self._counters_lock:
+            if getattr(self,'sessions',None) is not None:
+                try:
+                    sm=self.sessions.summary()
+                    for k,v in sm.items():
+                        if k!='mode': self.counters[k]=v
+                    self.counters['sessions_active_peak']=max(int(self.counters.get('sessions_active_peak') or 0),
+                                                              int(sm.get('sessions_active') or 0))
+                except Exception:
+                    pass
+            metrics_snapshot = dict(self.counters)
         self.view = dict(run_id=self.store.epoch, state=self.state, pid=os.getpid(),
                          total=len(self.keys), active=len(self.running), questions=questions,
                          done=sum(self.done(r) for r in self.rows.values()),
@@ -779,7 +865,7 @@ class Runtime:
                          harvest_active=bool(self.harvestfile.exists()),
                          started_at=self.started_at_iso,
                          elapsed_s=round(time.monotonic() - self.started, 2),
-                         metrics=self.counters, updated_at=datetime.now().isoformat(timespec='seconds'))
+                         metrics=metrics_snapshot, updated_at=datetime.now().isoformat(timespec='seconds'))
         if getattr(self,'sessions',None) is not None:
             try:
                 self.view['sessions']=self.sessions.public_state()
@@ -812,6 +898,14 @@ class Runtime:
                     cards.append((role, c.get('call_id'), c.get('tool'), c.get('sha256'), c.get('source_sha256')))
         return digest([row.get('candidate_hash'), sorted(cited), cards])
 
+    def _get_reader(self, qid, role):
+        with self._readers_lock:
+            meta = self.readers.get((qid, role))
+            if meta is None:
+                meta = ContentIO(self, self.content, self.run_dir, role)
+                self.readers[(qid, role)] = meta
+            return meta
+
     def valid(self, row, verified_sources=None, replay=False, check_sources=False):
         ctx = verified_sources if isinstance(verified_sources, dict) and isinstance(verified_sources.get('content_receipts'),dict) else None
         sources = {} if verified_sources is None else verified_sources
@@ -828,10 +922,7 @@ class Runtime:
         for role in ('solve','verify'):
             for receipt in row['receipts'][role]:
                 if receipt.get('tool') in CONTENT_TOOLS and 'role' in receipt:
-                    meta = self.readers.get((row['qid'],role))
-                    if meta is None:
-                        meta=ContentIO(self,self.content,self.run_dir,role)
-                        self.readers[(row['qid'],role)]=meta
+                    meta = self._get_reader(row['qid'], role)
                     if receipt.get('status') not in ('ok','empty'):
                         # Failed/timeout tool calls are retained for audit but never
                         # carry evidence; they must not invalidate later verified candidates.
@@ -859,8 +950,9 @@ class Runtime:
     def _source_lock_count(self, source):
         """Read-only content access shares the source lock; writers are rare."""
         src=self.content.studies.sources.get(source) or {}
-        if src.get('kind')=='image' or any(
-                lc and lc.image.endswith(src.get('path','')) for lc in self.content._lc_sources.values()):
+        src_path = str(src.get('path') or '')
+        if src.get('kind')=='image' or (src_path and any(
+                lc and lc.image.endswith(src_path) for lc in self.content._lc_sources.values())):
             return max(1, self.tools)
         return 1
 
@@ -972,19 +1064,67 @@ class Runtime:
                                  ('pf_runtime.py','pf_session.py','pf_reason.py','pf_media.py','pf_understand.py','pf_misc.py','pf_policy.py','pf_analysis.py','pf_content.py','pf_content_io.py','pf_bridge.py','pf_workbench.py','lc_bridge.py','pf_exec.py','pf_formats.py','pf_derive.py','pf_adapters.py','pf_experts.py','pf_session_manager.py','pf_rpc.py','pf_tool_gateway.py')]])
         self.expert_routing={}
         block_hints={}
+        # Parse blocks.json FIRST so root_blocks / question_root_block / root_block_titles
+        # are available when content_scope() runs inside expert_routing!
+        block_hints = {}
+        self.question_group = {}
+        self.question_heavy = {}
+        self.subblocks = {}
+        self.question_subblock = {}
+        self.root_blocks = {}
+        self.root_block_titles = {}
+        self.question_root_block = {}
+        self.block_recon_ready = set()
+        self._dynamic_subblock_seq = {}
+        raw_blocks = []
         try:
-            blocks_path=self.task/'blocks.json'
+            blocks_path = self.task / 'blocks.json'
             if blocks_path.is_file():
-                bdata=json.loads(blocks_path.read_text(encoding='utf-8-sig'))
-                brows=bdata.get('blocks',bdata) if isinstance(bdata,dict) else bdata
-                if isinstance(brows,list):
+                bdata = json.loads(blocks_path.read_text(encoding='utf-8-sig'))
+                brows = bdata.get('blocks', bdata) if isinstance(bdata, dict) else bdata
+                if isinstance(brows, list):
                     for blk in brows:
-                        if not isinstance(blk,dict): continue
-                        bt=' '.join(str(blk.get(k) or '') for k in ('title','expert'))
-                        for bq in (blk.get('questions') or []):
-                            block_hints[str(bq).upper()]=bt
+                        if not isinstance(blk, dict):
+                            continue
+                        bid = str(blk.get('id') or '').strip().upper()
+                        _rb_base = bid.split('-', 1)[0] if bid else ''
+                        root_bid = re.sub(r'^([A-Z]+\d+)[A-Z]+$', r'\1', _rb_base) if _rb_base else ''
+                        bexp = str(blk.get('expert') or '').lower()
+                        bt = ' '.join(str(blk.get(k) or '') for k in ('title', 'expert'))
+                        bqs = [str(bq).upper() for bq in (blk.get('questions') or []) if str(bq).upper() in self.specs]
+                        if bid and bqs:
+                            raw_blocks.append((bid, bqs))
+                        for qkey in bqs:
+                            block_hints[qkey] = bt
+                            if root_bid:
+                                self.question_group[qkey] = root_bid
+                            if bexp in ('media', 'video', 'ocr'):
+                                self.question_heavy[qkey] = 1
         except Exception:
             pass
+        by_root = {}
+        root_order = []
+        for bid, bqs in raw_blocks:
+            in_scope = [q for q in bqs if q in self.keys]
+            if not in_scope:
+                continue
+            _rb_base = bid.split('-', 1)[0] or bid
+            rb = re.sub(r'^([A-Z]+\d+)[A-Z]+$', r'\1', _rb_base) or _rb_base
+            if rb not in by_root:
+                by_root[rb] = []
+                root_order.append(rb)
+            for q in in_scope:
+                if q not in by_root[rb]:
+                    by_root[rb].append(q)
+                bh = block_hints.get(q)
+                if bh:
+                    prev_t = self.root_block_titles.get(rb, '')
+                    if bh not in prev_t:
+                        self.root_block_titles[rb] = (prev_t + ' ' + bh).strip()
+        for rb in root_order:
+            self.root_blocks[rb] = list(by_root[rb])
+            for q in by_root[rb]:
+                self.question_root_block[q] = rb
         try:
             for q,s in self.specs.items():
                 scoped_ids = [mid for mid in sorted(self.content_scope({'qid': q}))[:12] if mid in self.content._sources]
@@ -1009,30 +1149,6 @@ class Runtime:
             atomic(self.run_dir / 'expert-routing.json', self.expert_routing)
         except Exception:
             self.expert_routing={}
-        self.question_group={}
-        self.question_heavy={}
-        self.subblocks={}
-        self.question_subblock={}
-        raw_blocks=[]
-        try:
-            blocks_path=self.task/'blocks.json'
-            if blocks_path.is_file():
-                bdata=json.loads(blocks_path.read_text(encoding='utf-8-sig'))
-                brows=bdata.get('blocks',bdata) if isinstance(bdata,dict) else bdata
-                if isinstance(brows,list):
-                    for blk in brows:
-                        if not isinstance(blk,dict): continue
-                        bid=str(blk.get('id') or '').strip().upper()
-                        root_bid=bid.split('-',1)[0] if bid else ''
-                        bexp=str(blk.get('expert') or '').lower()
-                        bqs=[str(bq).upper() for bq in (blk.get('questions') or []) if str(bq).upper() in self.specs]
-                        if bid and bqs:
-                            raw_blocks.append((bid, bqs))
-                        for qkey in bqs:
-                            if root_bid: self.question_group[qkey]=root_bid
-                            if bexp in ('media','video','ocr'): self.question_heavy[qkey]=1
-        except Exception:
-            pass
         for q in self.specs:
             if q not in self.question_group:
                 rt_info=self.expert_routing.get(q) or {}
@@ -1042,32 +1158,6 @@ class Runtime:
                 rt_info=self.expert_routing.get(q) or {}
                 sel=[str(x).lower() for x in (rt_info.get('selected') or [])]
                 self.question_heavy[q]=1 if (sel and sel[0] in ('media','video','ocr')) else 0
-        # Build natural root blocks for Module C block sessions.
-        # Default (block_max_questions == 0): keep each natural root block (B1..B9)
-        # intact at startup (ZERO blind pre-splitting), and dynamically split ONLY on
-        # real runtime events (context pressure / straggler detach / post-recon work-stealing)
-        # while all sub-blocks of the same root block share ONE scratch/ directory.
-        self.root_blocks = {}
-        self.question_root_block = {}
-        self.block_recon_ready = set()
-        self._dynamic_subblock_seq = {}
-        by_root = {}
-        root_order = []
-        for bid, bqs in raw_blocks:
-            in_scope = [q for q in bqs if q in self.keys]
-            if not in_scope:
-                continue
-            rb = bid.split('-', 1)[0] or bid
-            if rb not in by_root:
-                by_root[rb] = []
-                root_order.append(rb)
-            for q in in_scope:
-                if q not in by_root[rb]:
-                    by_root[rb].append(q)
-        for rb in root_order:
-            self.root_blocks[rb] = list(by_root[rb])
-            for q in by_root[rb]:
-                self.question_root_block[q] = rb
         # Keep coherent natural root blocks intact unless caller explicitly specifies
         # a static chunk cap (block_max_questions > 0).
         if self.block_max_questions == 0 or self.model_mode == 'local' or self.block_max_questions >= 8:
@@ -1121,10 +1211,37 @@ class Runtime:
         self.meta_dir = self.run_dir / 'meta'
         try:
             self.meta_dir.mkdir(parents=True, exist_ok=True)
+            merged_local_tools = dict(self.local_tools or {})
+            for _tk, _tf in (
+                ('vc_mount', 'vc_mount.py'),
+                ('png_repair', 'png_repair.py'),
+                ('malware_triage', 'malware_triage.py'),
+                ('image_carrier', 'image_carrier.py'),
+                ('bitlocker_keys', 'bitlocker_keys.py'),
+                ('mft_query', 'mft_query.py'),
+                ('db_inventory', 'db_inventory.py'),
+                ('residual_scan', 'residual_scan.py'),
+                ('time_normalize', 'time_normalize.py'),
+            ):
+                _tp = project_root / 'tools' / _tf
+                if _tk not in merged_local_tools and _tp.is_file():
+                    merged_local_tools[_tk] = str(_tp)
+            for _tk, _env_key, _bin_name in (
+                ('diec', 'DIEC_BIN', 'diec'),
+                ('idat', 'IDAT_BIN', 'idat'),
+                ('jadx_abc', 'JADX_ABC_JAR', ''),
+            ):
+                if _tk in merged_local_tools:
+                    continue
+                _cand = os.environ.get(_env_key, '').strip()
+                if not _cand and _bin_name:
+                    _cand = shutil.which(_bin_name) or shutil.which(_bin_name + '.exe') or ''
+                if _cand and Path(_cand).is_file():
+                    merged_local_tools[_tk] = _cand
             atomic(self.meta_dir / 'tools_index.json', dict(
                 schema='pf-tools-index-v1',
                 adapters=self.adapters_view(),
-                local_tools=self.local_tools or {},
+                local_tools=merged_local_tools,
                 content_tools=CONTENT_TOOL_SPECS,
                 capabilities=self.capabilities_view(),
             ))
@@ -1244,6 +1361,8 @@ class Runtime:
                 r.get('ledgers',{}).pop('verify',None)
                 r['receipts']['verify'] = []
                 r.pop('decision', None)
+                for stale_k in ('verify_tier', '_audited_replay_sig', '_light_backup', 'gap', 'ready', 'token_cap_hit'):
+                    r.pop(stale_k, None)
             elif r['status'] in ('failed','blocked','solving','verifying'):
                 r.update(status='drafted' if r['role']=='verify' else 'pending', reason='', attempt=0)
             if r.pop('checkpoint',False):
@@ -1558,13 +1677,18 @@ class Runtime:
                                          'ledger', 'scratch_dir', 'meta_index', 'session',
                                          'shared_scratch_files', 'shared_scratch_note',
                                          'shared_facts', 'shared_facts_note',
-                                         'loaded_expert_playbook') if k in ctrl}
+                                         'loaded_expert_playbook',
+                                         'timezone_rule', 'harvest_notice', 'closing_notice',
+                                         'budget_warning', 'block_siblings', 'block_siblings_note') if k in ctrl}
         if bool(self.content._sources):
             disc = self.content.discovery()
             scoped = self.content_scope(r)
             if scoped and len(scoped) < len(self.content._sources):
                 disc = {'files': [f for f in disc['files'] if f['id'] in scoped], 'truncated': False}
             lean['content'] = disc
+        elif self.catalog:
+            scope_m = set(spec.get('media_ids') or [])
+            lean['catalog'] = [x for x in self.catalog if not scope_m or x.get('id') in scope_m][:12]
         payload = dict(
             session_id=rec.session_id,
             block_switch=True,
@@ -1576,13 +1700,19 @@ class Runtime:
             facts=facts,
             control=lean,
         )
-        text = (
+        prefix = (
             f'板块共享会话切换至下一题 {r["qid"]}（同板块前题为 {prev_qid}）：'
             '同源镜像目录树、工具契约与 scratch/ 中间产物均已保留在当前会话与工作区中，可直接复用已有发现与 scratch/ 文件。'
             '注意：严禁引用前题的 call_id 作为本题 evidence，请为本题独立执行工具并在同一次脚本内直接写入 result.json({"answer":值})（或末行 print JSON）后提交，避免只打印纯文本再补跑。'
             '只输出一个 JSON 对象（{"tool":...} / {"batch":[...]} / 最终答案 JSON），不加 Markdown 或额外解释。\n'
-            + json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
         )
+        text = prefix + json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+        if len(text.encode('utf-8')) > CONTEXT_LIMIT_BYTES or len(text) > CONTEXT_LIMIT_CHARS:
+            if isinstance(lean.get('content'), dict) and isinstance(lean['content'].get('files'), list):
+                lean['content'] = {'files': lean['content']['files'][:24], 'truncated': True}
+            if isinstance(lean.get('block_siblings'), list):
+                lean['block_siblings'] = lean['block_siblings'][:8]
+            text = prefix + json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
         return text
 
     def permits(self, row):
@@ -1637,8 +1767,14 @@ class Runtime:
 
     def _targets_for_call(self, row, call):
         if call['tool'] in ('run_python','run_command'):
-            files=call['args'].get('files') or sorted(self.content_scope(row))
-            return ['content:'+f for f in files]
+            args = call.get('args') or {}
+            raw_files = args.get('files')
+            files = sorted(self.content_scope(row)) if raw_files is None else list(raw_files)
+            lc_fids = [
+                lf['file'] for lf in (args.get('lc_files') or [])
+                if isinstance(lf, dict) and isinstance(lf.get('file'), str)
+            ]
+            return ['content:' + f for f in dict.fromkeys([*files, *lc_fids])]
         if self.is_content_call(call):
             args=call.get('args') or {}
             if call['tool']=='read_ref':
@@ -1646,7 +1782,7 @@ class Runtime:
             fid=args.get('file') or (args.get('lc_file') or {}).get('file') if isinstance(args.get('lc_file'),dict) else args.get('file')
             return ['content:'+str(fid or 'unknown')]
         if call['tool']=='locate_records':
-            page,_=self.locate_page(row)
+            page,_=self.locate_page(dict(row, next_call=call))
             return [item['id'] for item in page]
         return [call['args']['media_id']] if 'media_id' in (call.get('args') or {}) else []
 
@@ -1678,6 +1814,7 @@ class Runtime:
                     hits.append(dict(media_id=item['id'], locator=card['locator'], call_id=card['call_id']))
                 elif card['status'] != 'empty': errors += 1
             return dict(status='navigation', tool='locate_records', call_id=directory.name,
+                        args=dict(call['args']),
                         summary=encode(dict(matches=hits, errors=errors, scanned=len(sources),
                                             next_offset=next_offset, partial=bool(errors or next_offset))))
         if call['tool'] == 'catalog_page':
@@ -1699,6 +1836,7 @@ class Runtime:
             for x in matches:
                 x.setdefault('media_id', x.get('id'))
             return dict(status='navigation', tool='catalog_page', call_id=directory.name,
+                        args=dict(call['args']),
                         summary=encode({'total': len(matches), 'page': matches[offset:offset+8]}))
         if self.is_content_call(call):
             return self.invoke_content(row, call, directory)
@@ -1713,6 +1851,9 @@ class Runtime:
                 return dict(status='insufficient', reason='stale_evidence', conf=0.)
             profile=(self.sessions.verify_profile(row['qid'],'verify')
                      if getattr(self,'sessions',None) else None)
+            loaded_vp = row.get('_loaded_verify_profile')
+            if loaded_vp in ('time_normalized', 'cross_source') and profile in (None, '', 'independent_recompute'):
+                profile = loaded_vp
             dec = decide(self.specs[row['qid']], row['solve'], row['verify'],
                          row['receipts']['solve'], row['receipts']['verify'],
                          verify_profile=profile)
@@ -1794,7 +1935,7 @@ class Runtime:
             policy.validate(self.media,call['tool'],call['args'],self.allowed(row))
         if tool=='locate_records':
             query=call['args'].get('query')
-            sources,next_offset=self.locate_page(row)
+            sources,next_offset=self.locate_page(dict(row, next_call=call))
             hits=[]; errors=0
             for item in sources:
                 if self.cancelled(): return None
@@ -1803,6 +1944,7 @@ class Runtime:
                     hits.append(dict(media_id=item['id'],locator=card['locator'],call_id=card['call_id']))
                 elif card['status']!='empty': errors+=1
             return dict(status='navigation',tool='locate_records',call_id=directory.name,
+                        args=dict(call['args']),
                         summary=encode(dict(matches=hits,errors=errors,scanned=len(sources),
                                             next_offset=next_offset,partial=bool(errors or next_offset))))
         if tool=='catalog_page':
@@ -1821,11 +1963,11 @@ class Runtime:
                                             size=x.get('size'),kind=x.get('kind','content')))
             for x in matches:x.setdefault('media_id',x.get('id'))
             return dict(status='navigation',tool='catalog_page',call_id=directory.name,
+                        args=dict(call['args']),
                         summary=encode({'total':len(matches),'page':matches[offset:offset+8]}))
         if self.is_content_call(call):
             role=row['role']
-            engine=self.readers.setdefault((row['qid'],role),
-                                          ContentIO(self,self.content,self.run_dir,role))
+            engine=self._get_reader(row['qid'], role)
             return engine.call(tool,args,directory,allowed=self.content_scope(row),qid=row['qid'])
         return self.media.call(tool,args)
 
@@ -1840,27 +1982,32 @@ class Runtime:
             raise ValueError('unknown or unavailable tool')
         if not isinstance(args,dict):
             raise ValueError('tool args must be an object')
+        call=dict(tool=tool,args=args)
         if tool=='catalog_page' or tool=='locate_records':
             pass
         else:
             # Validation before acquiring permits keeps invalid model calls
             # cheap and returns actionable errors to Pi.
-            call=dict(tool=tool,args=args)
             if self.is_content_call(call):
                 self.content_authorize(row,call)
             else:
                 policy.validate(self.media,tool,args,self.allowed(row))
         with ctx['lock']:
-            if len(ctx['receipts'])>=ctx['max_tools']:
+            started_n = int(ctx.get('started', 0))
+            if started_n >= ctx['max_tools']:
                 raise ValueError('tool callback budget exhausted for this session')
+            ctx['started'] = started_n + 1
+            cb_idx = started_n + 1
         resources={**self.disks,'tools':self.tools}
-        mid=args.get('file')
-        if mid is None and isinstance(args.get('lc_file'),dict):
-            mid=args['lc_file'].get('file')
-        if isinstance(mid,str) and mid in self.content._sources:
-            src=self.content.raw_item(mid).get('source')
-            if src:
-                resources[self._source_lock_key(src)]=self._source_lock_count(src)
+        for target_id in self._targets_for_call(row, call):
+            if isinstance(target_id, str) and target_id.startswith('content:'):
+                fid = target_id[8:]
+                if fid in self.content._sources:
+                    src = self.content.raw_item(fid).get('source')
+                    if src:
+                        resources[self._source_lock_key(src)] = self._source_lock_count(src)
+            elif isinstance(target_id, str) and target_id:
+                resources[self._target_lock_key(target_id)] = 1
         held=None
         while not self.cancelled():
             held=self.pool.take(resources)
@@ -1868,8 +2015,10 @@ class Runtime:
             time.sleep(.05)
         if held is None:
             raise ValueError('cancelled')
+        cb_dir = ctx['directory'] / f'cb_{cb_idx}'
+        cb_dir.mkdir(parents=True, exist_ok=True)
         try:
-            card=self.execute_tool_card(row,tool,args,ctx['directory'])
+            card=self.execute_tool_card(row,tool,args,cb_dir)
         finally:
             for token in held:
                 token.release()
@@ -1880,17 +2029,29 @@ class Runtime:
         return self._public_receipt(card)
 
     def invoke_content(self,row,call,directory):
-        role=row['role'];engine=self.readers.setdefault((row['qid'],role),ContentIO(self,self.content,self.run_dir,role))
+        engine=self._get_reader(row['qid'], row['role'])
         return engine.call(call['tool'],call['args'],directory,allowed=self.content_scope(row),qid=row['qid'])
 
     def content_scope(self,row):
-        spec=self.specs[row['qid']];ids=spec.get('media_ids',[])
+        q=row['qid']; spec=self.specs[q]; ids=spec.get('media_ids',[])
         scope=set(self.content._sources)
         if not ids:
             # Auto-bind by question text so a question never sees all images.
             bound=self.content.bind_media(spec.get('text',''))
             named={mid for mid in scope if self.content.raw_item(mid).get('source') in bound}
             if named:return named
+            # Fallback: inherit block-level source binding from root block title + siblings
+            # so questions that omit "检材N" (e.g. B4 reverse / B5 pcap / B6 memdump)
+            # never cross-contaminate onto another disk/pcap source.
+            rb=getattr(self,'question_root_block',{}).get(q)
+            if rb:
+                parts=[getattr(self,'root_block_titles',{}).get(rb,'')]
+                for sq in (getattr(self,'root_blocks',{}).get(rb) or [])[:25]:
+                    stxt=str((self.specs.get(sq) or {}).get('text') or '')
+                    if stxt: parts.append(stxt[:300])
+                b_bound=self.content.bind_media(' '.join(parts))
+                b_named={mid for mid in scope if self.content.raw_item(mid).get('source') in b_bound}
+                if b_named:return b_named
         if ids:
             named={mid for mid in scope if mid in ids or self.content.raw_item(mid).get('source') in ids}
             if named: scope=named
@@ -1901,10 +2062,12 @@ class Runtime:
         return scope
 
     def content_authorize(self,row,call):
-        role=row['role'];engine=self.readers.setdefault((row['qid'],role),ContentIO(self,self.content,self.run_dir,role))
+        engine=self._get_reader(row['qid'], row['role'])
         engine.authorize(call['tool'],call['args'],self.content_scope(row))
 
-    def failure(self, r, code, retry_after=0):
+    def failure(self, r, code, retry_after=0, detail=''):
+        if detail and str(detail).strip() != str(code):
+            r['detail'] = str(detail).strip()[:500]
         if code == 'rate_limited':
             self.counters['rate_limited'] += 1
         if code == 'timeout' and r.get('closing') and self.model_mode == 'local':
@@ -2079,6 +2242,8 @@ class Runtime:
                 r.update(status='verified_light', decision=dec, reason=dec['reason'],
                          checkpoint=False, closing=False, next_call=None)
                 return 'verified_light'
+        if r.get('role') == 'solve' and not r.get('solve'):
+            self._harvest_partial_clues_to_shared_facts(r, note=f'checkpoint:{reason}')
         self._restore_solve_backup(r, f'checkpoint:{reason}')
         r.update(status='blocked',checkpoint=True,reason=reason,closing=False)
         return 'checkpoint'
@@ -2295,6 +2460,8 @@ class Runtime:
                 return self.checkpoint(r) if r.get('closing') else self.replan(r,'弃答须含 gap 和 reason')
             if self._restore_light_backup(r, f'abstain:{gap}'):
                 return 'verified_light'
+            if r.get('role') == 'solve':
+                self._harvest_partial_clues_to_shared_facts(r, note=f'abstain:{gap}: {action["reason"]}')
             self._restore_solve_backup(r, f'abstain:{gap}')
             r.update(status='insufficient',gap=gap,reason='abstained_'+gap,detail=str(action['reason'])[:500])
             return 'abstain'
@@ -2400,7 +2567,7 @@ class Runtime:
                 return 'replan'
             ans_str = str(action['answer']).strip()
             qtxt = str(spec.get('text') or '')
-            is_choice = (spec.get('question_type') in ('single_choice', 'multi_choice', 'choice')
+            is_choice = (spec.get('question_type') in ('single_choice', 'multi_choice', 'multiple_choice', 'choice')
                          or ('A.' in qtxt and 'B.' in qtxt)
                          or ('A、' in qtxt and 'B、' in qtxt)
                          or ('单选' in qtxt) or ('多选' in qtxt))
@@ -2520,16 +2687,20 @@ class Runtime:
         sizes=[]
         for mid in mids:
             if mid.startswith('content:'):
-                row=self.content.raw_item(mid[8:])
-                # LC image sources report the backing image size; never charge
-                # multi-GB image metadata as if it were staged bytes.
-                sizes.append(0 if row.get('lc') else row.get('size',8192))
+                cid=mid[8:]
+                row=self.content.raw_item(cid)
+                # LC image sources and unstageable/readonly_files (>64 MiB, e.g. 8.5GB .dmp)
+                # are accessed zero-copy; never charge multi-GB metadata as staged bytes.
+                is_zero_copy=bool(row.get('lc') or not self.content.stageable(cid))
+                sizes.append(0 if is_zero_copy else row.get('size',8192))
             else:
                 sizes.append(self.by_id.get(mid,{}).get('size',8192))
-        # Content staging is bounded; raw multi-GB image sizes must not block
-        # a question before the tool can report its bounded-read result.
+        # Keep per-step count & size surcharge bounded so multi-file directory sources
+        # (10-50 files) or 10-30 MiB binaries/pcaps never trigger instant budget death.
         mib=min(16.0,sum(sizes)/1048576)
-        return .3*max(1,len(mids))+.5*mib,mib
+        size_surcharge=min(1.0, 0.05*mib)
+        base_charge=min(1.5, .3*max(1,len(mids)))
+        return base_charge+size_surcharge,mib
 
     def is_reopenable(self, r):
         if self.reopen_limit <= 0:
@@ -2659,18 +2830,29 @@ class Runtime:
         policy.ledger(r)
         self.save(r, 'reopen')
 
-    def _maybe_dynamic_split_blocks(self, busy, solve_only_phase):
-        """Runtime dynamic block splitting (Events B & C) on natural root blocks.
+    def _record_dynamic_split_event(self, kind, **info):
+        """Append one lightweight observability record to run_dir/dynamic-splits.jsonl."""
+        try:
+            payload = dict(ts=round(time.time(), 3), kind=str(kind), **info)
+            path = self.run_dir / 'dynamic-splits.jsonl'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        except Exception:
+            pass
 
-        - Event B (Straggler Detach): if an active solve question in a block runs long
-          (>=12 turns, >=150s, or >=70% context trigger) while untouched siblings wait
-          behind it and worker capacity exists, detach ONLY the straggler onto its own
-          handle (keeping its live RPC process & KV-Cache intact!) so siblings unblock.
-        - Event C (Post-Recon Work-Stealing): ONLY after a natural block is recon_ready
-          (>=1 question completed solve, OR shared scratch/ has non-empty files + >=2 ok
-          tool receipts, OR a straggler detached) AND no untouched natural blocks remain,
-          steal waiting siblings into fresh dynamic sub-block handles sharing the SAME
-          natural-block scratch/ directory up to idle worker slots.
+    def _maybe_dynamic_split_blocks(self, busy, solve_only_phase):
+        """Runtime dynamic block splitting (Events C & B) on natural root blocks.
+
+        Order & invariants (shared by both online and local modes):
+        - Event C (Post-Recon Work-Stealing) runs FIRST whenever all natural root blocks
+          have started and idle solve capacity exists: steals trailing waiting siblings
+          from a recon_ready sub-block into a new dynamic sub-block (rb#D*) sharing the
+          SAME natural-block scratch/ directory, without disturbing the active warm handle.
+        - Event B (True Straggler Detach) runs SECOND as a safety valve ONLY if idle
+          capacity still remains and an active solve question is genuinely long-running
+          (turns/elapsed threshold — never raw context token count!), bounded by remaining
+          idle slots so it never over-detaches or starves Event C.
         """
         if not (self.block_sessions and getattr(self, 'sessions', None) is not None and self.workers > 1):
             return
@@ -2693,17 +2875,18 @@ class Runtime:
                     self.block_recon_ready.add(rb)
                     break
 
-        solve_target = min(self.workers, self.models or self.workers)
+        # Align solve_target with actual solve window/worker capacity (do not cap below
+        # question_window just because model_slots is 1 lower for tool I/O overlap).
+        solve_target = self.workers
+        if self.question_window > 0:
+            solve_target = min(solve_target, self.question_window)
+        elif self.models:
+            solve_target = min(solve_target, self.models)
         if self.sessions.session_slots > 0:
             s_cap, _ = self.sessions._role_limits()
             if s_cap is not None:
                 solve_target = min(solve_target, s_cap)
-        if self.question_window > 0:
-            solve_target = min(solve_target, self.question_window)
-        active_solve_recs = [
-            rec for rec in self.sessions.records.values()
-            if rec.active and rec.role == 'solve'
-        ]
+
         def _waiting_siblings(sb_id, exclude_q=None):
             out = []
             for sq in self.subblocks.get(sb_id) or []:
@@ -2718,51 +2901,22 @@ class Runtime:
                     out.append(sq)
             return out
 
-        trigger = self.sessions.compact_trigger_tokens()
-        if self.model_mode != 'local' and self.context_limit_tokens >= 256_000:
-            trigger = max(trigger, min(128_000, int(self.context_limit_tokens * 0.65)))
-        straggler_turns = 12 if self.model_mode == 'online' else 8
-        straggler_s = 150.0 if self.model_mode == 'online' else 180.0
+        def _idle_solve_slots():
+            active_cnt = sum(1 for rec in self.sessions.records.values() if rec.active and rec.role == 'solve')
+            unlaunched = sum(
+                1 for sb_id, members in self.subblocks.items()
+                if members and _waiting_siblings(sb_id)
+                and not any(rec.active and rec.role == 'solve' and rec.block_id == sb_id
+                            for rec in self.sessions.records.values())
+            )
+            return max(0, solve_target - active_cnt - unlaunched)
 
-        # 2. Event B: Detach long-running straggler holding up siblings when spare capacity exists.
-        if len(active_solve_recs) < solve_target:
-            for rec in list(active_solve_recs):
-                sb_id = rec.block_id
-                if not sb_id:
-                    continue
-                waiting = _waiting_siblings(sb_id, exclude_q=rec.qid)
-                if not waiting:
-                    continue
-                is_straggler = (
-                    rec.model_turns >= straggler_turns
-                    or rec.elapsed_s >= straggler_s
-                    or (trigger > 0 and rec.prompt_tokens_last >= int(trigger * 0.70))
-                )
-                if not is_straggler:
-                    continue
-                if self.sessions.detach_straggler(rec.qid):
-                    if sb_id in self.subblocks and rec.qid in self.subblocks[sb_id]:
-                        self.subblocks[sb_id] = [x for x in self.subblocks[sb_id] if x != rec.qid]
-                    self.question_subblock.pop(rec.qid, None)
-                    rb = getattr(rec, 'root_block_id', None) or self.question_root_block.get(rec.qid)
-                    if rb:
-                        self.block_recon_ready.add(rb)
-                    self.counters['straggler_detaches'] += 1
-                    self.counters['dynamic_splits'] += 1
-
-        # 3. Event C: Post-Recon Work-Stealing ONLY when all natural root blocks have started
-        #    and idle solve capacity remains.
-        active_solve_count = sum(1 for rec in self.sessions.records.values() if rec.active and rec.role == 'solve')
-        unlaunched_ready_sbs = sum(
-            1 for sb_id, members in self.subblocks.items()
-            if members and _waiting_siblings(sb_id)
-            and not any(rec.active and rec.role == 'solve' and rec.block_id == sb_id
-                        for rec in self.sessions.records.values())
-        )
-        idle_slots = max(0, solve_target - active_solve_count - unlaunched_ready_sbs)
+        idle_slots = _idle_solve_slots()
         if idle_slots <= 0:
             return
-        # Never steal workers away from an untouched natural root block that hasn't started yet!
+
+        # Never steal/split slots away from an untouched natural root block that hasn't started yet!
+        unstarted_runnable_root = False
         for rb, qids in self.root_blocks.items():
             has_started = any(
                 (rec := self.sessions.binding(q, 'solve')) is not None and (rec.active or rec.prompts_sent > 0)
@@ -2775,60 +2929,114 @@ class Runtime:
                 for q in qids
             )
             if has_runnable and not has_started:
-                return
+                unstarted_runnable_root = True
+                break
 
-        max_handles_per_root = max(2, min(solve_target, 5))
-        while idle_slots > 0:
-            best_choice = None
-            for sb_id, members in list(self.subblocks.items()):
-                if not members:
-                    continue
-                rb = self.question_root_block.get(members[0]) or sb_id.split('#', 1)[0]
-                if rb not in self.block_recon_ready:
-                    continue
-                waiting = _waiting_siblings(sb_id)
-                if not waiting:
-                    continue
-                sb_busy = any(
-                    rec.active and rec.role == 'solve' and rec.block_id == sb_id
-                    for rec in self.sessions.records.values()
+        # 2. Event C FIRST: Post-Recon Work-Stealing into stable dynamic sub-blocks (rb#D*)
+        #    while preserving every existing active warm handle untouched.
+        if not unstarted_runnable_root:
+            max_handles_per_root = max(2, min(solve_target, 4 if self.model_mode == 'local' else 5))
+            while idle_slots > 0:
+                best_choice = None
+                for sb_id, members in list(self.subblocks.items()):
+                    if not members:
+                        continue
+                    rb = self.question_root_block.get(members[0]) or sb_id.split('#', 1)[0]
+                    if rb not in self.block_recon_ready:
+                        continue
+                    waiting = _waiting_siblings(sb_id)
+                    if not waiting:
+                        continue
+                    sb_busy = any(
+                        rec.active and rec.role == 'solve' and rec.block_id == sb_id
+                        for rec in self.sessions.records.values()
+                    )
+                    if not sb_busy and len(waiting) < 2:
+                        continue
+                    steal_pool = waiting[1:] if (sb_busy and len(waiting) >= 2) else (waiting if sb_busy else waiting[1:])
+                    if not steal_pool:
+                        continue
+                    rb_total_live_sbs = sum(
+                        1 for s_id, mems in self.subblocks.items()
+                        if mems and (self.question_root_block.get(mems[0]) or s_id.split('#', 1)[0]) == rb
+                        and (any(rec.active and rec.role == 'solve' and rec.block_id == s_id
+                                 for rec in self.sessions.records.values())
+                             or bool(_waiting_siblings(s_id)))
+                    )
+                    if rb_total_live_sbs >= max_handles_per_root:
+                        continue
+                    cand = (len(steal_pool), -rb_total_live_sbs, sb_id, rb, steal_pool)
+                    if best_choice is None or cand[:2] > best_choice[:2]:
+                        best_choice = cand
+                if best_choice is None:
+                    break
+                _, _, sb_id, rb, steal_pool = best_choice
+                take_n = max(1, math.ceil(len(steal_pool) / (idle_slots + 1)))
+                # Steal from the tail so both original and dynamic sub-blocks keep contiguous question locality.
+                chosen = steal_pool[-take_n:]
+                seq = self._dynamic_subblock_seq.get(rb, 1) + 1
+                self._dynamic_subblock_seq[rb] = seq
+                new_sb = f'{rb}#D{seq}'
+                moved = self.sessions.steal_to_new_subblock(chosen, new_sb)
+                if not moved:
+                    break
+                moved_set = set(moved)
+                self.subblocks[sb_id] = [q for q in self.subblocks[sb_id] if q not in moved_set]
+                self.subblocks[new_sb] = list(moved)
+                for q in moved:
+                    self.question_subblock[q] = new_sb
+                self.counters['work_steals'] += 1
+                self.counters['dynamic_splits'] += 1
+                self._record_dynamic_split_event(
+                    'work_steal', root_block=rb, from_subblock=sb_id, to_subblock=new_sb,
+                    moved=list(moved), remaining_in_source=len(self.subblocks[sb_id]),
                 )
-                if not sb_busy and len(waiting) < 2:
-                    continue
-                steal_pool = waiting[1:] if (sb_busy and len(waiting) >= 2) else (waiting if sb_busy else waiting[1:])
-                if not steal_pool:
-                    continue
-                rb_total_live_sbs = sum(
-                    1 for s_id, mems in self.subblocks.items()
-                    if mems and (self.question_root_block.get(mems[0]) or s_id.split('#', 1)[0]) == rb
-                    and (any(rec.active and rec.role == 'solve' and rec.block_id == s_id
-                             for rec in self.sessions.records.values())
-                         or bool(_waiting_siblings(s_id)))
+                idle_slots -= 1
+
+        # 3. Event B SECOND (safety valve): ONLY if idle solve slots still remain (e.g. a block
+        #    is not yet recon_ready because its scout question is genuinely stuck), detach at most
+        #    idle_slots true stragglers without ever triggering on raw context token count.
+        if idle_slots <= 0:
+            return
+        straggler_turns = 14 if self.model_mode == 'online' else 12
+        straggler_s = 180.0 if self.model_mode == 'online' else 300.0
+        min_turns_for_time = 6
+        active_solve_recs = [
+            rec for rec in self.sessions.records.values()
+            if rec.active and rec.role == 'solve' and rec.block_id
+        ]
+        # Prefer detaching the longest-running true straggler first.
+        active_solve_recs.sort(key=lambda r: (r.elapsed_s, r.model_turns), reverse=True)
+        for rec in active_solve_recs:
+            if idle_slots <= 0:
+                break
+            if rec.qid in busy:
+                continue
+            sb_id = rec.block_id
+            if not sb_id:
+                continue
+            waiting = _waiting_siblings(sb_id, exclude_q=rec.qid)
+            if not waiting:
+                continue
+            by_turns = rec.model_turns >= straggler_turns
+            by_elapsed = rec.elapsed_s >= straggler_s and rec.model_turns >= min_turns_for_time
+            if not (by_turns or by_elapsed):
+                continue
+            if self.sessions.detach_straggler(rec.qid):
+                if sb_id in self.subblocks and rec.qid in self.subblocks[sb_id]:
+                    self.subblocks[sb_id] = [x for x in self.subblocks[sb_id] if x != rec.qid]
+                self.question_subblock.pop(rec.qid, None)
+                rb = getattr(rec, 'root_block_id', None) or self.question_root_block.get(rec.qid)
+                if rb:
+                    self.block_recon_ready.add(rb)
+                self.counters['straggler_detaches'] += 1
+                self.counters['dynamic_splits'] += 1
+                self._record_dynamic_split_event(
+                    'straggler_detach', qid=rec.qid, root_block=rb, from_subblock=sb_id,
+                    turns=rec.model_turns, elapsed_s=round(rec.elapsed_s, 1),
+                    reason='turns' if by_turns else 'elapsed', waiting_siblings=len(waiting),
                 )
-                if rb_total_live_sbs >= max_handles_per_root:
-                    continue
-                cand = (len(steal_pool), -rb_total_live_sbs, sb_id, rb, steal_pool)
-                if best_choice is None or cand[:2] > best_choice[:2]:
-                    best_choice = cand
-            if best_choice is None:
-                break
-            _, _, sb_id, rb, steal_pool = best_choice
-            take_n = max(1, math.ceil(len(steal_pool) / (idle_slots + 1)))
-            chosen = steal_pool[:take_n]
-            seq = self._dynamic_subblock_seq.get(rb, 1) + 1
-            self._dynamic_subblock_seq[rb] = seq
-            new_sb = f'{rb}#D{seq}'
-            moved = self.sessions.steal_to_new_subblock(chosen, new_sb)
-            if not moved:
-                break
-            moved_set = set(moved)
-            self.subblocks[sb_id] = [q for q in self.subblocks[sb_id] if q not in moved_set]
-            self.subblocks[new_sb] = list(moved)
-            for q in moved:
-                self.question_subblock[q] = new_sb
-            self.counters['work_steals'] += 1
-            self.counters['dynamic_splits'] += 1
-            idle_slots -= 1
+                idle_slots -= 1
 
     def schedule(self, executor):
         busy={job[0] for job in self.running.values()}
@@ -2842,6 +3050,18 @@ class Runtime:
         global_closing=(self.budget>=600 and (
             self.end-time.monotonic()<=min(300.0, self.budget*.1)
             or (self.cost_budget-self.counters['cost'])<=self.cost_budget*.1))
+        # Cascade failed/non-verified terminal dependencies BEFORE solve_first /
+        # question_window / reopen checks so dependent questions never deadlock the loop.
+        for q_dep in self.order:
+            r_dep = self.rows.get(q_dep)
+            if r_dep is None or q_dep in busy or self.done(r_dep):
+                continue
+            unmet_dep = [self.rows[d] for d in self.specs[q_dep]['deps'] if self.rows[d]['status'] != 'verified']
+            if unmet_dep and any(self.done(d) for d in unmet_dep):
+                # Only block permanently once no unmet terminal dep can still be reopened.
+                if not any(self.done(d) and self.is_reopenable(d) for d in unmet_dep):
+                    r_dep.update(status='blocked', reason='上游事实未验证: ' + ','.join(d['qid'] for d in unmet_dep))
+                    self.save(r_dep, 'blocked')
         solve_only_phase = False
         harvest_active = self.harvestfile.exists()
         if harvest_active:
@@ -2856,11 +3076,14 @@ class Runtime:
                 if rh['status'] in ('blocked', 'insufficient') and hreason not in ('evaluation_scope_excluded', 'waiting_capability', 'waiting_evidence') and not hreason.startswith('上游事实未验证'):
                     if not any(self.rows[d]['status'] != 'verified' for d in self.specs[qh]['deps']):
                         rh['_harvest_retried'] = True
+                        self.costs[qh] = max(0.0, self.costs.get(qh, 0.0) - self.floor * 0.5)
                         rh.update(status='pending', role='solve', next_call=None, turn=0, attempt=0,
                                   reason='', closing=False,
                                   reopen_hint='立即收尾保底模式：请尽快提取核心证据并提交当前最优候选答案。')
-                        rh.pop('checkpoint', None)
-                        rh.pop('deferred', None)
+                        for k_pop in ('checkpoint', 'deferred', 'gap', 'ready', 'audit_pending'):
+                            rh.pop(k_pop, None)
+                        rh.get('ledgers', {}).pop('solve', None)
+                        policy.ledger(rh)
                         if getattr(self, 'sessions', None) is not None:
                             self.sessions.reset_for_reopen(qh, roles=('solve',), fallback_expert='open_ended',
                                                            reason='harvest_retry', budget_scale=0.5)
@@ -2877,7 +3100,7 @@ class Runtime:
                 solve_only_phase = True
                 self.schedule_phase = 'harvest_answers'
                 for rr in unanswered:
-                    if rr['status'] == 'solving' and not rr.get('closing'):
+                    if rr['qid'] not in busy and rr['status'] == 'solving' and not rr.get('closing'):
                         ok_cnt = sum(1 for c in (rr.get('receipts') or {}).get('solve') or [] if c.get('status') == 'ok')
                         if rr.get('turn', 0) >= 3 or ok_cnt >= 2:
                             rr['closing'] = True
@@ -2890,9 +3113,14 @@ class Runtime:
 
         if not harvest_active:
             if self.resolved_schedule == 'solve_first' and self.mode == 'all':
+                # Only count runnable/active solve work so a dependency-blocked pending question
+                # never prevents its upstream dependency from entering verify_sweep.
                 has_unsolved = any(
-                    rr['status'] in ('pending', 'solving')
-                    for rr in self.rows.values() if not self.done(rr)
+                    rr['status'] == 'solving' or (
+                        rr['status'] == 'pending'
+                        and not any(self.rows[d]['status'] != 'verified' for d in self.specs[qu]['deps'])
+                    )
+                    for qu, rr in self.rows.items() if not self.done(rr)
                 )
                 verify_reserve_ratio = (0.08 if (self.verify_mode == 'tiered' and self.model_mode == 'local')
                                         else (0.15 if self.verify_mode == 'tiered' else 0.35))
@@ -2948,6 +3176,22 @@ class Runtime:
                 rr=self.rows.get(q)
                 if rr is None or self.done(rr) or (solve_only_phase and rr['status'] == 'drafted'):
                     self.active_questions.discard(q)
+            # Evict any unstarted pending solve question whose shared sub-block handle is
+            # already held by another active sibling so it never clogs question_window slots.
+            if self.block_sessions and getattr(self, 'sessions', None) is not None:
+                held_solve_sbs = {
+                    rec.block_id for rec in self.sessions.records.values()
+                    if rec.active and rec.role == 'solve' and rec.attempt == 0 and rec.block_id
+                }
+                for q in list(self.active_questions):
+                    if q in busy:
+                        continue
+                    rr = self.rows.get(q)
+                    rec = self.sessions.binding(q, 'solve')
+                    if (rr is not None and rr.get('role') == 'solve' and rr.get('status') == 'pending'
+                            and rec is not None and not rec.active and rec.attempt == 0
+                            and rec.block_id and rec.block_id in held_solve_sbs):
+                        self.active_questions.discard(q)
             if not global_closing and len(self.active_questions)<self.question_window:
                 if self.question_window==1:
                     cands1 = [
@@ -2975,16 +3219,38 @@ class Runtime:
                             if isinstance(hkey,str) and hkey.startswith('blk:'):
                                 warm_blocks.add(hkey[4:])
                     active_by_group={}
+                    active_solve_sbs=set()
                     for aq in self.active_questions:
                         gk=gmap.get(aq,'')
                         active_by_group[gk]=active_by_group.get(gk,0)+1
+                        if self.block_sessions and (ar := self.rows.get(aq)) is not None and ar.get('role') == 'solve':
+                            arec = self.sessions.binding(aq, 'solve') if getattr(self, 'sessions', None) is not None else None
+                            asb = arec.block_id if (arec is not None and arec.attempt == 0) else (gmap.get(aq) if arec is None else None)
+                            if asb:
+                                active_solve_sbs.add(asb)
+                    def _cand_solve_sb(cq):
+                        if not self.block_sessions or self.rows[cq].get('role') != 'solve':
+                            return None
+                        crec = self.sessions.binding(cq, 'solve') if getattr(self, 'sessions', None) is not None else None
+                        if crec is not None:
+                            return crec.block_id if crec.attempt == 0 else None
+                        return gmap.get(cq)
                     candidates=[q for q in self.order
                                 if q not in self.active_questions
                                 and (rr:=self.rows.get(q)) is not None and not self.done(rr)
                                 and not (solve_only_phase and rr['status'] == 'drafted')
                                 and not any(self.rows[d]['status']!='verified' for d in self.specs[q]['deps'])]
                     while len(self.active_questions)<self.question_window and candidates:
-                        best=min(candidates, key=lambda q:(
+                        # In block_sessions mode, never admit a 2nd solve question from a sub-block
+                        # that already occupies a window slot (it would block on sessions.acquire()
+                        # and starve dynamically stolen sub-blocks from entering active_questions).
+                        admissible = [
+                            q for q in candidates
+                            if (csb := _cand_solve_sb(q)) is None or csb not in active_solve_sbs
+                        ]
+                        if not admissible:
+                            break
+                        best=min(admissible, key=lambda q:(
                             -self._verify_yield_rank(self.rows[q]) if self.rows[q].get('role') == 'verify' else 0,
                             active_by_group.get(gmap.get(q,''),0),
                             0 if (gmap.get(q,'') in warm_blocks and active_by_group.get(gmap.get(q,''),0)==0) else 1,
@@ -2994,9 +3260,46 @@ class Runtime:
                         self.active_questions.add(best)
                         gk=gmap.get(best,'')
                         active_by_group[gk]=active_by_group.get(gk,0)+1
+                        bsb = _cand_solve_sb(best)
+                        if bsb:
+                            active_solve_sbs.add(bsb)
                         candidates.remove(best)
             elif global_closing and not self.active_questions and not self.running:
-                self.end=time.monotonic()
+                # Before checkpointing remaining questions as blocked:global_closing,
+                # promote any already-drafted high-confidence tiered candidates via
+                # zero-model local replay so completed solve answers are not discarded.
+                for rr in self.rows.values():
+                    if not self.done(rr):
+                        if (self.verify_mode == 'tiered' and rr.get('status') == 'drafted'
+                                and isinstance(rr.get('solve'), dict)
+                                and str(rr['solve'].get('answer') or '').strip()):
+                            sp = self.specs[rr['qid']]
+                            s_conf = float(rr['solve'].get('confidence') or 0.0)
+                            if (sp.get('evidence_mode') == 'free' and s_conf >= 0.80
+                                    and not rr['solve'].get('alternatives')
+                                    and not _reason_check_format(sp, str(rr['solve'].get('answer') or ''))):
+                                try:
+                                    if self.valid(rr, replay=True):
+                                        pct = min(89, max(78, int(round(s_conf * 92))))
+                                        dec = {
+                                            'status': 'verified_light',
+                                            'reason': 'tiered_closing_replayed_l2',
+                                            'conf': round(s_conf, 3),
+                                            'confidence_pct': pct,
+                                            'tier': 'L2',
+                                            'source_count': 1,
+                                        }
+                                        rr.update(status='verified_light', role='solve', closing=False,
+                                                  decision=dec, reason='tiered_closing_replayed_l2',
+                                                  verify_tier='fast_l2',
+                                                  _audited_replay_sig=self._replay_sig(rr))
+                                        self.counters['tiered_fast_l2'] += 1
+                                        self.save(rr, 'tiered_fast_l2')
+                                        continue
+                                except Exception:
+                                    pass
+                        self.save(rr, self.checkpoint(rr, 'global_closing'))
+                self._closed_early = True
                 return
         for q,r in self.rows.items():
             if q in busy or self.done(r) or time.time()<r.get('ready',0): continue
@@ -3037,20 +3340,19 @@ class Runtime:
                 else:
                     self.save(r,self.checkpoint(r))
                 continue
+            has_fmt_grace = bool(r.get('_fmt_grace'))
             if self.max_question_tokens > 0:
                 eff_tok_cap = (max(self.max_question_tokens, int(r.get('_solve_tokens_at_submit') or 0) + 350_000)
                                if r['role'] == 'verify' else self.max_question_tokens)
                 if self.q_tokens.get(q, 0) >= eff_tok_cap:
                     r['token_cap_hit'] = True
                     if kind == 'tool':
-                        if r.pop('_fmt_grace', False):
-                            pass
-                        else:
+                        if not has_fmt_grace:
                             r.update(closing=True, deferred=r['next_call'], next_call=None)
                             self.counters['token_cap_stops'] += 1
                             self.save(r, 'close_token_cap')
                             continue
-                    elif kind == 'model' and not r.get('closing') and not r.get('_fmt_grace'):
+                    elif kind == 'model' and not r.get('closing') and not has_fmt_grace:
                         r['closing'] = True
                         self.counters['token_cap_stops'] += 1
             if disk_low:
@@ -3068,23 +3370,23 @@ class Runtime:
                 sb=self.sessions.budget_state(q,role_now)
                 if sb.get('over'):
                     if kind=='tool':
-                        if r.pop('_fmt_grace', False):
-                            pass
-                        else:
+                        if not has_fmt_grace:
                             r.update(closing=True,deferred=r['next_call'],next_call=None)
                             self.save(r,'close_session_budget')
                             continue
-                    elif kind=='model' and not r.get('closing') and not r.get('_fmt_grace'):
+                    elif kind=='model' and not r.get('closing') and not has_fmt_grace:
                         r['closing']=True
             held=self.permits(r)
             if held is None:
                 unavailable.add(key)
                 continue
+            prev_sess_active = bool(getattr(self, 'sessions', None) is not None and self.sessions.is_active(q, role_now))
             if getattr(self,'sessions',None) is not None and not self.sessions.acquire(q,role_now):
                 for t in held: t.release()
-                unavailable.add(('session',role_now))
                 continue
             try:
+                if kind == 'tool' and has_fmt_grace:
+                    r.pop('_fmt_grace', None)
                 start=time.monotonic()
                 delay=start-self.queued.pop(q)
                 if kind=='model':
@@ -3094,7 +3396,7 @@ class Runtime:
                     near=(min(per,remaining)<2 or self.calls[q]+1>=self.cap or calls<=1 or
                           self.costs[q]>=self.cost_cap*.9 or remaining<=self.cost_budget*.1 or
                           self.end-time.monotonic()<=min(300.0, self.budget*.1))
-                    if book['switches']>=2 or near or (role_cost>=allowance and not any(x['gain'] for x in book['signals'])):
+                    if (not has_fmt_grace) and (book['switches']>=2 or near or (role_cost>=allowance and not any(x['gain'] for x in book['signals']))):
                         r['closing']=True
                     self.calls[q]+=1; self.admitted.add(q)
                     if r.get('closing'): self.counters['final_calls']+=1
@@ -3113,6 +3415,11 @@ class Runtime:
                 f=executor.submit(self.invoke,r,directory)
                 self.running[f]=(q,token,held,kind,start)
             except BaseException:
+                if getattr(self, 'sessions', None) is not None and not prev_sess_active:
+                    try:
+                        self.sessions.release(q, role_now, 'idle', 'submit_failed')
+                    except Exception:
+                        pass
                 for t in held:t.release()
                 raise
             self.counters[kind+'_calls']+=1
@@ -3151,11 +3458,11 @@ class Runtime:
             if exc.code=='rate_limited': outcome='rate_limited';retry_after=exc.retry_after or 0
             if exc.code in ('pi_error', 'rate_limited') and getattr(self, 'sessions', None) is not None:
                 self.sessions.refund_transient_step(q, r['role'], kind, float(r.get('charge') or 0.0), elapsed)
-            self.failure(r,exc.code,retry_after)
+            self.failure(r, exc.code, retry_after, detail=str(exc))
         except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
             code=str(exc) if isinstance(exc,ValueError) else type(exc).__name__
             if code=='invalid_action':event=self.replan(r,code)
-            else:self.failure(r,code[:160])
+            else:self.failure(r, code[:160], detail=str(exc))
         finally:
             try:
                 if kind=='model':
@@ -3170,9 +3477,11 @@ class Runtime:
     def loop(self):
         with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix='pf') as executor:
             try:
-                while not self.cancelled():
+                while not self.cancelled() and not self._closed_early:
                     self.schedule(executor)
                     self.publish()
+                    if self._closed_early:
+                        return
                     if self.running:
                         ready, _ = wait(list(self.running), timeout=.1, return_when=FIRST_COMPLETED)
                         if ready:

@@ -12,10 +12,10 @@ description: 文档取证。适用于 PDF、Office（docx/xlsx/pptx）、压缩�
 ## 工具（本机）
 
 - Python：`fitz`（PyMuPDF）、`oletools`（0.60.2）、`zipfile`
-- **oledump.py**：`<FORENSIC_TOOL_PATH>`（OLE 结构/宏）
-- **FileLocator Pro 8.2**：`<FORENSIC_TOOL_PATH> Pro8.2.2766.x64\FileLocatorPro.exe`（全文索引/GUI）
+- **oledump.py**：`<TOOLS_DIR>/digital-forensics\oledump\oledump.py`（OLE 结构/宏）
+- **FileLocator Pro 8.2**：`<TOOLS_DIR>/digital-forensics\FileLocator Pro8.2.2766.x64\FileLocatorPro.exe`（全文索引/GUI）
 - **tesseract OCR**：`...\autopsy\autopsy\Tesseract-OCR\tesseract.exe`
-- 7z：`<PROGRAMS_DIR>`
+- 7z：`D:\Programs\7-Zip\7z.exe`
 - disk.py：若文档在镜像内，先 `extract` 到任务目录再解析
 
 ## 常用命令
@@ -32,8 +32,8 @@ for i, page in enumerate(doc):
 # Office 宏
 python -I -m oletools.olevba <file.docm>
 # 压缩包列表/解压到 work
-"<PROGRAMS_DIR>" l <archive>
-"<PROGRAMS_DIR>" x <archive> -owork/<QX>/unpacked
+"D:\Programs\7-Zip\7z.exe" l <archive>
+"D:\Programs\7-Zip\7z.exe" x <archive> -owork/<QX>/unpacked
 ```
 
 ## 判断要点

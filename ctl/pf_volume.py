@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import time
 from typing import NamedTuple
@@ -68,8 +69,25 @@ def _local(value):
     return path
 
 
+_MACOS_SYSTEM_LINKS = {'/tmp': 'private/tmp', '/var': 'private/var', '/etc': 'private/etc'}
+
+
+def _is_macos_system_link(part, info):
+    if sys.platform != 'darwin' or not stat.S_ISLNK(info.st_mode):
+        return False
+    expected = _MACOS_SYSTEM_LINKS.get(str(part))
+    if not expected:
+        return False
+    try:
+        return os.readlink(part) == expected and part.stat().st_uid == 0 and stat.S_ISDIR(part.stat().st_mode)
+    except OSError:
+        return False
+
+
 def _checked(path, directory=False):
     info = path.lstat()
+    if directory and _is_macos_system_link(path, info):
+        return path.stat()
     if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400 or
             not (stat.S_ISDIR(info.st_mode) if directory else
                  stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
@@ -208,10 +226,7 @@ class _Tsk:
                 yield int(part.addr), int(part.start) * block, int(part.len) * block
 
     def filesystem(self, offset):
-        try:
-            fs = self.tsk.FS_Info(self.image, offset=offset)
-        except OSError:
-            fs = self.tsk.FS_Info(self.image, offset=offset, dir_meta=self.tsk.TSK_FS_META_TYPE_DIR)
+        fs = self.tsk.FS_Info(self.image, offset=offset)
         return fs, int(fs.info.root_inum), int(fs.info.ftype)
 
     def entries(self, fs, inode, raw=False):

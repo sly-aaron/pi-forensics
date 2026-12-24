@@ -101,10 +101,17 @@ class Pool:
 
     def _model_state(self, key):
         # One atomic replacement publishes both the window and the deadline.
-        try:
-            state = json.loads((self.root / (digest(key) + '.until')).read_text(encoding='utf-8'))
-        except FileNotFoundError:
-            return {'until': 0.0}
+        path = self.root / (digest(key) + '.until')
+        for attempt in range(5):
+            try:
+                state = json.loads(path.read_text(encoding='utf-8'))
+                break
+            except FileNotFoundError:
+                return {'until': 0.0}
+            except (PermissionError, OSError, ValueError):
+                if attempt == 4:
+                    return {'until': 0.0}
+                time.sleep(0.01 * (attempt + 1))
         if not isinstance(state, dict):  # Legacy numeric deadline from defer().
             return {'until': float(state)}
         return state

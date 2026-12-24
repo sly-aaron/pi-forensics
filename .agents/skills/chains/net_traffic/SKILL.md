@@ -12,7 +12,7 @@ description: 流量分析链。适用于 pcap/pcapng/cap、USBpcap、NetFlow；�
 
 ## 主路径
 
-0. **镜像内嵌流量包先定位（磁盘镜像必做）**：若授权检材是 Linux/Windows/手机磁盘镜像（如树莓派 `IMG-LINUX-02`）而非裸 `.pcap`，先在挂载根目录检索全部 `*.pcap` / `*.pcapng` / `*.cap`（重点 `/home/*/Desktop`、`/root`、`/tmp`、`/var`、下载目录及 `bash_history`）；定位后一次性提取 HTTP POST/DNS/DHCP/会话汇总落盘到共享 `scratch/`，供同板块后续题目复用。
+0. **镜像内嵌流量包先定位（磁盘镜像必做）**：若授权检材是 Linux/Windows/手机磁盘镜像（如树莓派 `WKH-03`）而非裸 `.pcap`，先在挂载根目录检索全部 `*.pcap` / `*.pcapng` / `*.cap`（重点 `/home/*/Desktop`、`/root`、`/tmp`、`/var`、下载目录及 `bash_history`）；定位后一次性提取 HTTP POST/DNS/DHCP/会话汇总落盘到共享 `scratch/`，供同板块后续题目复用。
 1. **协议层次统计**：`tshark -z io,phs`，记录协议分布与异常协议。
    → 产出：协议分布、异常协议。
 2. **会话重组**：`tshark -z conv,tcp`，找 Top 会话、非标端口、长连接。

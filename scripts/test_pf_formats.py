@@ -62,7 +62,7 @@ class FormatProbeTests(unittest.TestCase):
         self.assertEqual(fmt.probe_bytes(b'EVF\x09\x0d\x0a\xff\x00' + b'\0' * 20, 'a.e01')['artifact_kind'], 'ewf_image')
         probe = fmt.probe_bytes(b'\x7fELF' + b'\0' * 20, 'a.out')
         reg = pf_adapters.default_registry()
-        if reg.describe()['available_count'] == 0:
+        if not reg.has_capability('binary_strings'):
             reg = pf_adapters.AdapterRegistry(toolbox={'tools': {'strings': {'path': sys.executable, 'iface': 'cli'}}}, tool_paths={})
         annotated = fmt.annotate_registry(probe, reg)
         self.assertIn('binary_strings', annotated['available_capabilities'])
@@ -107,8 +107,9 @@ class FormatProbeTests(unittest.TestCase):
 class AdapterRegistryTests(unittest.TestCase):
     def registry(self, **kw):
         reg = pf_adapters.AdapterRegistry(**kw)
-        if not kw and reg.describe()['available_count'] == 0:
-            syn = {k: {'path': sys.executable, 'iface': 'cli'} for k in ('exiftool', 'sevenzip', 'regipy', 'strings')}
+        needed = ('exiftool', 'sevenzip', 'regipy', 'strings')
+        if not kw and not all((reg.get(k) or {}).get('available') for k in needed):
+            syn = {k: {'path': sys.executable, 'iface': 'cli'} for k in needed}
             return pf_adapters.AdapterRegistry(toolbox={'tools': syn}, tool_paths={})
         return reg
 
@@ -215,6 +216,22 @@ class ExpertPackageTests(unittest.TestCase):
         self.assertEqual(selected[0], 'win_artifact', selected)
         forced = pf_experts.prompt_payload(spec, forced_expert='open_ended')
         self.assertEqual(forced['selected'], ['open_ended'])
+
+    def test_audit_bitlocker_ooxml_doctype_pe_and_utf8_tail(self):
+        import pf_formats as fm
+        bl = b'\xeb\x58\x90-FVE-FS-' + b'\x00' * 501
+        self.assertEqual(fm.probe_bytes(bl, 'vol.bin')['artifact_kind'], 'disk_image')
+        docx = b'PK\x03\x04' + b'\x00' * 26 + b'[Content_Types].xml'
+        self.assertEqual(fm.probe_bytes(docx, 'report.docx')['artifact_kind'], 'office_document')
+        html = b'<!DOCTYPE HTML><html><body>ok</body></html>'
+        self.assertEqual(fm.probe_bytes(html, 'index.htm')['artifact_kind'], 'html_document')
+        pe = bytearray(600)
+        pe[0:2] = b'MZ'
+        pe[128:132] = b'PE\x00\x00'
+        pe[510:512] = b'\x55\xaa'
+        self.assertEqual(fm.probe_bytes(bytes(pe), 'sample.exe')['artifact_kind'], 'pe_executable')
+        utf8_cut = ('取证日志测试记录\n' * 10).encode('utf-8')[:-1]
+        self.assertEqual(fm.probe_bytes(utf8_cut, 'note.log')['artifact_kind'], 'text')
 
 
 if __name__ == '__main__':

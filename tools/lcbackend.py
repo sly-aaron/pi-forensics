@@ -1,24 +1,70 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""LovelyCarve CLI 后端（只读，支持 1.7.x 与 1.3.x 自动兼容）。
+"""LovelyCarve 只读后端（支持 lovelycarve-cli 1.7.x / 1.3.x，以及 PyPI `lovelycarve` Python 库）。
 
-优点：Rust CLI，E01/VMDK/VHDX/raw/TAR 统一，单次 ls/cat/stat/hash ~0.10-0.25s；
+优点：Rust 引擎，E01/VMDK/VHDX/raw/TAR 统一，跨平台支持 Windows / Linux / macOS；
 路径首段用 /part:N 或 /tar:（根列表中的卷 ID），其余与镜像内路径一致。
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import posixpath
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
 
-_LC_CANDIDATES = (
-    Path(r"lovelycarve-cli"),
-    Path(r"lovelycarve-cli"),
-)
-LC = next((p for p in _LC_CANDIDATES if p.exists()), _LC_CANDIDATES[0])
+_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _find_lc_cli() -> Path | None:
+    cands: list[Path] = []
+    env_p = os.environ.get("PF_LOVELYCARVE_CLI")
+    if env_p:
+        cands.append(Path(env_p))
+    try:
+        tp = _ROOT / "config" / "tool_paths.json"
+        if tp.is_file():
+            raw = (json.loads(tp.read_text(encoding="utf-8-sig")).get("paths") or {}).get("lovelycarve_cli")
+            if raw:
+                w = shutil.which(str(raw))
+                cands.append(Path(w) if w else Path(str(raw)))
+    except Exception:
+        pass
+    w = shutil.which("lovelycarve-cli")
+    if w:
+        cands.append(Path(w))
+    name = "lovelycarve-cli.exe" if os.name == "nt" else "lovelycarve-cli"
+    cands.append(_ROOT / "tools" / name)
+    if os.name != "nt":
+        cands.extend([
+            Path.home() / ".local" / "bin" / "lovelycarve-cli",
+            Path("/Applications/LovelyCarve.app/Contents/MacOS/lovelycarve-cli"),
+            Path.home() / "Applications" / "LovelyCarve.app" / "Contents" / "MacOS" / "lovelycarve-cli",
+            Path("/usr/local/bin/lovelycarve-cli"),
+            Path("/opt/homebrew/bin/lovelycarve-cli"),
+        ])
+    for p in cands:
+        try:
+            if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def _import_pylc():
+    try:
+        import lovelycarve as _pylc
+        return _pylc
+    except Exception:
+        return None
+
+
+LC = _find_lc_cli() or Path("lovelycarve-cli")
 _VER_CACHE: dict[str, tuple[int, int, int]] = {}
 
 
@@ -39,19 +85,53 @@ def _lc_version(exe: Path) -> tuple[int, int, int]:
     return ver
 
 
+def _iso(val):
+    if val is None:
+        return None
+    return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+
 class LCImage:
     def __init__(self, image: str):
-        if not LC.exists():
-            raise FileNotFoundError(str(LC))
         self.image = str(image)
-        self._exe = Path(LC)
-        self._v17 = _lc_version(self._exe) >= (1, 7, 0)
+        cli = LC if (LC.is_file() and (os.name == "nt" or os.access(LC, os.X_OK))) else _find_lc_cli()
+        self._exe = Path(cli) if cli else None
+        self._pylc_img = None
+        if self._exe is None:
+            pylc = _import_pylc()
+            if pylc is None:
+                raise FileNotFoundError("lovelycarve-cli not found and Python package 'lovelycarve' is not installed")
+            self._pylc_img = pylc.open(self.image)
+            self._v17 = True
+        else:
+            self._v17 = _lc_version(self._exe) >= (1, 7, 0)
         self._alias = Path(self.image).stem
         self.kind = "lovelycarve"
         self.open_seconds = 0.0
         t0 = time.time()
         self.volume = self._pick_volume()
         self.open_seconds = round(time.time() - t0, 3)
+
+    def close(self):
+        if self._pylc_img is not None:
+            try:
+                self._pylc_img.close()
+            except Exception:
+                pass
+            self._pylc_img = None
+
+    def _pylib_node(self, resolved: str):
+        img = self._pylc_img
+        segs = [s for s in resolved.split("/") if s]
+        vols = list(getattr(img, "volumes", ()) or ())
+        vol_map = {str(getattr(v, "id", "")): v for v in vols if getattr(v, "id", None)}
+        if segs and segs[0] in vol_map:
+            vid, rel = segs[0], segs[1:]
+        else:
+            vid, rel = self.volume.lstrip("/"), segs
+        vol_obj = img.volume(vid)
+        node = vol_obj.root if hasattr(vol_obj, "root") else vol_obj
+        return (node / "/".join(rel)) if rel else node
 
     def _to_lc(self, path: str) -> str:
         p = str(path).replace("\\", "/")
@@ -90,6 +170,12 @@ class LCImage:
         return self._run(["files", "list", "--path", path, "--page-size", str(min(page_size, 500))])
 
     def _pick_volume(self) -> str:
+        if self._pylc_img is not None:
+            vols = [v for v in (getattr(self._pylc_img, "volumes", ()) or ()) if getattr(v, "id", None)]
+            if not vols:
+                raise RuntimeError("lovelycarve: 没有可用分区")
+            best = max(vols, key=lambda v: int(getattr(v, "size", 0) or 0))
+            return "/" + str(best.id)
         rc, out, err = self._list_raw("/")
         if rc != 0:
             raise RuntimeError(f"lovelycarve list / failed: {err[-300:]}")
@@ -114,6 +200,28 @@ class LCImage:
 
     def listdir(self, path: str, limit: int = 200) -> list[dict]:
         target = self.resolve(path)
+        if self._pylc_img is not None:
+            node = self._pylib_node(target)
+            rows = []
+            for entry in node.iterdir():
+                eid = str(getattr(entry, "id", "") or "")
+                if eid.startswith("unalloc:"):
+                    continue
+                if len(rows) >= limit:
+                    break
+                st = entry.stat()
+                is_dir = (str(getattr(st, "kind", "")).lower() == "dir") or (
+                    callable(getattr(entry, "is_dir", None)) and entry.is_dir()
+                )
+                rows.append({
+                    "name": entry.name,
+                    "dir": is_dir,
+                    "size": int(getattr(st, "size", 0) or 0),
+                    "mtime": _iso(getattr(st, "modified", None)),
+                    "id": eid,
+                    "inode": getattr(st, "inode", None),
+                })
+            return rows
         rc, out, err = self._list_raw(target, limit)
         if rc != 0:
             raise RuntimeError(err[-300:])
@@ -137,6 +245,10 @@ class LCImage:
 
     def read(self, path: str, max_bytes: int | None = None) -> bytes:
         resolved = self.resolve(path)
+        if self._pylc_img is not None:
+            node = self._pylib_node(resolved)
+            with node.open() as stream:
+                return bytes(stream.read(max_bytes) if max_bytes else stream.read())
         if self._v17:
             args = ["cat", self._to_lc(resolved)]
         else:
@@ -150,6 +262,22 @@ class LCImage:
 
     def stat(self, path: str) -> dict:
         resolved = self.resolve(path)
+        if self._pylc_img is not None:
+            node = self._pylib_node(resolved)
+            st = node.stat()
+            is_dir = (str(getattr(st, "kind", "")).lower() == "dir") or (
+                callable(getattr(node, "is_dir", None)) and node.is_dir()
+            )
+            return {
+                "path": resolved,
+                "is_dir": is_dir,
+                "is_file": not is_dir,
+                "size": int(getattr(st, "size", 0) or 0),
+                "mtime": _iso(getattr(st, "modified", None)),
+                "atime": _iso(getattr(st, "accessed", None)),
+                "ctime": _iso(getattr(st, "changed", None) or getattr(st, "created", None) or getattr(st, "birth", None)),
+                "node_id": getattr(node, "id", None),
+            }
         if self._v17:
             rc, out, err = self._run(["stat", self._to_lc(resolved), "--json"])
         else:
@@ -171,6 +299,19 @@ class LCImage:
 
     def hash(self, path: str) -> dict:
         resolved = self.resolve(path)
+        if self._pylc_img is not None:
+            node = self._pylib_node(resolved)
+            h256, hmd5, hsha1 = hashlib.sha256(), hashlib.md5(), hashlib.sha1()
+            total = 0
+            with node.open() as stream:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    h256.update(chunk); hmd5.update(chunk); hsha1.update(chunk)
+            return {"path": resolved, "size": total,
+                    "sha256": h256.hexdigest(), "md5": hmd5.hexdigest(), "sha1": hsha1.hexdigest()}
         if self._v17:
             rc, out, err = self._run(["hash", self._to_lc(resolved), "--json"])
         else:
@@ -185,6 +326,21 @@ class LCImage:
 
     def extract(self, path: str, dest: str) -> dict:
         resolved = self.resolve(path)
+        if self._pylc_img is not None:
+            node = self._pylib_node(resolved)
+            out_p = Path(dest)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            h = hashlib.sha256()
+            total = 0
+            with node.open() as src, open(out_p, "wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    h.update(chunk)
+                    dst.write(chunk)
+            return {"path": resolved, "out": dest, "bytes": total, "sha256": h.hexdigest()}
         if self._v17:
             rc, out, err = self._run(["export", self._to_lc(resolved), "-o", dest, "--json"])
         else:

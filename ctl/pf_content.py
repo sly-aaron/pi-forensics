@@ -12,7 +12,7 @@ publishes either one complete new output directory or nothing at all.
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import json
 import math
@@ -22,7 +22,9 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -62,10 +64,27 @@ def _link(info):
             bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
+_MACOS_SYSTEM_LINKS = {'/tmp': 'private/tmp', '/var': 'private/var', '/etc': 'private/etc'}
+
+
+def _is_macos_system_link(part, info):
+    if sys.platform != 'darwin' or not stat.S_ISLNK(info.st_mode):
+        return False
+    expected = _MACOS_SYSTEM_LINKS.get(str(part))
+    if not expected:
+        return False
+    try:
+        return os.readlink(part) == expected and part.stat().st_uid == 0 and stat.S_ISDIR(part.stat().st_mode)
+    except OSError:
+        return False
+
+
 def _plain_parent(path):
     """Every ancestor of path must be a real directory (no links/junctions)."""
     for part in reversed(Path(path).parents):
         info = part.lstat()
+        if _is_macos_system_link(part, info):
+            continue
         if _link(info) or not stat.S_ISDIR(info.st_mode):
             raise ValueError('unsafe directory')
 
@@ -269,12 +288,12 @@ class _Volume:
                 except (OSError, ValueError, _volume._Stop):
                     raise _Rejected('source_changed') from None
         with ExitStack() as stack:
-            stack.callback(end)
             check()
             try:
                 files = _volume._source(self.path, stack, report, guard)
                 state['files'] = files
                 state['guard'] = guard
+                stack.callback(end)
                 state['backend'] = stack.enter_context(_volume._open_backend(files, report, guard))
             except _volume._Stop as exc:
                 raise _Rejected(str(exc)) from None
@@ -478,15 +497,12 @@ def _validate_standalone(data):
         raise _Rejected('sqlite_truncated')
     if data[18] != 1 or data[19] != 1:
         raise _Rejected('sqlite_wal_not_standalone')
-    change = int.from_bytes(data[24:28], 'big')
-    if change < 1 or change > 5_000_000:
-        raise _Rejected('invalid_sqlite_format_version')
-    wal_pages = int.from_bytes(data[32:36], 'big')
+    # Header bytes 28..32 store the in-header database size in pages (bytes 32..36
+    # are the first freelist trunk page number, which is non-zero whenever rows were deleted).
+    db_pages = int.from_bytes(data[28:32], 'big')
     actual = len(data) // size
-    if wal_pages not in (0, 1):
-        raise _Rejected('sqlite_wal_mode_not_standalone')
-    if wal_pages and wal_pages != actual:
-        raise _Rejected('sqlite_wal_mode_not_standalone')
+    if db_pages and db_pages != actual:
+        raise _Rejected('sqlite_truncated')
     if data[20] >= size - 480:
         raise _Rejected('invalid_sqlite_reserved')
     return size, actual
@@ -612,17 +628,16 @@ def _build_snapshot(raw_path, length, out_path, check, limit):
             db.execute('PRAGMA trusted_schema=OFF')
             size = int(db.execute('PRAGMA main.page_size').fetchone()[0])
             got = []
-            target = sqlite3.connect(':memory:')
-            target.deserialize(data)
-            target.execute('PRAGMA query_only=OFF')
-            target.execute('PRAGMA trusted_schema=OFF')
-            target.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1 << 30)
-            target.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 1 << 30)
-            db.backup(target, pages=-1)
-            if target.execute('PRAGMA main.integrity_check').fetchall() != [('ok',)]:
-                raise _Rejected('sqlite_snapshot_failed')
-            out = target.serialize()
-            target.close()
+            with closing(sqlite3.connect(':memory:')) as target:
+                target.deserialize(data)
+                target.execute('PRAGMA query_only=OFF')
+                target.execute('PRAGMA trusted_schema=OFF')
+                target.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1 << 30)
+                target.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 1 << 30)
+                db.backup(target, pages=-1)
+                if target.execute('PRAGMA main.integrity_check').fetchall() != [('ok',)]:
+                    raise _Rejected('sqlite_snapshot_failed')
+                out = target.serialize()
             if not out or len(out) > min(limit, _MAX_DB):
                 raise _Rejected('sqlite_snapshot_failed')
             got.append(out)
@@ -764,7 +779,14 @@ class ContentStudies:
         if _link(info) or not stat.S_ISDIR(info.st_mode):
             raise ValueError('unsafe output directory')
         self.output = out
-        self.check = check or (lambda: False)
+        self._index_lock = threading.Lock()
+        if check is None:
+            self.check = lambda: None
+        else:
+            def _wrapped_check():
+                if check():
+                    raise _Rejected('cancelled')
+            self.check = _wrapped_check
         self.max_file, self.max_total = max_file, max_total
         self.max_hash_bytes = max_hash_bytes
         self.sources = {}
@@ -778,7 +800,11 @@ class ContentStudies:
         raw = os.fspath(value)
         if len(raw) > 4096 or any(ord(c) < 32 for c in raw):
             raise ValueError('invalid path')
-        return _volume._local(raw).resolve(strict=True)
+        local_p = _volume._local(raw)
+        _plain_parent(local_p)
+        if _link(local_p.lstat()):
+            raise ValueError('symlink or junction not allowed')
+        return local_p.resolve(strict=True)
 
     def _disjoint(self, path):
         target = Path(path)
@@ -1001,18 +1027,20 @@ class ContentStudies:
         if out is not None:
             if type(out) not in (str, os.PathLike):
                 raise ValueError('output path required')
-            candidate = Path(out)
+            candidate = Path(os.path.abspath(os.fspath(out)))
             if not candidate.is_absolute():
                 raise ValueError('absolute output directory required')
             _plain_parent(candidate)
             if candidate.exists() or candidate.is_symlink():
                 raise ValueError('new output directory required')
             out_dir = candidate
-            for key in ('path', 'root'):
-                if key in src:
-                    source_path = Path(src[key])
-                    if candidate == source_path or candidate in source_path.parents:
-                        raise ValueError('output inside source')
+            for s_entry in self.sources.values():
+                for key in ('path', 'root'):
+                    if key in s_entry:
+                        source_path = Path(os.path.abspath(str(s_entry[key])))
+                        if (candidate == source_path or candidate in source_path.parents
+                                or source_path in candidate.parents):
+                            raise ValueError('output inside source')
         if src['kind'] == 'image':
             return self._extract_volume(src, name, selector, kwargs, out_dir, check, limit)
         if src['kind'] == 'file':
@@ -1087,7 +1115,7 @@ class ContentStudies:
                                         length=item['length'])])
             (tmp / 'manifest.json').write_bytes(_encode(manifest))
             check()
-            self._record(item)
+        self._record(item)
         return item
 
     def _extract_bytes(self, base, rel, name, source_hash, label, locator, info,
@@ -1256,24 +1284,32 @@ class ContentStudies:
                                         length=item['length'])])
             (tmp / 'manifest.json').write_bytes(_encode(manifest))
             check()
-            self._record(item)
+        self._record(item)
         return item
 
     def _record(self, item):
         index_path = self.output / 'index.json'
-        try:
-            loaded = json.loads(index_path.read_text(encoding='utf8'))
-            if type(loaded) is not dict:
+        with self._index_lock:
+            try:
+                loaded = json.loads(index_path.read_text(encoding='utf8'))
+                if type(loaded) is not dict:
+                    loaded = {}
+            except (OSError, ValueError):
                 loaded = {}
-        except (OSError, ValueError):
-            loaded = {}
-        loaded[item['id']] = item
-        tmp = self.output / ('.index.' + uuid.uuid4().hex + '.tmp')
-        try:
-            tmp.write_bytes(_encode(loaded))
-            os.replace(tmp, index_path)
-        finally:
-            tmp.unlink(missing_ok=True)
+            loaded[item['id']] = item
+            tmp = self.output / ('.index.' + uuid.uuid4().hex + '.tmp')
+            try:
+                tmp.write_bytes(_encode(loaded))
+                for attempt in range(8):
+                    try:
+                        os.replace(tmp, index_path)
+                        break
+                    except PermissionError:
+                        if attempt == 7:
+                            raise
+                        time.sleep(0.01 * (attempt + 1))
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def _index(self):
         try:

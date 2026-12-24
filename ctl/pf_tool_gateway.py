@@ -29,15 +29,19 @@ class ToolGateway:
         self.extension_path = Path(extension_path or Path(__file__).with_name('pi_forensics_extension.ts'))
         self._server = None
         self._thread = None
+        self._lock = threading.Lock()
         self.url = ''
         self.requests = 0
         self.errors = 0
 
     def start(self):
+        if self.alive:
+            return self
         gateway = self
 
         class Handler(BaseHTTPRequestHandler):
             server_version = 'pf-tool-gateway/1'
+            timeout = 30
 
             def log_message(self, *args):
                 pass
@@ -45,11 +49,14 @@ class ToolGateway:
             def _json(self, obj, status=200):
                 body = json.dumps(obj, ensure_ascii=False, allow_nan=False,
                                   separators=(',', ':')).encode('utf-8')
-                self.send_response(status)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Content-Length', str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def _drain_small_body(self):
                 try:
@@ -67,7 +74,8 @@ class ToolGateway:
                 token = self.headers.get('x-pf-token', '')
                 if not hmac.compare_digest(token, gateway.token):
                     self._drain_small_body()
-                    gateway.errors += 1
+                    with gateway._lock:
+                        gateway.errors += 1
                     self._json({'ok': False, 'error': 'unauthorized'}, 403)
                     return
                 try:
@@ -76,14 +84,16 @@ class ToolGateway:
                     self._json({'ok': False, 'error': 'invalid length'}, 400)
                     return
                 if n < 0 or n > MAX_BODY:
-                    gateway.errors += 1
+                    with gateway._lock:
+                        gateway.errors += 1
                     self._json({'ok': False, 'error': 'request too large'}, 413)
                     return
                 try:
                     raw = self.rfile.read(n)
                     body = json.loads(raw.decode('utf-8'))
-                except (UnicodeError, ValueError):
-                    gateway.errors += 1
+                except (UnicodeError, ValueError, OSError):
+                    with gateway._lock:
+                        gateway.errors += 1
                     self._json({'ok': False, 'error': 'invalid json'}, 400)
                     return
                 if not isinstance(body, dict):
@@ -103,13 +113,16 @@ class ToolGateway:
                 if not isinstance(args, dict):
                     self._json({'ok': False, 'error': 'args must be object'}, 400)
                     return
-                gateway.requests += 1
+                with gateway._lock:
+                    gateway.requests += 1
                 try:
                     result = gateway.handler(session_id, tool, args)
-                    self._json({'ok': True, 'result': result})
                 except Exception as exc:  # keep the model loop alive; surface bounded error
-                    gateway.errors += 1
+                    with gateway._lock:
+                        gateway.errors += 1
                     self._json({'ok': False, 'error': str(exc)[:500]}, 200)
+                    return
+                self._json({'ok': True, 'result': result})
 
         self._server = ThreadingHTTPServer((self.host, 0), Handler)
         self._server.daemon_threads = True

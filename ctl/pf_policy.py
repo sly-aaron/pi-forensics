@@ -102,7 +102,7 @@ def ledger(row):
 
 def signature(call):
     tool=call['tool']
-    args=dict(call['args'])
+    args=dict(call.get('args') or {})
     if tool in NAV:
         args.setdefault('offset',0)
     if tool=='catalog_page':
@@ -137,7 +137,16 @@ def observe(row, call, card):
         for item in json.loads(card['summary']).get('matches',[]):
             facts.add(digest([item['media_id'],item['locator']]))
     gain=len(facts.difference(book['seen']))
-    book['seen']=sorted(facts.union(book['seen']))
+    # Keep seen bounded so repeated ok tool calls do not inflate SQLite event rows quadratically.
+    seen_list = list(book['seen'])
+    seen_set = set(seen_list)
+    for f in sorted(facts):
+        if f not in seen_set:
+            seen_list.append(f)
+            seen_set.add(f)
+    if len(seen_list) > 1024:
+        seen_list = seen_list[-1024:]
+    book['seen'] = seen_list
     if status in ('empty','error'):
         book['ruled_out']=(book['ruled_out']+[sig])[-12:]
     book['signals']=(book['signals']+[dict(tool=tool,gain=gain,status=status)])[-6:]

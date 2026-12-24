@@ -28,7 +28,7 @@ TOOL_PATHS = ROOT / "config" / "tool_paths.json"
 REGISTRY = ROOT / "tools" / "tool_registry.json"
 
 GROUPS = {
-    "disk": ["disk.py", "pytsk3", "dissect", "fls", "icat", "mft_query", "tshark"],
+    "disk": ["disk.py", "lovelycarve", "lovelycarve_cli", "pytsk3", "dissect", "fls", "icat", "mft_query", "tshark"],
     "registry": ["regipy", "python-registry", "dissect"],
     "memory": ["vol", "volatility3", "dissect"],
     "network": ["tshark", "scapy", "dpkt"],
@@ -38,10 +38,11 @@ GROUPS = {
     "media_stego": ["exiftool", "binwalk", "foremost", "zsteg", "steghide", "PIL", "cv2", "pyzbar", "librosa", "soundfile"],
     "reverse": ["jadx", "apktool", "strings", "olevba", "pefile"],
     "docs": ["msoffcrypto", "olefile", "openpyxl", "pandas", "pdfplumber", "PyPDF2"],
-    "misc": ["7z", "file", "strings", "python", "sqlite3"],
+    "misc": ["7z", "file", "strings", "python", "sqlite3", "readpst"],
 }
 
 PY_MODULES = {
+    "lovelycarve": "lovelycarve",
     "pytsk3": "pytsk3", "dissect": "dissect", "scapy": "scapy", "dpkt": "dpkt",
     "pybde": "pybde", "msoffcrypto": "msoffcrypto", "Crypto": "Crypto",
     "PIL": "PIL", "cv2": "cv2", "pyzbar": "pyzbar", "librosa": "librosa",
@@ -49,6 +50,15 @@ PY_MODULES = {
     "pandas": "pandas", "pdfplumber": "pdfplumber", "PyPDF2": "PyPDF2",
     "pefile": "pefile", "volatility3": "volatility3", "python-registry": "Registry",
     "plistlib": "plistlib", "sqlite3": "sqlite3",
+}
+
+CLI_ALIASES = {
+    "sevenzip": ("7z", "7zz", "7za"),
+    "7z": ("7z", "7zz", "7za"),
+    "vol": ("vol", "vol3", "volatility3"),
+    "regipy": ("regipy", "regipy-dump"),
+    "lovelycarve_cli": ("lovelycarve-cli",),
+    "python": ("python3", "python"),
 }
 
 
@@ -66,12 +76,32 @@ def load_registry() -> dict:
         return {}
 
 
+def _which_native(name: str) -> str | None:
+    hit = shutil.which(name)
+    if hit and os.name != "nt" and hit.startswith("/mnt/"):
+        for base in os.environ.get("PATH", "").split(os.pathsep):
+            if not base or base.startswith("/mnt/"):
+                continue
+            cand = Path(base) / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        return None
+    return hit
+
+
 def which_or_path(name: str, paths: dict) -> str | None:
     p = paths.get(name)
-    if p and (os.path.exists(p) or shutil.which(str(p))):
-        return str(p)
-    found = shutil.which(name)
-    return found
+    if p:
+        if os.path.exists(str(p)):
+            return str(p)
+        hit = _which_native(str(p))
+        if hit:
+            return hit
+    for alias in CLI_ALIASES.get(name, (name,)):
+        hit = _which_native(alias)
+        if hit:
+            return hit
+    return None
 
 
 def module_version(mod: str) -> str | None:

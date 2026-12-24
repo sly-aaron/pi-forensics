@@ -12,7 +12,10 @@ description: 隐写与容器链。适用于图片/音频/文档/压缩包/无扩
 
 ## 主路径
 
-0. **加密链 & 容器共享 Fast-Path（必走）**：先查 `scratch/shared_facts.json` 与 `scratch/unpacked/` 是否已有同板块前题解出的口令、挂载点或解压产物；一旦找到密码线索（如 `密码.txt`/二维码/LSB/备注）或成功解开加密压缩包/Office/VeraCrypt 容器（`pyzipper`/`msoffcrypto`/`7z`/`tools/vc_mount.py`），务必立刻将解压产物存到 `scratch/unpacked/<名称>/` 并把口令与路径合并写入 `scratch/shared_facts.json`，供同板块后续依赖题直接读取免重复破链。
+0. **加密链 / 爆破 / 损坏 PNG 共享 Fast-Path（必走）**：
+   - 先查 `scratch/shared_facts.json` 与 `scratch/unpacked/` 是否已有同板块前题解出的口令、挂载点或解压产物；
+   - **损坏/截断 PNG（`PIL` 报错/CRC 错误/高度篡改/IDAT 截断）与图片 OCR**：严禁直接弃答！从 `PF_META_DIR/tools_index.json["local_tools"]["png_repair"]` 获取 `png_repair.py` 绝对路径，单次运行 `python png_repair.py --input <坏图> --out-dir scratch/png_fix` 自动完成 PNG 头修复 + IHDR CRC32 宽高爆破 + `zlib` 增量流式逐行逆滤波抢救 + 尾附加提取；对生成的 `repaired_*.png` 或身份证/截图做 OCR 时，**首选 `from rapidocr_onnxruntime import RapidOCR; res, _ = RapidOCR()(img_path)`**（纯本地 ONNX，中英文/数字识别率远强于 `easyocr`；若结果为空，依次尝试 90/180/270° 旋转、2 倍放大、CLAHE 对比度增强与裁剪文字区域再识别）；
+   - **加密 ZIP/Office/VeraCrypt 破链**：从 `tools_index.json["local_tools"]` 获取 `john`（同目录含 `zip2john.exe`/`office2john.py`/`bitlocker2john.exe`）、`hashcat`（调用时务必设 `cwd=hashcat所在目录`，OpenCL GPU 支持掩码 `-a 3` 与字典 `-a 0`）与 `vc_mount`（`vc_mount.py` 绝对路径，支持 Unicode 全角密码，从只读 Dokan 挂卷失败时先拷到 `scratch/` 再挂）；**WinZip AES 加密 ZIP（`compression=99`）必须用 `pyzipper.AESZipFile`**（标准 `zipfile` 会报错 `NotImplementedError`/`RuntimeError`），加密 Office 用 `msoffcrypto`，小范围规则密码（<5 万候选，如 `4字母+符号+8位日期`）可用 `pyzipper`/`msoffcrypto` 在 Python 里直接多进程验证；一旦解开立刻将解压文件存到 `scratch/unpacked/<名>/` 并把口令与路径合并写入 `scratch/shared_facts.json` 供后续同胞题免重复破链。
 1. **真实类型**：`file` + 魔数比对，不信扩展名。
    → 产出：真实类型。
 2. **递归拆包**：`binwalk -e`，记录嵌套层数与每层哈希。

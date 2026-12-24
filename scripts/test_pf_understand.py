@@ -13,10 +13,10 @@ class Understanding(unittest.TestCase):
         return u.attach({f'Q{i}':dict(qid=f'Q{i}',text=t,deps=[]) for i,t in enumerate(texts,1)})
 
     def test_template(self):
-        stem,p=u.parse('【原题】\n【题型】单选题\n请根据镜像文件 IMG-WIN-01 回答以下问题:\n创建时间？\n选项：\nA 订单号 AB1234')
+        stem,p=u.parse('【原题】\n【题型】单选题\n请根据镜像文件 COM-01 回答以下问题:\n创建时间？\n选项：\nA 订单号 AB1234')
         self.assertEqual(p['route'],'timeline')
         self.assertNotIn('AB1234',stem)
-        self.assertEqual(p['media'],['WIN01'])
+        self.assertEqual(p['media'],['COM01'])
 
     def test_contract_separation_and_direct_protection(self):
         d = self.plan('【题型】填空题\n订单.json 的第 2 条记录的字段 `created_at` 是什么时间？【答案格式：ISO8601】',

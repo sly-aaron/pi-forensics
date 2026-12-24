@@ -270,6 +270,30 @@ class GuiRuntimeTest(unittest.TestCase):
         det = gui.question_detail_payload(self.task, "Q2")
         self.assertEqual(det["timing"]["total_s"], 20.7)
 
+    def test_audit_security_guards_qid_taskname_and_discover_ssrf(self):
+        # safe_qid rejects path traversal / malformed qids
+        for bad in ("../state", "Q1/../../etc", "abc", ""):
+            with self.assertRaises(ValueError):
+                gui.safe_qid(bad)
+        self.assertEqual(gui.safe_qid("q12"), "Q12")
+        # safe_task_name rejects dot/traversal names
+        for bad in (".", "..", "a..b", ".hidden"):
+            with self.assertRaises(ValueError):
+                gui.safe_task_name(bad)
+        # discover_models rejects non-http schemes
+        with self.assertRaises(ValueError):
+            gui.discover_models({"baseUrl": "file:///etc/passwd"})
+        # case_export_bytes includes runtime/status.json
+        self.status("completed", "run_exp1", questions={
+            "Q1": {"status": "verified", "answer": "A", "reason": "ok", "tier": "L3"},
+            "Q2": {"status": "verified", "answer": "B", "reason": "ok", "tier": "L3"},
+        })
+        import io, zipfile
+        raw = gui.case_export_bytes(self.task)
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            names = zf.namelist()
+        self.assertTrue(any(n.endswith("runtime/status.json") for n in names), names)
+
 
 if __name__ == "__main__":
     unittest.main()

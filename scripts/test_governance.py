@@ -20,7 +20,7 @@ import pf_plus as pf  # noqa: E402
 
 WORK = ROOT.parent / "work" / "_governance_test"
 FULL = ROOT / "tasks" / "fulltest-20261126-1"
-KEY = ROOT / "benchmarks" / "answer-key.md"
+KEY = ROOT / "benchmarks" / "2026-meiya-individual-answers.md"
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:

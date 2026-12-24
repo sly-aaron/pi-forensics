@@ -535,11 +535,11 @@ class P2ToolGatewayTests(unittest.TestCase):
         think_leak = (
             '{"tool":"read_file","args":{"path":"a"}}\n\n'
             'Wait — must output one JSON object.</think>'
-            '{"tool":"lc_list","args":{"file":"IMG-LINUX-01","path":"/part:1/etc"}}'
+            '{"tool":"lc_list","args":{"file":"WKH-02","path":"/part:1/etc"}}'
         )
         self.assertEqual(
             pf_rpc._rpc_action_object(think_leak),
-            {'tool': 'lc_list', 'args': {'file': 'IMG-LINUX-01', 'path': '/part:1/etc'}},
+            {'tool': 'lc_list', 'args': {'file': 'WKH-02', 'path': '/part:1/etc'}},
         )
         concat_json = (
             '{"abstain":true,"gap":"no_progress","reason":"draft"}'
@@ -1141,7 +1141,7 @@ class TestModulesABCD(unittest.TestCase):
         task = self.base / 'case_backup_nudge'
         media = self.base / 'media_backup_nudge'
         task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
-        (media / 'ev.txt').write_text('NAME=Alice\n', encoding='utf-8')
+        (media / 'ev.txt').write_text('NAME=KaHo\n', encoding='utf-8')
         (task / 'content-sources.json').write_text(
             json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
         (task / 'questions' / 'Q1.md').write_text('提取姓名？', encoding='utf-8')
@@ -1161,13 +1161,13 @@ class TestModulesABCD(unittest.TestCase):
                     if not obs:
                         solve_attempts[0] += 1
                         if solve_attempts[0] == 1:
-                            code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': 'Alice'}))\n"
+                            code = "import json, pathlib\npathlib.Path('result.json').write_text(json.dumps({'answer': 'KaHo'}))\n"
                             return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': [fid]}}, 'usage': {}, 'elapsed': 0.01}
                         # Reopen solve fails to produce a new answer (abstains)
                         self.assert_hint = p['control'].get('reopen_hint', '')
                         return {'action': {'action': 'abstain', 'gap': 'no_progress', 'reason': 'reopen failed'}, 'usage': {}, 'elapsed': 0.01}
                     return {'action': {
-                        'answer': 'Alice', 'confidence': 0.72, 'evidence': [obs[-1]['call_id']],
+                        'answer': 'KaHo', 'confidence': 0.72, 'evidence': [obs[-1]['call_id']],
                         'artifact': {}, 'alternatives': [], 'reason': 'round 1'
                     }, 'usage': {}, 'elapsed': 0.01}
                 # Verify round 1 triggers conflict -> reopen_full
@@ -1184,8 +1184,8 @@ class TestModulesABCD(unittest.TestCase):
                          pool_root=self.base / 'pool-backup', questions=['Q1'],
                          reopen_limit=1, reopen_budget_scale=0.6).run()
         self.assertGreaterEqual(solve_attempts[0], 2)
-        # Even though reopen_full failed, prior non-empty solve candidate 'Alice' MUST be preserved!
-        self.assertEqual(out['questions']['Q1']['answer'], 'Alice', out['questions'])
+        # Even though reopen_full failed, prior non-empty solve candidate 'KaHo' MUST be preserved!
+        self.assertEqual(out['questions']['Q1']['answer'], 'KaHo', out['questions'])
         self.assertTrue(getattr(bm, 'assert_hint', ''), 'reopen_hint should be injected into reopened solve')
 
         # Test closing=True best-effort nudge (gives 1 chance to submit answer instead of instant blocked)
@@ -1343,7 +1343,7 @@ class TestModulesABCD(unittest.TestCase):
         import pf_experts
         # 1. net_traffic routing picks up PCAP block/file context
         pcap_spec = {'qid': 'Q120', 'text': '分析服务器网络封包，找出攻击者连接的端口？', 'intent': {'route': 'records'}}
-        routed = pf_experts.select(pcap_spec, context_hint='IMG-LINUX-02 网络封包 capture.pcapng')
+        routed = pf_experts.select(pcap_spec, context_hint='WKH-03 网络封包 capture.pcapng')
         self.assertEqual(routed[0], 'net_traffic', routed)
 
         # 2. reopen_brief passed ONLY to reopened solve (never verify), timezone_rule injected on time question
@@ -1508,12 +1508,12 @@ class TestModulesABCD(unittest.TestCase):
     def test_carrier_first_routing_and_in_session_load_expert(self):
         import pf_experts
         # 1. Bare pcap -> net_traffic directly; Disk image asking about network packet -> carrier (server_db) + suggested net_traffic
-        pcap_spec = {'qid': 'Q120', 'text': '请根据参赛材料 IMG-LINUX-02 回答：分析无线网络封包侧录纪录中的 HTTP POST 密码？', 'intent': {'route': 'records'}}
-        bare_rt = pf_experts.routing(pcap_spec, context_hint='IMG-LINUX-02 网络封包 capture.pcapng', carrier_is_disk_image=False)
+        pcap_spec = {'qid': 'Q120', 'text': '请根据参赛材料 WKH-03 回答：分析无线网络封包侧录纪录中的 HTTP POST 密码？', 'intent': {'route': 'records'}}
+        bare_rt = pf_experts.routing(pcap_spec, context_hint='WKH-03 网络封包 capture.pcapng', carrier_is_disk_image=False)
         self.assertEqual(bare_rt['primary'], 'net_traffic')
         self.assertEqual(bare_rt['suggested_load_experts'], [])
 
-        disk_rt = pf_experts.routing(pcap_spec, context_hint='IMG-LINUX-02 网络封包 IMG-LINUX-02.E01', carrier_is_disk_image=True)
+        disk_rt = pf_experts.routing(pcap_spec, context_hint='WKH-03 网络封包 WKH-03.E01', carrier_is_disk_image=True)
         self.assertEqual(disk_rt['primary'], 'server_db', disk_rt)
         self.assertEqual(disk_rt['suggested_load_experts'], ['net_traffic'], disk_rt)
 
@@ -1809,6 +1809,487 @@ class TestModulesABCD(unittest.TestCase):
         self.assertEqual(row_to['status'], 'solving')
         rt_retry.failure(row_to, 'timeout')
         self.assertEqual(row_to['status'], 'failed')
+
+    def test_xiezhi_four_root_fixes(self):
+        """Verify Xiezhi 82Q root fixes:
+        1. Oversized non-image files (stageable=False) exposed via inputs/manifest.json['readonly_files'] + replay check.
+        2. tools_index.json auto-registers project tools/*.py helpers (vc_mount, png_repair, image_carrier, etc.).
+        3. tools/png_repair.py repairs IHDR height corruption via CRC32 and salvages truncated IDAT scanlines.
+        4. Local solve budget relaxes max_tool_calls above 8; solve abstain/checkpoint harvests partial clues to shared_facts.json without leaking to verify.
+        """
+        import struct
+        import zlib
+        import subprocess
+
+        # 1. png_repair.py: IHDR height corruption + truncated IDAT partial-row salvage
+        png_tool = Path(__file__).resolve().parents[1] / 'tools' / 'png_repair.py'
+        self.assertTrue(png_tool.is_file(), f'missing {png_tool}')
+
+        def _make_png(w, h, rgb=(10, 120, 220)):
+            def _chunk(ct, data):
+                return struct.pack('>I', len(data)) + ct + data + struct.pack('>I', zlib.crc32(ct + data) & 0xffffffff)
+            ihdr = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)
+            raw_rows = b''.join(b'\x00' + bytes(rgb) * w for _ in range(h))
+            idat = zlib.compress(raw_rows)
+            return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b'')
+
+        good_png = _make_png(24, 30, (25, 180, 90))
+        # Corrupt IHDR height from 30 -> 10 (leaving original CRC so CRC brute-force recovers 30)
+        bad_ihdr = bytearray(good_png)
+        bad_ihdr[20:24] = struct.pack('>I', 10)
+        p_ihdr = self.base / 'bad_ihdr.png'
+        p_ihdr_dir = self.base / 'fixed_ihdr_dir'
+        p_ihdr.write_bytes(bytes(bad_ihdr))
+        r1 = subprocess.run([sys.executable, str(png_tool), '--input', str(p_ihdr), '--out-dir', str(p_ihdr_dir)],
+                            capture_output=True, text=True, timeout=30)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        j1 = json.loads(r1.stdout.strip().splitlines()[-1])
+        self.assertTrue(j1['ok'], j1)
+        self.assertIn('repaired_ihdr_wh:24x30', j1.get('actions') or [], j1)
+        self.assertEqual(j1.get('expected_rows'), 30, j1)
+        self.assertTrue((p_ihdr_dir / 'repaired_ihdr.png').is_file())
+
+        # Truncated IDAT (cut off last 50% of compressed PNG, no IEND)
+        # Use non-repeating row patterns so compressed IDAT is multi-block and truncates mid-image
+        ihdr2 = struct.pack('>IIBBBBB', 40, 40, 8, 2, 0, 0, 0)
+        rows2 = b''.join(
+            b'\x00' + bytes(v for x in range(40) for v in ((x * 7 + y * 13) % 251, (x * 3 + y * 5) % 251, (x + y * 17) % 251))
+            for y in range(40)
+        )
+        comp2 = zlib.compress(rows2, 1)
+        trunc_idat = comp2[:len(comp2) // 2]
+        trunc_png = (
+            b'\x89PNG\r\n\x1a\n'
+            + struct.pack('>I', len(ihdr2)) + b'IHDR' + ihdr2 + struct.pack('>I', zlib.crc32(b'IHDR' + ihdr2) & 0xffffffff)
+            + struct.pack('>I', len(trunc_idat)) + b'IDAT' + trunc_idat
+        )
+        p_trunc = self.base / 'trunc.png'
+        p_trunc_dir = self.base / 'fixed_trunc_dir'
+        p_trunc.write_bytes(trunc_png)
+        r2 = subprocess.run([sys.executable, str(png_tool), '--input', str(p_trunc), '--out-dir', str(p_trunc_dir)],
+                            capture_output=True, text=True, timeout=30)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        j2 = json.loads(r2.stdout.strip().splitlines()[-1])
+        self.assertTrue(j2['ok'], j2)
+        self.assertGreater(j2.get('recovered_rows', 0), 5, j2)
+        self.assertTrue((p_trunc_dir / 'repaired_clean.png').is_file())
+
+        # 3. tools_index.json auto-registers helpers + readonly_files manifest + partial clue harvest
+        task = self.base / 'task-xiezhi-fix'
+        media = self.base / 'media-xiezhi-fix'
+        (task / 'questions').mkdir(parents=True)
+        media.mkdir(parents=True)
+        dmp = media / 'HACKER.dmp'
+        dmp.write_bytes(b'MEMDUMP_MAGIC_KEY=ABCD1234' + b'\x00' * 1024)
+        (task / 'content-sources.json').write_text(
+            json.dumps({'e_dmp': {'kind': 'file', 'path': str(dmp)}}), encoding='utf-8')
+        (task / 'blocks.json').write_text(json.dumps({
+            'blocks': [
+                {'id': 'B6A', 'title': '内存取证-A', 'questions': ['Q1']},
+                {'id': 'B6B-C1', 'title': '内存取证-B', 'questions': ['Q2']},
+            ]
+        }, ensure_ascii=False), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('分析 HACKER.dmp 内存镜像的进程？', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('提取 HACKER.dmp 中的 KEY？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['e_dmp']},
+            'Q2': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['e_dmp']},
+        })
+
+        seen_manifest = {}
+        seen_shared = {}
+
+        class FixModel:
+            def __init__(self):
+                self.name = 'fake-xiezhi'
+                self.calls = 0
+
+        class FixHandle:
+            def __init__(self, rec):
+                self.rec = rec
+                self.alive = True
+
+            def new_session(self):
+                return True
+
+            def close(self):
+                self.alive = False
+
+            def run(self, text, directory, timeout, cancelled):
+                p = json.loads(text.splitlines()[-1])
+                q = p['spec']['qid']
+                role = p['control']['role']
+                if 'shared_facts' in p['control']:
+                    seen_shared[(q, role)] = p['control']['shared_facts']
+                obs = p.get('observations') or []
+                if q == 'Q1' and role == 'solve':
+                    if not obs:
+                        # Use files=[] and read readonly_files from inputs/manifest.json!
+                        code = (
+                            "import json, pathlib\n"
+                            "m = json.loads(pathlib.Path('inputs/manifest.json').read_text(encoding='utf-8'))\n"
+                            "rf = m.get('readonly_files') or []\n"
+                            "raw = pathlib.Path(rf[0]['original_path']).read_bytes()[:64].decode('ascii','ignore') if rf else ''\n"
+                            "print(json.dumps({'ro_count': len(rf), 'snippet': raw}))\n"
+                        )
+                        return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': []}},
+                                'usage': {'input': 300, 'output': 40, 'totalTokens': 340}, 'elapsed': 0.01}
+                    seen_manifest['Q1'] = obs[-1]
+                    # Abstain on Q1 to trigger _harvest_partial_clues_to_shared_facts!
+                    return {'action': {'abstain': True, 'gap': 'no_progress', 'reason': 'Found MEMDUMP_MAGIC_KEY in HACKER.dmp'},
+                            'usage': {'input': 300, 'output': 40, 'totalTokens': 340}, 'elapsed': 0.01}
+                # Q2 solve & verify: check Q2 solve sees _partial_Q1, verify NEVER sees it
+                if not obs:
+                    code = (
+                        "import json, pathlib\n"
+                        "m = json.loads(pathlib.Path('inputs/manifest.json').read_text(encoding='utf-8'))\n"
+                        "p = pathlib.Path(m['readonly_files'][0]['original_path'])\n"
+                        "txt = p.read_bytes()[:32].decode('ascii','ignore')\n"
+                        "key = txt.split('KEY=')[1][:8]\n"
+                        "pathlib.Path('result.json').write_text(json.dumps({'answer': key}))\n"
+                    )
+                    return {'action': {'tool': 'run_python', 'args': {'code': code, 'files': []}},
+                            'usage': {'input': 300, 'output': 40, 'totalTokens': 340}, 'elapsed': 0.01}
+                return {'action': {'answer': 'ABCD1234', 'confidence': 0.82 if role == 'solve' else 0.92,
+                                   'evidence': [obs[-1]['call_id']],
+                                   'artifact': {}, 'alternatives': [], 'reason': 'found'},
+                        'usage': {'input': 300, 'output': 40, 'totalTokens': 340}, 'elapsed': 0.01}
+
+        # Force HACKER.dmp to be unstageable (simulate >64MB oversized non-image .dmp file)
+        import pf_bridge
+        orig_stageable = pf_bridge.ContentBridge.stageable
+        pf_bridge.ContentBridge.stageable = lambda self_b, mid, limit=64 * 1024 * 1024: False
+        try:
+            engine = rt.Runtime(
+                task, media, FixModel(), model_key='fake', workers=1, model_slots=1,
+                question_window=1, session_mode='rpc', block_sessions=True,
+                model_mode='local', schedule_policy='solve_first', verify_mode='tiered',
+                reopen_limit=0, pool_root=self.base / 'pool-xiezhi-fix',
+                rpc_factory=lambda rec, mgr: FixHandle(rec),
+            )
+            out = engine.run()
+            # Check relaxed local solve budget (cost 24/40 aligned with max_tool_calls <=16) while verify stays <=6
+            sb_solve = engine.sessions.records[('Q1', 'solve')].budget_profile
+            sb_verify = engine.sessions.records[('Q1', 'verify')].budget_profile
+            self.assertGreater(int(sb_solve.get('max_tool_calls', 0)), 8, sb_solve)
+            self.assertLessEqual(int(sb_solve.get('max_tool_calls', 0)), 16, sb_solve)
+            self.assertGreaterEqual(float(sb_solve.get('hard_cost', 0)), 24.0, sb_solve)
+            self.assertLessEqual(float(sb_solve.get('hard_cost', 0)), 40.0, sb_solve)
+            self.assertLessEqual(int(sb_verify.get('max_tool_calls', 0)), 6, sb_verify)
+            # Check step_cost() never charges 8+ MiB penalty on zero-copy unstageable files
+            fake_row = {'qid': 'Q1', 'role': 'solve', 'next_call': {'tool': 'run_python', 'args': {'code': 'pass', 'files': []}}, 'receipts': {}}
+            scost, _ = engine.step_cost(fake_row, 'tool')
+            self.assertLessEqual(scost, 1.5, f'unstageable readonly file should not explode step_cost: {scost}')
+            # Check B6A and B6B-C1 unified into single natural root block 'B6' sharing one scratch/
+            self.assertEqual(engine.question_root_block.get('Q1'), 'B6')
+            self.assertEqual(engine.question_root_block.get('Q2'), 'B6')
+            self.assertEqual(engine.sessions.records[('Q1', 'solve')].work_dir,
+                             engine.sessions.records[('Q2', 'solve')].work_dir)
+            # Check local mode did NOT wipe warm block session on Q1->Q2 switch (no premature dynamic_splits)
+            self.assertEqual(out['metrics'].get('dynamic_splits', 0), 0, out['metrics'])
+            # Check tools_index.json registered helper scripts
+            tidx = json.loads((engine.meta_dir / 'tools_index.json').read_text(encoding='utf-8'))
+            for helper_key in ('vc_mount', 'png_repair', 'image_carrier', 'bitlocker_keys', 'mft_query'):
+                self.assertIn(helper_key, tidx.get('local_tools') or {}, f'missing {helper_key} in tools_index.json')
+        finally:
+            pf_bridge.ContentBridge.stageable = orig_stageable
+
+        self.assertEqual(out['questions']['Q1']['status'], 'insufficient')
+        self.assertEqual(out['questions']['Q2']['status'], 'verified')
+        self.assertEqual(out['questions']['Q2']['answer'], 'ABCD1234')
+        # Q2 solve received Q1's harvested partial clue; Q2 verify did NOT!
+        self.assertIn('_partial_Q1', seen_shared.get(('Q2', 'solve')) or {}, seen_shared)
+        self.assertNotIn(('Q2', 'verify'), seen_shared, 'verify must never receive harvested solve partial clues')
+
+    def test_dynamic_block_v2_event_c_priority_window_no_clog_and_detach_headroom(self):
+        """Regression test for the 4 unified (online+local) dynamic-block fixes:
+        1. active_questions never admits a 2nd solve sibling from the same sub-block (no window clogging),
+           and solve_target aligns with question_window even when model_slots < question_window.
+        2. Event C (work_steal) runs BEFORE Event B and steals tail siblings without detaching
+           normal high-token warm questions (no 0.70x token false-detach).
+        3. Event B (straggler_detach) is bounded by remaining idle_slots, never over-detaches,
+           and detached attempt=0 questions keep 1.25x block compaction headroom (no 55k->44k cliff).
+        4. Event A records context_rotations + rec.compactions without inflating dynamic_splits,
+           while Event B/C persist to dynamic-splits.jsonl and session-routing.json.
+        """
+        task = self.base / 'case_dyn_v2'
+        media = self.base / 'media_dyn_v2'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('OK=1\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        specs = {}
+        for i in range(1, 9):
+            q = f'Q{i}'
+            (task / 'questions' / f'{q}.md').write_text(f'提取项 {i}？', encoding='utf-8')
+            specs[q] = {'question_type': 'fill_blank', 'answer_type': 'text',
+                        'operation': 'extract', 'evidence_mode': 'free', 'media_ids': ['ev']}
+        atomic(task / 'question-specs.json', specs)
+        atomic(task / 'blocks.json', {
+            'blocks': [
+                {'id': 'B1', 'title': 'Block 1', 'questions': ['Q1', 'Q2', 'Q3', 'Q4', 'Q5']},
+                {'id': 'B2', 'title': 'Block 2', 'questions': ['Q6', 'Q7', 'Q8']},
+            ]
+        })
+
+        class DummyHandle:
+            def __init__(self, rec):
+                self.alive = True
+                self.new_sessions = 0
+                self.work_dir = rec.work_dir
+            def new_session(self):
+                self.new_sessions += 1
+                return True
+            def close(self):
+                self.alive = False
+            def run(self, text, directory, timeout, cancelled):
+                return {'action': {'answer': 'OK', 'confidence': 0.95, 'evidence': [], 'artifact': {},
+                                   'alternatives': [], 'reason': 'ok'},
+                        'usage': {'input': 500, 'cacheRead': 0, 'output': 20, 'totalTokens': 520}, 'elapsed': 0.01}
+
+        runtime = rt.Runtime(
+            task, media, None, model_key='fake', pool_root=self.base / 'pool-dyn-v2',
+            workers=5, model_slots=3, question_window=4, model_mode='local',
+            context_limit_tokens=1_048_576, compact_soft_tokens=44_000,
+            session_mode='rpc', schedule_policy='solve_first', verify_mode='tiered',
+            block_sessions=True, block_max_questions=0,
+            rpc_factory=lambda rec, mgr: DummyHandle(rec),
+        )
+        import pf_session_manager as psm
+        def _wire_blocks(eng):
+            eng.root_blocks = {'B1': ['Q1', 'Q2', 'Q3', 'Q4', 'Q5'], 'B2': ['Q6', 'Q7', 'Q8']}
+            eng.subblocks = {'B1': ['Q1', 'Q2', 'Q3', 'Q4', 'Q5'], 'B2': ['Q6', 'Q7', 'Q8']}
+            eng.question_root_block = {q: ('B1' if int(q[1:]) <= 5 else 'B2') for q in eng.order}
+            eng.question_subblock = dict(eng.question_root_block)
+            eng.rows = {
+                q: {'qid': q, 'role': 'solve', 'status': 'pending', 'revision': 0, 'turn': 0, 'attempt': 0,
+                    'next_call': None, 'solve': {}, 'verify': {}, 'receipts': {'solve': [], 'verify': []}, 'ledgers': {}}
+                for q in eng.order
+            }
+            eng.sessions = psm.SessionManager(
+                eng, eng.specs, {}, mode='rpc',
+                session_slots=0, block_sessions=True,
+                question_subblock=eng.question_subblock, question_root_block=eng.question_root_block,
+                context_limit_tokens=1_048_576, compact_soft_tokens=44_000,
+                rpc_factory=lambda rec, mgr: DummyHandle(rec),
+            )
+
+        runtime.run_dir = runtime.root / 'runs' / 'unit_dyn_v2'
+        runtime.run_dir.mkdir(parents=True, exist_ok=True)
+        _wire_blocks(runtime)
+        # Simulate Q1 active on B1 (high tokens=38k > 0.70*44k, 7 turns, 200s — normal local question, NOT straggler)
+        # and Q6 active on B2 (recon_ready on both B1 and B2).
+        self.assertTrue(runtime.sessions.acquire('Q1', 'solve'))
+        self.assertTrue(runtime.sessions.acquire('Q6', 'solve'))
+        r1 = runtime.sessions.binding('Q1', 'solve')
+        r6 = runtime.sessions.binding('Q6', 'solve')
+        h1, _ = runtime.sessions._ensure_handle(r1)
+        h6, _ = runtime.sessions._ensure_handle(r6)
+        r1.prompts_sent = 7; r1.model_turns = 7; r1.elapsed_s = 200.0; r1.prompt_tokens_last = 38_000
+        runtime.sessions._handle_prompt_tokens_last['blk:B1'] = 38_000
+        r6.prompts_sent = 3; r6.model_turns = 3; r6.elapsed_s = 40.0; r6.prompt_tokens_last = 12_000
+        runtime.rows['Q1']['status'] = 'solving'
+        runtime.rows['Q6']['status'] = 'solving'
+        runtime.block_recon_ready.update({'B1', 'B2'})
+
+        # solve_target must be 4 (= question_window), NOT 3 (= model_slots), so idle_slots = 4 - 2 = 2!
+        runtime._maybe_dynamic_split_blocks(busy={'Q1', 'Q6'}, solve_only_phase=True)
+        # Event C ran FIRST and absorbed both idle slots via work_steals; Event B did NOT false-detach Q1!
+        self.assertEqual(runtime.sessions.work_steals, 2, runtime.sessions.summary())
+        self.assertEqual(runtime.sessions.straggler_detaches, 0, runtime.sessions.summary())
+        self.assertEqual(runtime.sessions.dynamic_splits, 2, runtime.sessions.summary())
+        self.assertEqual(r1.block_id, 'B1')  # Q1 kept its warm block handle untouched!
+        self.assertTrue(h1.alive)
+        # Tail questions were stolen to B1#D2 / B2#D2 (contiguous locality!) and persisted to routing + jsonl
+        self.assertIn('B1#D2', runtime.subblocks)
+        splits_log = (runtime.run_dir / 'dynamic-splits.jsonl').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(splits_log), 2)
+        self.assertEqual(json.loads(splits_log[0])['kind'], 'work_steal')
+        sr = json.loads((runtime.run_dir / 'session-routing.json').read_text(encoding='utf-8'))
+        self.assertTrue(any('#D' in (v.get('solve') or {}).get('block_id', '') for v in sr['sessions'].values()))
+
+        # Now verify Event B safety valve: when NO block is recon_ready (simulate fresh B1/B2 both stuck >= 12 turns),
+        # with ONLY 1 idle slot left (question_window=3, 2 active), Event B detaches AT MOST 1 straggler!
+        runtime2 = rt.Runtime(
+            task, media, None, model_key='fake', pool_root=self.base / 'pool-dyn-v2b',
+            workers=3, model_slots=3, question_window=3, model_mode='local',
+            context_limit_tokens=1_048_576, compact_soft_tokens=44_000,
+            session_mode='rpc', schedule_policy='solve_first', verify_mode='tiered',
+            block_sessions=True, block_max_questions=0,
+            rpc_factory=lambda rec, mgr: DummyHandle(rec),
+        )
+        runtime2.run_dir = runtime2.root / 'runs' / 'unit_dyn_v2b'
+        runtime2.run_dir.mkdir(parents=True, exist_ok=True)
+        _wire_blocks(runtime2)
+        self.assertTrue(runtime2.sessions.acquire('Q1', 'solve'))
+        self.assertTrue(runtime2.sessions.acquire('Q6', 'solve'))
+        s1 = runtime2.sessions.binding('Q1', 'solve')
+        s6 = runtime2.sessions.binding('Q6', 'solve')
+        runtime2.sessions._ensure_handle(s1)
+        runtime2.sessions._ensure_handle(s6)
+        s1.prompts_sent = 13; s1.model_turns = 13; s1.elapsed_s = 360.0; s1.turns_since_compact = 5; s1.prompt_tokens_last = 48_000
+        s6.prompts_sent = 12; s6.model_turns = 12; s6.elapsed_s = 310.0; s6.turns_since_compact = 5; s6.prompt_tokens_last = 48_000
+        runtime2.rows['Q1']['status'] = 'solving'
+        runtime2.rows['Q6']['status'] = 'solving'
+        # Mid-flight guard (H4): while Q1/Q6 are in busy, Event B must NOT race-detach them!
+        runtime2._maybe_dynamic_split_blocks(busy={'Q1', 'Q6'}, solve_only_phase=True)
+        self.assertEqual(runtime2.sessions.straggler_detaches, 0, runtime2.sessions.summary())
+        # Between steps (busy empty): neither B1 nor B2 is recon_ready yet -> Event C cannot run;
+        # idle_slots = 3 - 2 = 1 -> Event B detaches ONLY Q1!
+        runtime2._maybe_dynamic_split_blocks(busy=set(), solve_only_phase=True)
+        self.assertEqual(runtime2.sessions.straggler_detaches, 1, runtime2.sessions.summary())
+        self.assertIsNone(s1.block_id)
+        self.assertEqual(s6.block_id, 'B2')  # Did NOT over-detach Q6!
+        # Detached attempt=0 Q1 retains 1.25x block headroom (55k), so 48k tokens does NOT trigger immediate compaction!
+        self.assertFalse(runtime2.sessions.maybe_compact('Q1', 'solve'))
+        # At 56k (> 55k), compaction triggers normally.
+        s1.prompt_tokens_last = 56_000
+        self.assertTrue(runtime2.sessions.maybe_compact('Q1', 'solve'))
+
+        # Verify Event A increments context_rotations + rec.compactions without inflating dynamic_splits!
+        runtime2.sessions.release('Q6', 'solve', state='settled', reason='role_changed')
+        runtime2.sessions._handle_last_qid['blk:B2'] = 'Q6'
+        runtime2.sessions._handle_prompt_tokens_last['blk:B2'] = 52_000  # >= 55k * 0.90 (49.5k)
+        runtime2.sessions.acquire('Q7', 'solve')
+        ds_before = runtime2.sessions.dynamic_splits
+        rot_before = runtime2.sessions.context_rotations
+        runtime2.sessions.run_for('Q7', 'solve', runtime2.run_dir, 10.0, lambda: False, lambda full: 'prompt')
+        self.assertEqual(runtime2.sessions.dynamic_splits, ds_before)
+        self.assertEqual(runtime2.sessions.context_rotations, rot_before + 1)
+        self.assertEqual(runtime2.sessions.binding('Q7', 'solve').compactions, 1)
+
+        # Verify active_questions window never admits a 2nd solve sibling from the same sub-block!
+        runtime3 = rt.Runtime(
+            task, media, None, model_key='fake', pool_root=self.base / 'pool-dyn-v2c',
+            workers=4, model_slots=3, question_window=4, model_mode='local',
+            session_mode='rpc', schedule_policy='solve_first', verify_mode='tiered',
+            block_sessions=True, block_max_questions=0,
+            rpc_factory=lambda rec, mgr: DummyHandle(rec),
+        )
+        runtime3.run_dir = runtime3.root / 'runs' / 'unit_dyn_v2c'
+        runtime3.run_dir.mkdir(parents=True, exist_ok=True)
+        _wire_blocks(runtime3)
+        # Pre-seed active_questions with Q1 (B1) and Q6 (B2); 2 window slots remain, NO recon_ready yet.
+        # schedule() must NOT pull Q2 (B1) or Q7 (B2) into active_questions!
+        runtime3.end = time.monotonic() + 3600
+        runtime3.started = time.monotonic()
+        runtime3.stopfile = runtime3.root / 'stop-unit-v2c'
+        runtime3.store = rt.Journal(runtime3.root)
+        runtime3.store.__enter__()
+        try:
+            runtime3.store.start({})
+            class NoopExec:
+                def submit(self, *a, **kw):
+                    class F:
+                        def done(self): return False
+                    return F()
+            runtime3.schedule(NoopExec())
+            # Only 2 sub-blocks exist (B1, B2) -> active_questions MUST have at most 2 solve questions (1 per sub-block)!
+            self.assertEqual(len(runtime3.active_questions), 2, runtime3.active_questions)
+            sbs_in_win = {runtime3.question_subblock[q] for q in runtime3.active_questions}
+            self.assertEqual(sbs_in_win, {'B1', 'B2'})
+        finally:
+            for _, _, held, _, _ in list(runtime3.running.values()):
+                for p in held:
+                    try:
+                        p.release()
+                    except Exception:
+                        pass
+            runtime3.running.clear()
+            runtime3.store.__exit__(None, None, None)
+        runtime.sessions.close(); runtime2.sessions.close(); runtime3.sessions.close()
+
+    def test_audit_dep_deadlock_cascade_and_global_closing_freeze(self):
+        task = self.base / 'case_audit_deadlock'
+        media = self.base / 'media_audit_deadlock'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('OK=1\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('求 Q1？', encoding='utf-8')
+        (task / 'questions' / 'Q2.md').write_text('基于 Q1 求 Q2？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['ev']},
+            'Q2': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['ev'], 'deps': ['Q1']},
+        })
+
+        class AbstainHandle:
+            def __init__(self, rec):
+                self.rec = rec; self.alive = True
+            def new_session(self): return True
+            def close(self): self.alive = False
+            def run(self, text, directory, timeout, cancelled):
+                return {'action': {'abstain': True, 'gap': 'artifact_missing', 'reason': 'not_found'},
+                        'usage': {'input': 500, 'output': 20, 'totalTokens': 520}, 'elapsed': 0.01}
+
+        runtime = rt.Runtime(
+            task, media, None, model_key='fake', pool_root=self.base / 'pool-audit-dl',
+            workers=1, model_slots=1, question_window=1,
+            session_mode='rpc', schedule_policy='solve_first', verify_mode='directed',
+            reopen_limit=0, rpc_factory=lambda rec, mgr: AbstainHandle(rec),
+        )
+        out = runtime.run()
+        self.assertIn(out['state'], ('completed', 'partial'), out)
+        self.assertEqual(out['done'], 2)
+        self.assertEqual(out['questions']['Q1']['status'], 'insufficient')
+        self.assertEqual(out['questions']['Q2']['status'], 'blocked')
+
+    def test_global_closing_promotes_drafted_tiered_l2_and_replay_premounts(self):
+        task = self.base / 'case_gc_l2'
+        media = self.base / 'media_gc_l2'
+        task.mkdir(); media.mkdir(); (task / 'questions').mkdir()
+        (media / 'ev.txt').write_text('ANS=OK_42\n', encoding='utf-8')
+        (task / 'content-sources.json').write_text(
+            json.dumps({'ev': {'kind': 'file', 'path': str(media / 'ev.txt')}}), encoding='utf-8')
+        (task / 'questions' / 'Q1.md').write_text('求 ANS？', encoding='utf-8')
+        atomic(task / 'question-specs.json', {
+            'Q1': {'question_type': 'fill_blank', 'answer_type': 'text', 'operation': 'extract',
+                   'evidence_mode': 'free', 'media_ids': ['ev']},
+        })
+        runtime = rt.Runtime(
+            task, media, None, model_key='fake', pool_root=self.base / 'pool-gc-l2',
+            workers=1, model_slots=1, question_window=1, budget=1000,
+            session_mode='rpc', schedule_policy='pipelined', verify_mode='tiered',
+            reopen_limit=0,
+        )
+        runtime.store = rt.Journal(runtime.root)
+        runtime.store.__enter__()
+        try:
+            runtime.run_id = 'unit_gc_l2'
+            runtime.run_dir = runtime.root / 'runs' / runtime.run_id
+            runtime.run_dir.mkdir(parents=True, exist_ok=True)
+            runtime.stopfile = runtime.root / 'stop-gc-l2'
+            runtime.started = time.monotonic()
+            runtime.end = runtime.started + 1000
+            runtime.store.start({})
+            runtime.prepare()
+            cio = runtime._get_reader('Q1', 'solve')
+            rec = cio.call('run_python', {'code': "import json; json.dump({'answer':'OK_42'}, open('result.json','w'))", 'files': []}, runtime.run_dir / 'Q1' / 'solve' / '1')
+            self.assertEqual(rec['status'], 'ok', rec)
+            runtime.rows['Q1'].update({
+                'status': 'drafted', 'role': 'verify', 'turn': 1,
+                'receipts': {'solve': [rec], 'verify': []},
+                'solve': {'answer': 'OK_42', 'confidence': 0.85, 'evidence': [rec['call_id']], 'alternatives': [], 'reason': 'ok'},
+                'verify': None, 'decision': None, 'closing': False, 'reason': '',
+            })
+            runtime.active_questions.clear()
+            runtime.running.clear()
+            runtime.started = time.monotonic() - 950
+            runtime.end = time.monotonic() + 50  # <= 10% of 1000s -> global_closing=True
+            class NoopExec:
+                def submit(self, *a, **kw): raise AssertionError('no submit expected')
+            runtime.schedule(NoopExec())
+            self.assertTrue(runtime._closed_early)
+            self.assertEqual(runtime.rows['Q1']['status'], 'verified_light')
+            self.assertEqual(runtime.rows['Q1']['reason'], 'tiered_closing_replayed_l2')
+        finally:
+            if getattr(runtime, 'sessions', None) is not None:
+                runtime.sessions.close()
+            runtime.store.__exit__(None, None, None)
 
 
 if __name__ == '__main__':

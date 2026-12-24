@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,10 @@ def clean_tree(path: Path) -> None:
 
 
 def build_exe() -> None:
-    pyinstaller = Path(sys.executable).parent / "Scripts" / "pyinstaller.exe"
+    if os.name == "nt":
+        pyinstaller = Path(sys.executable).parent / "Scripts" / "pyinstaller.exe"
+    else:
+        pyinstaller = Path(sys.executable).parent / "pyinstaller"
     cmd = [str(pyinstaller) if pyinstaller.exists() else "pyinstaller",
            "--noconfirm", "--clean", str(ROOT / "packaging" / "pi_forensics.spec")]
     print("[build]", " ".join(cmd))
@@ -67,14 +71,25 @@ def main() -> int:
 
     app = STAGE / "pi-forensics"
     clean_tree(app)
-    (app / "start-gui.bat").write_text(
-        "@echo off\r\n"
-        "cd /d \"%~dp0\"\r\n"
-        "start \"\" pi-forensics.exe --port 8765\r\n"
-        "timeout /t 2 >nul\r\n"
-        "start http://127.0.0.1:8765/\r\n",
-        encoding="utf-8",
-    )
+    if os.name == "nt":
+        (app / "start-gui.bat").write_text(
+            "@echo off\r\n"
+            "cd /d \"%~dp0\"\r\n"
+            "start \"\" pi-forensics.exe --port 8765\r\n"
+            "timeout /t 2 >nul\r\n"
+            "start http://127.0.0.1:8765/\r\n",
+            encoding="utf-8",
+        )
+    else:
+        sh = app / "start-gui.sh"
+        sh.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "cd \"$(dirname \"$0\")\"\n"
+            "exec ./pi-forensics --port \"${1:-8765}\" --open\n",
+            encoding="utf-8",
+        )
+        sh.chmod(0o755)
     (app / "BUILD-INFO.txt").write_text(
         "pi-forensics portable build\n"
         f"built_at: {datetime.now().isoformat(timespec='seconds')}\n"

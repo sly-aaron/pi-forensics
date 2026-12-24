@@ -4,16 +4,34 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import runpy
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
+def _lc_supports_v13_session(exe: Path) -> bool:
+    if not exe.is_file() or (os.name != 'nt' and not os.access(exe, os.X_OK)):
+        return False
+    try:
+        p = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=5)
+        m = re.search(r'(\d+)\.(\d+)', p.stdout or '')
+        if m and (int(m.group(1)), int(m.group(2))) >= (1, 7):
+            return False
+    except Exception:
+        return False
+    return True
+
+
 fixtures = runpy.run_path(str(Path(__file__).with_name('test_pf_volume.py')))
 lc = fixtures['load']('pf_lovely')
 fat = fixtures['fat12']()
-native = os.name == 'nt' and lc._LC.is_file() and importlib.util.find_spec('win32job')
+native = (
+    _lc_supports_v13_session(lc._LC)
+    and (os.name != 'nt' or bool(importlib.util.find_spec('win32job')))
+)
 
 
 class LovelyTests(unittest.TestCase):

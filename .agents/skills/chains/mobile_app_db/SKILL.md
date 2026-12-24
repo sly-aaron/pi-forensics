@@ -41,7 +41,7 @@ description: 手机与应用数据库链。适用于 iOS/Android 备份、微信
 - iOS iTunes 备份中文件按 `Manifest.db` 的 `fileID`（SHA-1 哈希）分桶存于 `00..ff/<fileID>`，必须先查 `Manifest.db` 的 `domain`/`relativePath` 映射到真实 `fileID`，勿猜路径；
 - 同一事实至少两张表印证（account + message）；
 - 不要用“最新一条消息”推断账号归属，可能是群聊/系统消息；
-- 删除记录可能在 WAL 里，不要只查主库。
+- 删除记录可能在 WAL 里，不要只查主库；复制 `*.sqlite` + `-wal` + `-shm` 到 `scratch/` 分析时，务必以只读 URI（`sqlite3.connect("file:...?mode=ro", uri=True)`）打开或先单独备份 `-wal`，切勿在同一脚本里先读 `-wal` 再用普通读写模式 `sqlite3.connect()` 打开主库（关闭连接时 SQLite 会自动 checkpoint 并删除 `-wal`，导致重放失败）。
 
 ## 自检
 

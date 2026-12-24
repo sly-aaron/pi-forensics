@@ -24,32 +24,32 @@ description: 取证工具总则与工具选择。任何取证任务开始前使�
 
 | 工具 | 路径 | 用途 |
 |---|---|---|
-| Python | `python` | 所有脚本（用 `-I`） |
+| Python | `D:\Programs\Python\Python313\python.exe` | 所有脚本（用 `-I`） |
 | disk.py | `<PROJECT_ROOT>\tools\disk.py` | **默认自动后端**：E01/VMDK→LovelyCarve；raw→pytsk3；dissect 兜底 |
-| LovelyCarve CLI | `lovelycarve-cli` | 镜像浏览/读取/哈希/搜索/雕复/挂载（1.3.0） |
-| AIM CLI | `<FORENSIC_TOOL_PATH>` | 只读挂载 E01/VMDK（需管理员） |
-| X-Ways 20.1 | `<FORENSIC_TOOL_PATH> Forensics\xwforensics64.exe` | 官方 CLI `NewCase/AddImage/RVS`、.whs；社区 MCP |
-| Autopsy | `<FORENSIC_TOOL_PATH>` | GUI 深挖 |
-| Sleuthkit CLI | `<FORENSIC_TOOL_PATH>` | fls/icat/mmls/fsstat（raw 分区） |
-| bulk_extractor | `<FORENSIC_TOOL_PATH>` | 特征提取/雕刻 |
-| 火眼 GES CLI | `<FORENSIC_TOOL_PATH>` | `evidence create` 建案+解析；`ls/read/grep` |
-| Volatility3 | `<PROGRAMS_DIR>` | 内存分析（`-q`） |
-| Regipy | `<FORENSIC_TOOL_PATH>` | 注册表 hive 事务日志恢复/dump/find |
+| LovelyCarve CLI | `<TOOLS_DIR>/lovelycarve-cli/lovelycarve-cli.exe` | 镜像浏览/读取/哈希/搜索/雕复/挂载（1.3.0） |
+| AIM CLI | `<TOOLS_DIR>/digital-forensics\Arsenal-Image-Mounter-v3.12.331\aim_cli.exe` | 只读挂载 E01/VMDK（需管理员） |
+| X-Ways 20.1 | `<TOOLS_DIR>/digital-forensics\X-Ways Forensics\xwforensics64.exe` | 官方 CLI `NewCase/AddImage/RVS`、.whs；社区 MCP |
+| Autopsy | `<TOOLS_DIR>/digital-forensics\autopsy\bin\autopsy64.exe` | GUI 深挖 |
+| Sleuthkit CLI | `<TOOLS_DIR>/digital-forensics\sleuthkit\sleuthkit-4.15.0-win32\bin\fls.exe` | fls/icat/mmls/fsstat（raw 分区） |
+| bulk_extractor | `<TOOLS_DIR>/digital-forensics\bulk_extractor\bulk_extractor64.exe` | 特征提取/雕刻 |
+| 火眼 GES CLI | `<TOOLS_DIR>/digital-forensics\GoldenEyesV4\skills\ges-case-analysis\bin\ges.exe` | `evidence create` 建案+解析；`ls/read/grep` |
+| Volatility3 | `D:\Programs\Python\Python313\Scripts\vol.EXE` | 内存分析（`-q`） |
+| Regipy | `<TOOLS_DIR>/digital-forensics\regipy\regipy.bat` | 注册表 hive 事务日志恢复/dump/find |
 | MemProcFS | `...\Lovelymem_20251109\Tools\MemProcFs\MemProcFS.exe` | 内存挂载为文件系统 |
 | LovelyMem | `...\LovelymemLuxe.exe` | 内存 GUI |
-| IDA 9.4 | `<FORENSIC_TOOL_PATH> Professional 9.4\ida.exe`（`idat.exe` 无头） | 逆向 |
+| IDA 9.4 | `<TOOLS_DIR>\ctf\IDA Professional 9.4\ida.exe`（`idat.exe` 无头） | 逆向 |
 | jadx / apktool | `...\digital-forensics\jadx-cli.bat` / `...\apktool\apktool.bat` | APK |
-| mvt | `<FORENSIC_TOOL_PATH>` / `mvt-android.bat` | 手机 IOC |
+| mvt | `<TOOLS_DIR>/digital-forensics\mvt\mvt-ios.bat` / `mvt-android.bat` | 手机 IOC |
 | Chainsaw / Hayabusa | `...\chainsaw\chainsaw\chainsaw.exe` / `...\hayabusa-4.4.0-win-x64.exe` | EVTX 规则/检测 |
-| log2timeline | `<FORENSIC_TOOL_PATH>` | plaso 时间线 |
-| zsteg / steghide | `<FORENSIC_TOOL_PATH>` / `...\steghide\steghide\steghide.exe` | 隐写 |
-| ExifTool | `<FORENSIC_TOOL_PATH>` | 元数据 |
+| log2timeline | `<TOOLS_DIR>/digital-forensics\plaso\log2timeline.bat` | plaso 时间线 |
+| zsteg / steghide | `<TOOLS_DIR>/digital-forensics\zsteg\zsteg.bat` / `...\steghide\steghide\steghide.exe` | 隐写 |
+| ExifTool | `<TOOLS_DIR>/digital-forensics\exiftool\ExifTool.exe` | 元数据 |
 | iLEAPP / ALEAPP | `...\iLEAPP-2026.4.4...\ileapp.exe` / `...\ALEAPP-2026.4.5...\aleapp.exe` | iOS/Android 解析 |
 | hashcat / john | `...\hashcat-7.1.2\hashcat.exe` / `...\john-1.9.0-jumbo...\run\john.exe` | 密码破解 |
-| tshark | `<PROGRAMS_DIR>` | 流量分析 |
-| ffprobe/ffmpeg | `<PROGRAMS_DIR>` | 媒体信息/抽帧 |
-| 7z | `<PROGRAMS_DIR>` | 压缩包 |
-| nmap | `<PROGRAMS_DIR>` | 网络（需授权） |
+| tshark | `D:\Programs\Wireshark\tshark.exe` | 流量分析 |
+| ffprobe/ffmpeg | `D:\Programs\ffmpeg\...\bin\` | 媒体信息/抽帧 |
+| 7z | `D:\Programs\7-Zip\7z.exe` | 压缩包 |
+| nmap | `D:\Programs\Nmap\nmap.EXE` | 网络（需授权） |
 | oletools/pefile/capstone/PIL/fitz/yara | Python 库 | 文档/逆向/图片/PDF |
 
 完整分工（含 GUI/人工工具、版本、路径）见 `tools/tool_matrix.md`；**接口分类（CLI/MCP/GUI/库）见 `tools/tool_interface_matrix.md`，AI 默认只用 CLI/MCP/库，GUI 只做人工复核。**

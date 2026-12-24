@@ -3,12 +3,12 @@
     "xwf-mcp": {
       "command": "python",
       "args": ["run_xwf_mcp.py"],
-      "cwd": "D:\\Programs\\XWF-mcp",
+      "cwd": "/path/to/xwf-mcp",
       "env": {
-        "XWF_PROJECT_ROOT": "D:\\Programs\\XWF-mcp",
-        "XWF_XWAYS_EXE": "D:\\Tools\\digital-forensics\\X-Ways Forensics\\xwforensics64.exe",
-        "XWF_CASES_ROOT": "E:\\取证智能体\\cases\\xways",
-        "XWF_EXPORTS_DIR": "E:\\取证智能体\\cases\\xways\\exports"
+        "XWF_PROJECT_ROOT": "/path/to/xwf-mcp",
+        "XWF_XWAYS_EXE": "/path/to/X-Ways Forensics/xwforensics64.exe",
+        "XWF_CASES_ROOT": "/path/to/cases/xways",
+        "XWF_EXPORTS_DIR": "/path/to/cases/xways/exports"
       }
     }
   }

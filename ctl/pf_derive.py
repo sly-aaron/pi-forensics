@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from pathlib import Path
 import tarfile
 import zipfile
@@ -53,6 +54,8 @@ def _image_facts(path):
                     name = ExifTags.TAGS.get(key, str(key))
                     if isinstance(value, (bytes, bytearray)):
                         value = 'hex:' + bytes(value[:64]).hex()
+                    elif isinstance(value, float) and not math.isfinite(value):
+                        value = str(value)
                     elif not isinstance(value, (str, int, float, bool)) and value is not None:
                         value = str(value)[:200]
                     exif[str(name)] = value

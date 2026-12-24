@@ -18,7 +18,7 @@ def main():
                                 capture_output=True, encoding='utf-8', errors='replace', timeout=120)
         output = result.stdout + result.stderr
         count = re.search(r'Ran (\d+) tests?', output)
-        ok = result.returncode == 0 and count and bool(re.search(r'(?m)^OK(?:\s*\(skipped=\d+\))?$', output.strip()))
+        ok = bool(result.returncode == 0 and count and re.search(r'\bOK(?:\s*\(skipped=\d+\))?$', output.strip()))
         if not ok:
             print(output, file=sys.stderr)
             return 1

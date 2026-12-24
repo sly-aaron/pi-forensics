@@ -272,6 +272,8 @@ def _pin_data(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
             merged.update(nested)
     if _launch_keys_present(merged):
         return None
+    if not _declared_readonly(merged):
+        return None
     approved = any(merged.get(key) is True for key in _APPROVAL_TRUE_KEYS)
     if not approved:
         for key in ('review_status', 'approval_status', 'status'):
@@ -720,7 +722,16 @@ class CapabilityBroker:
         details: list[dict[str, Any]] = []
         for name, row, source in candidates:
             caps = _safe_capabilities(row)
-            if not self._is_allowed(allowed, name, requirement, caps):
+            cand_path = row.get('path')
+            if not isinstance(cand_path, str):
+                cand_path = None
+                if source == 'registry':
+                    for pk in _PIN_KEYS:
+                        nested = row.get(pk)
+                        if isinstance(nested, Mapping) and isinstance(nested.get('path'), str):
+                            cand_path = nested.get('path')
+                            break
+            if not self._is_allowed(allowed, name, requirement, caps, path=cand_path):
                 details.append({'name': name, 'reason': 'not_in_allowlist'})
                 continue
             if source == 'registry':

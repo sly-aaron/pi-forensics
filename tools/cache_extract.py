@@ -2,7 +2,7 @@
 
 Usage:
   python -I tools/cache_extract.py --image <e01> --path "/Windows/System32/config/SOFTWARE" \
-      --out-dir case-map/cache/IMG-WIN-01
+      --out-dir case-map/cache/COM-01
 
 The helper is intentionally small: workers use it for hives/evtx/logs that would
 otherwise be opened repeatedly. It is read-only on the evidence.

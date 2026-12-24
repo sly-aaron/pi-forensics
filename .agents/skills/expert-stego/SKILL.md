@@ -12,18 +12,18 @@ description: 隐写与文件雕刻。适用于图片/音频隐写、文件尾附
 
 ## 工具（本机）
 
-- **LovelyCarve CLI 1.3.0**：`lovelycarve-cli`（`carve`/`files search`/`mounts`）
-- **binwalk**：`<FORENSIC_TOOL_PATH>`
-- **foremost**：`<FORENSIC_TOOL_PATH>`
-- **strings 2.54**：`<FORENSIC_TOOL_PATH>`
-- **zsteg 0.2.14**：`<FORENSIC_TOOL_PATH>`（PNG/BMP LSB）
-- **steghide 0.5.1**：`<FORENSIC_TOOL_PATH>`（JPEG/音频）
-- **ExifTool 13.64**：`<FORENSIC_TOOL_PATH>`（元数据/尾附数据）
-- **MP3Stego**：`<FORENSIC_TOOL_PATH>`
-- **StegSolve 1.5**：`<FORENSIC_TOOL_PATH>`（图片隐写，人工）
+- **LovelyCarve CLI 1.3.0**：`<TOOLS_DIR>/lovelycarve-cli/lovelycarve-cli.exe`（`carve`/`files search`/`mounts`）
+- **binwalk**：`<TOOLS_DIR>/digital-forensics\ForensicDesktop\bin\tools\binwalk\binwalk.exe`
+- **foremost**：`<TOOLS_DIR>\ctf\CTF-NetA-V2.9.3\plugins\foremostlrb\foremost.exe`
+- **strings 2.54**：`<TOOLS_DIR>\ctf\Strings\strings.exe`
+- **zsteg 0.2.14**：`<TOOLS_DIR>/digital-forensics\zsteg\zsteg.bat`（PNG/BMP LSB）
+- **steghide 0.5.1**：`<TOOLS_DIR>/digital-forensics\steghide\steghide\steghide.exe`（JPEG/音频）
+- **ExifTool 13.64**：`<TOOLS_DIR>/digital-forensics\exiftool\ExifTool.exe`（元数据/尾附数据）
+- **MP3Stego**：`<TOOLS_DIR>\ctf\MP3Stego\MP3StegoDecode.exe`
+- **StegSolve 1.5**：`<TOOLS_DIR>\ctf\steg\StegSolve-1.5.jar`（图片隐写，人工）
 - **tesseract**：`...\autopsy\autopsy\Tesseract-OCR\tesseract.exe`
 - Python：`PIL`、`zipfile`、`struct`
-- 7z：`<PROGRAMS_DIR>`
+- 7z：`D:\Programs\7-Zip\7z.exe`
 - MCP：`strings_search`、`hash_file`
 
 ## 常用操作
@@ -40,18 +40,18 @@ with open(path, "rb") as f:
 
 ```bash
 # zsteg 的 Ruby/zpng 对中文路径会报 EINVAL：先复制到纯 ASCII 路径
-copy "<原图>" "<FORENSIC_TOOL_PATH>"
+copy "<原图>" "<TOOLS_DIR>/digital-forensics\zsteg\work\img.png"
 # LSB / PNG 通道扫描（Tools 包装器已默认加 --no-file）
-"<FORENSIC_TOOL_PATH>" -a "<FORENSIC_TOOL_PATH>"
+"<TOOLS_DIR>/digital-forensics\zsteg\zsteg.bat" -a "<TOOLS_DIR>/digital-forensics\zsteg\work\img.png"
 # JPEG/音频隐写（无口令先试空口令）
-"<FORENSIC_TOOL_PATH>" info <file.jpg>
-"<FORENSIC_TOOL_PATH>" extract -sf <file.jpg> -p "" -xf "work/<QX>/stego/out.bin"
+"<TOOLS_DIR>/digital-forensics\steghide\steghide\steghide.exe" info <file.jpg>
+"<TOOLS_DIR>/digital-forensics\steghide\steghide\steghide.exe" extract -sf <file.jpg> -p "" -xf "work/<QX>/stego/out.bin"
 # 元数据/尾附数据
-"<FORENSIC_TOOL_PATH>" -a -u <file>
+"<TOOLS_DIR>/digital-forensics\exiftool\ExifTool.exe" -a -u <file>
 # 结构检查（zip 伪装）
-"<PROGRAMS_DIR>" l <file>
+"D:\Programs\7-Zip\7z.exe" l <file>
 # 提取附加在文件尾的 zip（若识别为 zip）
-"<PROGRAMS_DIR>" x <file> -owork/<QX>/stego
+"D:\Programs\7-Zip\7z.exe" x <file> -owork/<QX>/stego
 ```
 
 ## 判断要点

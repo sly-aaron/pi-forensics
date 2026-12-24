@@ -455,7 +455,7 @@ tbody tr:hover{background:rgba(56,189,248,.05)}
             </div>
             <div class="field">
               <label>失败重试次数 <code>--retries</code></label>
-              <input id="cfg_retries" type="number" min="0" max="10" value="2" class="input-dark" />
+              <input id="cfg_retries" type="number" min="0" max="8" value="2" class="input-dark" />
             </div>
             <div class="field">
               <label>模型 Provider <code>--provider</code></label>
@@ -513,7 +513,7 @@ tbody tr:hover{background:rgba(56,189,248,.05)}
             </div>
             <div class="field">
               <label>空闲回炉次数 <code>--reopen-limit</code></label>
-              <input id="cfg_reopen_limit" type="number" min="0" max="10" value="1" class="input-dark" />
+              <input id="cfg_reopen_limit" type="number" min="0" max="5" value="1" class="input-dark" />
               <div class="hint">主扫空闲后自动重开非 L3 题（L2 失败自动保底不降级）</div>
             </div>
             <div class="field">
@@ -554,7 +554,7 @@ tbody tr:hover{background:rgba(56,189,248,.05)}
             </div>
             <div class="field">
               <label>模型并发槽 <code>--model-slots</code></label>
-              <input id="cfg_model_slots" type="number" min="0" max="64" value="0" class="input-dark" />
+              <input id="cfg_model_slots" type="number" min="0" max="32" value="0" class="input-dark" />
             </div>
             <div class="field">
               <label>工具执行槽 <code>--tool-slots</code></label>
@@ -566,7 +566,7 @@ tbody tr:hover{background:rgba(56,189,248,.05)}
             </div>
             <div class="field">
               <label>角色会话槽 <code>--session-slots</code></label>
-              <input id="cfg_session_slots" type="number" min="0" max="128" value="0" class="input-dark" />
+              <input id="cfg_session_slots" type="number" min="0" max="64" value="0" class="input-dark" />
             </div>
             <div class="field">
               <label>Verify 保留槽 <code>--verify-slots</code></label>
@@ -820,15 +820,15 @@ tbody tr:hover{background:rgba(56,189,248,.05)}
     <div style="display:flex;flex-direction:column;gap:10px">
       <div class="field">
         <label>任务名称</label>
-        <input id="nt_name" class="input-dark" placeholder="例如 demo-case" />
+        <input id="nt_name" class="input-dark" placeholder="例如 case-demo-01" />
       </div>
       <div class="field">
         <label>检材目录绝对路径（只读挂载源）</label>
-        <input id="nt_material" class="input-dark mono" placeholder="例如 /path/to/evidence" />
+        <input id="nt_material" class="input-dark mono" placeholder="例如 C:\evidence\case01" />
       </div>
       <div class="field">
         <label>题目文件路径（可选，与下方粘贴二选一）</label>
-        <input id="nt_qpath" class="input-dark mono" placeholder="例如 /path/to/questions.txt" />
+        <input id="nt_qpath" class="input-dark mono" placeholder="例如 C:\evidence\questions.txt" />
       </div>
       <div class="field">
         <label>或直接粘贴题目文本（Q1：... 格式）</label>
@@ -877,6 +877,7 @@ const STATE = {
   expertsData: null,
   selectedExpert: "",
   modelsData: null,
+  openReceipts: new Set(),
 };
 
 const RT_STATE_ZH = {
@@ -1012,8 +1013,10 @@ $("taskSelect").addEventListener("change", async e => {
 
 async function refreshState(){
   if(!STATE.task) return;
+  const reqTask = STATE.task;
   try{
-    const d = await api("/api/state?task=" + encodeURIComponent(STATE.task));
+    const d = await api("/api/state?task=" + encodeURIComponent(reqTask));
+    if(STATE.task !== reqTask) return;
     STATE.data = d;
     renderTopbar();
     renderOverview();
@@ -1185,8 +1188,8 @@ function renderOverview(){
       <td class="mono" style="font-size:11.5px">${fmtTok(b.tokens_total||0)}<div style="font-size:10.5px;color:var(--muted)">缓存 ${b.cache_hit_pct||0}% · 折${b.compactions||0}</div></td>
       <td class="mono" style="font-size:11.5px">${fmtRmb(b.est_rmb||0)}</td>
       <td style="text-align:right;white-space:nowrap">
-        <button class="btn btn-xs" onclick="jumpToBlock('${esc(b.id)}')">分析</button>
-        ${!b.virtual ? `<button class="btn btn-xs btn-primary" ${d.write_blocked?"disabled":""} onclick="runBlockAction('${esc(b.id)}')">▶ 跑板块</button>` : ""}
+        <button class="btn btn-xs" data-act="jump-block" data-bid="${esc(b.id)}">分析</button>
+        ${!b.virtual ? `<button class="btn btn-xs btn-primary" ${d.write_blocked?"disabled":""} data-act="run-block" data-bid="${esc(b.id)}">▶ 跑板块</button>` : ""}
       </td>
     </tr>`;
   }).join("") || `<tr><td colspan="7" class="empty-state">暂无板块数据</td></tr>`;
@@ -1345,9 +1348,10 @@ function renderQuestionDetail(det){
 
   const receiptsHtml = shownRcpts.map(c => {
     const isCited = citedSet.has(c.call_id);
+    const isOpen = STATE.openReceipts.has(c.call_id);
     const okCls = c.status === "ok" ? "st-verified" : (c.status === "error" ? "st-conflict" : "st-pending");
-    return `<div class="receipt-card ${isCited?'cited':''}">
-      <div class="receipt-hd" onclick="this.parentElement.classList.toggle('open')">
+    return `<div class="receipt-card ${isCited?'cited':''} ${isOpen?'open':''}" data-cid="${esc(c.call_id)}">
+      <div class="receipt-hd" data-act="toggle-receipt" data-cid="${esc(c.call_id)}">
         <span class="mono" style="color:var(--muted);min-width:26px">#${c.index}</span>
         <span class="mono" style="font-weight:700;color:var(--cyan)">${esc(c.tool)}</span>
         <span class="pill ${okCls}">${esc(c.status)}</span>
@@ -1409,10 +1413,10 @@ function renderQuestionDetail(det){
         </div>
       </div>
       <div class="top-group">
-        <button class="btn btn-sm" ${blockedWrite?"disabled":""} onclick="runQAction('solve_q','${esc(det.id)}')">单题求解</button>
-        <button class="btn btn-sm" ${blockedWrite?"disabled":""} onclick="runQAction('verify_q','${esc(det.id)}')">单题盲验</button>
-        <button class="btn btn-primary btn-sm" ${blockedWrite?"disabled":""} onclick="runFullQ('${esc(det.id)}')">↻ 完整重跑</button>
-        ${(solve.answer || det.answer_fm?.answer) ? `<button class="btn btn-sm" onclick="copyText(${JSON.stringify(String(solve.answer||det.answer_fm?.answer||''))})">⧉ 复制答案</button>` : ""}
+        <button class="btn btn-sm" ${blockedWrite?"disabled":""} data-act="solve-q" data-qid="${esc(det.id)}">单题求解</button>
+        <button class="btn btn-sm" ${blockedWrite?"disabled":""} data-act="verify-q" data-qid="${esc(det.id)}">单题盲验</button>
+        <button class="btn btn-primary btn-sm" ${blockedWrite?"disabled":""} data-act="full-q" data-qid="${esc(det.id)}">↻ 完整重跑</button>
+        ${(solve.answer || det.answer_fm?.answer) ? `<button class="btn btn-sm" onclick="copyCurrentAnswer()">⧉ 复制答案</button>` : ""}
       </div>
     </div>
 
@@ -1423,13 +1427,13 @@ function renderQuestionDetail(det){
 
     <div class="compare-grid">
       <div class="ans-box">
-        <div class="card-hd" style="margin-bottom:4px"><span class="card-title" style="font-size:12px">Solve 独立求解</span><span class="mono" style="font-size:11px;color:var(--text-2)">conf: ${solve.confidence ?? "—"}</span></div>
+        <div class="card-hd" style="margin-bottom:4px"><span class="card-title" style="font-size:12px">Solve 独立求解</span><span class="mono" style="font-size:11px;color:var(--text-2)">conf: ${esc(solve.confidence ?? "—")}</span></div>
         <div class="ans-val">${esc(solve.answer ?? det.answer_fm?.answer ?? "—")}</div>
         <div style="font-size:11.5px;color:var(--text-2)">${esc(solve.reason || "尚无求解说明")}</div>
         ${(solve.alternatives && solve.alternatives.length) ? `<div style="font-size:11px;color:var(--l2)">alternatives: ${esc(JSON.stringify(solve.alternatives))}</div>` : ""}
       </div>
       <div class="ans-box">
-        <div class="card-hd" style="margin-bottom:4px"><span class="card-title" style="font-size:12px">Verify 独立复算</span><span class="mono" style="font-size:11px;color:var(--text-2)">conf: ${verify.confidence ?? "—"}</span></div>
+        <div class="card-hd" style="margin-bottom:4px"><span class="card-title" style="font-size:12px">Verify 独立复算</span><span class="mono" style="font-size:11px;color:var(--text-2)">conf: ${esc(verify.confidence ?? "—")}</span></div>
         <div class="ans-val">${esc(verify.answer ?? "—")}</div>
         <div style="font-size:11.5px;color:var(--text-2)">${esc(verify.reason || "尚未完成独立复算")}</div>
         ${(verify.alternatives && verify.alternatives.length) ? `<div style="font-size:11px;color:var(--l2)">alternatives: ${esc(JSON.stringify(verify.alternatives))}</div>` : ""}
@@ -1555,6 +1559,7 @@ function buildCliCommandPreview(){
     ["compact_tokens","--compact-tokens",0],["compact_turns","--compact-turns",0],
     ["budget_duration","--budget-duration",0],["cost_budget","--cost-budget",0],
     ["max_calls","--max-calls",0],["retries","--retries",2],["idle_seconds","--idle-seconds",600],
+    ["reserve_mb","--reserve-mb",128],
     ["max_question_tokens","--max-question-tokens",2500000],["reopen_budget_scale","--reopen-budget-scale",0.65]
   ];
   for(const [k, f, defv] of optMap){
@@ -1703,8 +1708,10 @@ $("btnExportSessionZip").onclick = () => { if(STATE.task) location.href = "/api/
 /* ========== VIEW 4: SUBMIT & SUMMARY ========== */
 async function loadSummary(){
   if(!STATE.task) return;
+  const reqTask = STATE.task;
   try{
-    const s = await api("/api/summary?task=" + encodeURIComponent(STATE.task));
+    const s = await api("/api/summary?task=" + encodeURIComponent(reqTask));
+    if(STATE.task !== reqTask) return;
     STATE.summary = s;
     renderSubmitTable();
   }catch(e){ toast("加载汇总失败：" + e.message, "err"); }
@@ -1774,16 +1781,18 @@ async function loadActivity(){
     $("activityBox").textContent = JSON.stringify({
       runtime_state: a.runtime?.state, run_id: a.runtime?.run_id,
       done: a.runtime?.done, verified: a.runtime?.verified,
-      metrics: a.runtime?.metrics, events: (a.events||[]).slice(-20)
+      metrics: a.runtime?.metrics, events: (a.events || a.items || []).slice(-20)
     }, null, 2);
   }catch(e){ $("activityBox").textContent = "加载失败: " + e.message; }
 }
 
 /* ========== VIEW 2.5: EXPERT CHAINS & ROUTING ========== */
 async function loadExpertsPanel(silent=false){
+  const reqTask = STATE.task;
   try{
-    const url = "/api/experts" + (STATE.task ? ("?task=" + encodeURIComponent(STATE.task)) : "");
+    const url = "/api/experts" + (reqTask ? ("?task=" + encodeURIComponent(reqTask)) : "");
     const data = await api(url);
+    if(STATE.task !== reqTask) return;
     STATE.expertsData = data;
     const exps = data.experts || [];
     $("navExp").textContent = exps.length;
@@ -1912,7 +1921,7 @@ async function loadModelsPanel(){
     const providers = m.providers || [];
     const flat = m.models || [];
     $("modelsCfgPath").textContent = `配置文件：${m.path || ""} · Pi 目录：${m.models_json || ""}`;
-    $("allModelsDatalist").innerHTML = flat.map(x => `<option value="${esc(x.value)}">${esc(x.name)} (${x.contextWindow||'?'})</option>`).join("");
+    $("allModelsDatalist").innerHTML = flat.map(x => `<option value="${esc(x.value)}">${esc(x.name)} (${esc(x.contextWindow||'?')})</option>`).join("");
 
     // Populate verify provider dropdown
     const curProv = $("vt_provider").value;
@@ -1959,7 +1968,7 @@ async function loadModelsPanel(){
         ${providers.map(p => {
           const firstMid = (p.models && p.models[0] && p.models[0].id) || "";
           const mHtml = (p.models || []).slice(0, 6).map(mm =>
-            `<span class="chip" style="padding:1px 6px;font-size:10.5px;margin:2px 2px 0 0;cursor:pointer" title="点击填入验证区" onclick="pickForVerify('${esc(p.id)}','${esc(mm.id)}')">${esc(mm.id)}${mm.contextWindow?` <span style="color:var(--muted)">${Math.round(mm.contextWindow/1000)}k</span>`:""}</span>`
+            `<span class="chip" style="padding:1px 6px;font-size:10.5px;margin:2px 2px 0 0;cursor:pointer" title="点击填入验证区" data-act="pick-verify" data-prov="${esc(p.id)}" data-mid="${esc(mm.id)}">${esc(mm.id)}${mm.contextWindow?` <span style="color:var(--muted)">${Math.round(Number(mm.contextWindow)/1000)}k</span>`:""}</span>`
           ).join("") || `<span style="color:var(--muted)">—</span>`;
           return `<tr>
             <td>
@@ -1969,10 +1978,10 @@ async function loadModelsPanel(){
             <td><span class="pill ${p.auth==='ready'?'st-verified':'st-blocked'}">${p.auth==='ready'?'已就绪':'缺凭据'}</span></td>
             <td>${mHtml}</td>
             <td style="text-align:right;white-space:nowrap">
-              <button class="btn btn-xs" onclick="pickAndTest('${esc(p.id)}','${esc(firstMid)}',false)">校验</button>
-              <button class="btn btn-xs btn-primary" onclick="pickAndTest('${esc(p.id)}','${esc(firstMid)}',true)">⚡ 实测</button>
-              <button class="btn btn-xs" onclick="useProvider('${esc(p.id)}','${esc(firstMid)}')">选用</button>
-              <button class="btn btn-xs btn-danger" onclick="deleteProvider('${esc(p.id)}')">删</button>
+              <button class="btn btn-xs" data-act="test-prov" data-prov="${esc(p.id)}" data-mid="${esc(firstMid)}" data-ping="0">校验</button>
+              <button class="btn btn-xs btn-primary" data-act="test-prov" data-prov="${esc(p.id)}" data-mid="${esc(firstMid)}" data-ping="1">⚡ 实测</button>
+              <button class="btn btn-xs" data-act="use-prov" data-prov="${esc(p.id)}" data-mid="${esc(firstMid)}">选用</button>
+              <button class="btn btn-xs btn-danger" data-act="del-prov" data-prov="${esc(p.id)}">删</button>
             </td>
           </tr>`;
         }).join("") || `<tr><td colspan="4" class="empty-state">未配置 Provider</td></tr>`}
@@ -2074,7 +2083,10 @@ $("btnDiscoverModels").onclick = async () => {
     });
     const list = res.models || [];
     $("discoverBox").innerHTML = list.length
-      ? `发现 ${list.length} 个模型（点击填入）：` + list.slice(0, 15).map(m => `<span class="chip" style="padding:1px 7px;margin:3px 3px 0 0;cursor:pointer" onclick="$('ap_model').value='${esc(m)}'">${esc(m)}</span>`).join("")
+      ? `发现 ${list.length} 个模型（点击填入）：` + list.slice(0, 15).map(m => {
+          const mid = typeof m === "string" ? m : String(m && m.id || "");
+          return `<span class="chip" style="padding:1px 7px;margin:3px 3px 0 0;cursor:pointer" data-act="fill-model" data-mid="${esc(mid)}">${esc(mid)}</span>`;
+        }).join("")
       : "未发现模型，请检查 Base URL 与 API Key";
   }catch(e){ $("discoverBox").textContent = "拉取失败：" + e.message; }
 };
@@ -2145,10 +2157,47 @@ async function loadToolsPanel(){
 $("btnDetectTools").onclick = async () => {
   try{
     const d = await api("/api/tools_detect");
-    toast(`探测完成：已找到 ${Object.keys(d.found||{}).length} 项，缺失 ${(d.missing||[]).length} 项`);
+    const merged = {...(d.current || {}), ...(d.found || {})};
+    if(Object.keys(d.found || {}).length){
+      await api("/api/tool_settings", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({paths: merged})
+      });
+    }
+    toast(`探测完成并已保存：已找到 ${Object.keys(d.found||{}).length} 项，缺失 ${(d.missing||[]).length} 项`);
     loadToolsPanel();
   }catch(e){ toast(e.message, "err"); }
 };
+
+function copyCurrentAnswer(){
+  const det = STATE.qDetail || {};
+  const ans = (det.solve && det.solve.answer) || (det.answer_fm && det.answer_fm.answer) || "";
+  if(ans) copyText(String(ans));
+}
+
+document.addEventListener("click", e => {
+  const el = e.target.closest("[data-act]");
+  if(!el) return;
+  const act = el.dataset.act;
+  if(act === "jump-block") jumpToBlock(el.dataset.bid || "");
+  else if(act === "run-block") runBlockAction(el.dataset.bid || "");
+  else if(act === "solve-q") runQAction("solve_q", el.dataset.qid || "");
+  else if(act === "verify-q") runQAction("verify_q", el.dataset.qid || "");
+  else if(act === "full-q") runFullQ(el.dataset.qid || "");
+  else if(act === "toggle-receipt"){
+    const cid = el.dataset.cid || "";
+    const card = el.parentElement;
+    if(card){
+      card.classList.toggle("open");
+      if(card.classList.contains("open")) STATE.openReceipts.add(cid);
+      else STATE.openReceipts.delete(cid);
+    }
+  } else if(act === "pick-verify") pickForVerify(el.dataset.prov || "", el.dataset.mid || "");
+  else if(act === "test-prov") pickAndTest(el.dataset.prov || "", el.dataset.mid || "", el.dataset.ping === "1");
+  else if(act === "use-prov") useProvider(el.dataset.prov || "", el.dataset.mid || "");
+  else if(act === "del-prov") deleteProvider(el.dataset.prov || "");
+  else if(act === "fill-model") $("ap_model").value = el.dataset.mid || "";
+});
 
 /* ========== NEW TASK & AUTH & UTILS ========== */
 function closeModal(id){ $(id).classList.remove("open"); }

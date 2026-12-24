@@ -80,10 +80,11 @@ _ADAPTERS = {
         'caps': ['memory_analysis', 'memory_info'],
         'input_types': ['memory_dump'],
         'accepts_original': True,
-        'argv': ['-device', '{path}', '-forensic', '1', '-print', 'info'],
+        'invocable': False, 'use': 'volatility3 (MemProcFS requires interactive Dokan/FUSE mount)',
+        'argv': ['-device', '{path}', '-forensic', '1'],
         'template_args': ['path'], 'optional': ['path'], 'defaults': {},
         'timeout': 240, 'silent_fail': ['empty', 'unsupported', 'truncated'],
-        'exit_codes': {'0': 'ok'}, 'example': 'MemProcFS 只读内存摘要；不写宿主机磁盘',
+        'exit_codes': {'0': 'ok'}, 'example': 'MemProcFS 需要交互挂载；内存分析请使用 volatility3 适配器',
     },
     'regipy': {
         'tool': 'regipy', 'kind': 'windows', 'expert': 'windows',
@@ -120,7 +121,8 @@ _ADAPTERS = {
                         'pdf_document', 'office_document', 'pe_executable', 'audio_video',
                         'zip_archive', 'apk_archive'],
         'argv': ['-charset', 'filename=utf8', '-json', '-G1', '-s', '-x', 'System:FileModifyDate',
-                 '-x', 'System:FileAccessDate', '-x', 'System:FileCreateDate', '{path}'],
+                 '-x', 'System:FileAccessDate', '-x', 'System:FileCreateDate',
+                 '-x', 'System:FileInodeChangeDate', '{path}'],
         'template_args': ['path'], 'optional': ['path'], 'defaults': {},
         'timeout': 60, 'silent_fail': ['empty', 'unsupported', 'truncated'],
         'exit_codes': {'0': 'ok'}, 'example': 'exiftool -json 只读取元数据',
@@ -151,7 +153,7 @@ _ADAPTERS = {
         'caps': ['binary_strings'],
         'input_types': ['pe_executable', 'elf_executable', 'macho_executable',
                         'unknown_binary', 'memory_dump', 'pdf_document'],
-        'argv': ['-n', '6', '{path}'],
+        'argv': ['-a', '-n', '6', '{path}'],
         'template_args': ['path'], 'optional': ['path'], 'defaults': {},
         'timeout': 60, 'silent_fail': ['empty', 'unsupported', 'truncated'],
         'exit_codes': {'0': 'ok'}, 'example': 'strings 读取可打印字符串',
@@ -233,10 +235,57 @@ _PARAM_SCHEMA = {
 _SILENT_RE = re.compile(r'(no (?:such )?file|cannot open|unsupported|not supported|'
                         r'not an? (?:valid|supported)|invalid (?:argument|format)|'
                         r'access denied|permission denied|error reading|unable to parse)', re.I)
+_BAT_META_RE = re.compile(r'[&|<>^%"!\r\n]')
 
 
 class AdapterError(ValueError):
     pass
+
+
+_TOOL_ALIASES = {
+    'lovelycarve_cli': ('lovelycarve-cli',),
+    'fls': ('fls',),
+    'tshark': ('tshark',),
+    'volatility3': ('vol', 'vol3', 'volatility3'),
+    'memprocfs': ('memprocfs',),
+    'regipy': ('regipy', 'regipy-dump'),
+    'hayabusa': ('hayabusa',),
+    'chainsaw': ('chainsaw',),
+    'exiftool': ('exiftool',),
+    'ffprobe': ('ffprobe',),
+    'sevenzip': ('7z', '7zz', '7za'),
+    'strings': ('strings',),
+    'jadx': ('jadx', 'jadx-cli'),
+    'apktool': ('apktool',),
+    'olevba': ('olevba', 'olevba3'),
+}
+
+
+def _which_native(name: str) -> str | None:
+    """Resolve CLI on PATH; on Linux/WSL avoid Windows /mnt/<drive> interop if possible."""
+    hit = shutil.which(name)
+    if hit and os.name != 'nt' and hit.startswith('/mnt/'):
+        for base in os.environ.get('PATH', '').split(os.pathsep):
+            if not base or base.startswith('/mnt/'):
+                continue
+            cand = Path(base) / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        return None
+    if not hit and os.name != 'nt':
+        # Check macOS .app bundles for common forensic tools when not symlinked into PATH.
+        mac_map = {
+            'lovelycarve-cli': (
+                Path('/Applications/LovelyCarve.app/Contents/MacOS/lovelycarve-cli'),
+                Path.home() / 'Applications' / 'LovelyCarve.app' / 'Contents' / 'MacOS' / 'lovelycarve-cli',
+            ),
+            'tshark': (Path('/Applications/Wireshark.app/Contents/MacOS/tshark'),),
+            'veracrypt': (Path('/Applications/VeraCrypt.app/Contents/MacOS/VeraCrypt'),),
+        }
+        for cand in mac_map.get(name, ()):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return hit
 
 
 class AdapterRegistry:
@@ -250,6 +299,7 @@ class AdapterRegistry:
 
     def __init__(self, root=None, *, toolbox=None, tool_paths=None, adapters=None):
         self.root = Path(root or ROOT).resolve()
+        self._explicit_config = (toolbox is not None or tool_paths is not None)
         self._toolbox = self._load_json(toolbox if toolbox is not None else self.root / 'tools' / 'toolbox.json')
         self._tool_paths = self._load_json(tool_paths if tool_paths is not None else self.root / 'config' / 'tool_paths.json')
         self._decl = dict(_ADAPTERS if adapters is None else adapters)
@@ -277,6 +327,8 @@ class AdapterRegistry:
         raw = info.get('path')
         if not raw:
             raw = paths.get(tool_key)
+        if not raw and tool_key == 'volatility3':
+            raw = paths.get('vol')
         if not raw:
             # Some adapters map to a wrapper script inside a directory tool.
             raw = paths.get(adapter_id)
@@ -285,14 +337,26 @@ class AdapterRegistry:
         if not raw:
             return None, 'tool_path_missing'
         p = Path(raw)
-        if not p.is_absolute():
-            for base in os.environ.get('PATH', '').split(os.pathsep):
-                cand = Path(base) / raw
-                if cand.is_file():
-                    p = cand
-                    break
+        is_bare = (not p.is_absolute() and '/' not in str(raw) and '\\' not in str(raw))
+        if is_bare:
+            hit = _which_native(str(raw))
+            if not hit:
+                for alias in _TOOL_ALIASES.get(tool_key, ()):
+                    hit = _which_native(alias)
+                    if hit:
+                        break
+            if hit:
+                p = Path(hit)
             else:
-                return None, 'tool_path_missing'
+                for base in os.environ.get('PATH', '').split(os.pathsep):
+                    cand = Path(base) / raw
+                    if cand.is_file():
+                        p = cand
+                        break
+                else:
+                    return None, 'tool_path_missing'
+        elif not p.is_absolute():
+            return None, 'tool_path_missing'
         try:
             p = p.resolve(strict=True)
         except OSError:
@@ -503,6 +567,14 @@ class AdapterRegistry:
             for key, val in values.items():
                 value = value.replace('{' + key + '}', val)
             argv.append(value)
+        if adapter_id == 'hayabusa' and not any(t in ('-c', '--rules-config') for t in argv):
+            rules_cfg = Path(e['path']).parent / 'rules' / 'config'
+            if rules_cfg.is_dir():
+                argv.extend(['-c', str(rules_cfg), '-q', '-K', '-Q'])
+        if os.name == 'nt' and str(argv[0]).lower().endswith(('.bat', '.cmd')):
+            for tok in argv[1:]:
+                if _BAT_META_RE.search(str(tok)):
+                    raise AdapterError('unsafe_batch_arg')
         return argv
 
     @staticmethod
@@ -535,14 +607,17 @@ class AdapterRegistry:
             target = Path(out_dir).resolve()
             target.relative_to(work)
             target.mkdir(parents=True, exist_ok=True)
+            out_dir = target
         argv = self.build_argv(adapter_id, staged_path, args or {}, out_dir=out_dir)
         limit = int(timeout or e['timeout'] or DEFAULT_TIMEOUT)
         limit = max(1, min(limit, MAX_TIMEOUT))
         check = check or (lambda: False)
-        env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'PATH', 'TEMP', 'TMP',
+        env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'PATH', 'TEMP', 'TMP', 'TMPDIR',
                                           'COMSPEC', 'HOME', 'USERPROFILE', 'PYTHONIOENCODING',
                                           'PYTHONUTF8', 'JAVA_HOME', 'PATHEXT', 'APPDATA',
-                                          'LOCALAPPDATA') if k in os.environ}
+                                          'LOCALAPPDATA', 'LANG', 'LC_ALL', 'LC_CTYPE',
+                                          'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH',
+                                          'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME') if k in os.environ}
         env.update(PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
         started = time.monotonic()
         timed_out = False
@@ -575,8 +650,10 @@ class AdapterRegistry:
                 finally:
                     if proc.poll() is None:
                         self._kill(proc)
-            stdout = out_path.read_bytes()[:MAX_OUTPUT + 1]
-            stderr = err_path.read_bytes()[:MAX_OUTPUT // 2 + 1]
+            with out_path.open('rb') as rf:
+                stdout = rf.read(MAX_OUTPUT + 1)
+            with err_path.open('rb') as ef:
+                stderr = ef.read(MAX_OUTPUT // 2 + 1)
         except FileNotFoundError:
             raise AdapterError('tool_path_missing')
         except OSError as exc:
@@ -586,7 +663,8 @@ class AdapterRegistry:
             except OSError: pass
             try: err_path.unlink(missing_ok=True)
             except OSError: pass
-        if len(stdout) > MAX_OUTPUT:
+        stdout_truncated = len(stdout) > MAX_OUTPUT
+        if stdout_truncated:
             stdout = stdout[:MAX_OUTPUT]
         if len(stderr) > MAX_OUTPUT // 2:
             stderr = stderr[:MAX_OUTPUT // 2]
@@ -599,9 +677,11 @@ class AdapterRegistry:
             issues.append('exit_nonzero')
         if not text.strip() and not err_text.strip():
             issues.append('empty_output')
-        if _SILENT_RE.search(text + '\n' + err_text):
+        stripped_text = text.lstrip()
+        check_stdout_silent = len(stripped_text) < 512 and not stripped_text.startswith(('[', '{'))
+        if _SILENT_RE.search(err_text) or (check_stdout_silent and _SILENT_RE.search(stripped_text)):
             issues.append('silent_fail_hint')
-        if len(text.encode('utf-8')) >= MAX_OUTPUT:
+        if stdout_truncated:
             issues.append('truncated')
         status = 'ok' if rc == 0 and not timed_out else ('timeout' if timed_out else 'error')
         if status == 'ok' and 'empty_output' in issues:
@@ -678,9 +758,9 @@ class AdapterRegistry:
             if path.is_symlink() or not path.is_file():
                 continue
             try:
-                rel = path.relative_to(work).as_posix()
+                rel = path.resolve().relative_to(work).as_posix()
                 info = path.stat()
-            except OSError:
+            except (OSError, ValueError):
                 continue
             if len(rows) >= 64 or total + info.st_size > MAX_OUTPUT:
                 break

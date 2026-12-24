@@ -65,10 +65,10 @@ def parse(text):
     stem = re.sub(r'^\s*\d+[.、]\s*','',stem).strip()
     fmt = re.findall(r'【(?:答案|填写|提交)?格式[：:]([^】]{1,100})】',stem)
     stem = re.split(r'【(?:答案|填写|提交)?格式[：:]', stem)[0]
-    extra = re.search(r'[（(](?:答案格式|作答提示)[:：](.*)',stem)
+    extra = re.search(r'[（(](?:答案格式|作答提示)[:：]([^）)\n]{1,100})[）)]?', stem)
     if extra:
-        fmt.append(extra[1][:100])
-        stem = stem[:extra.start()]
+        fmt.append(extra[1].strip())
+        stem = (stem[:extra.start()] + ' ' + stem[extra.end():]).strip()
     filenames = sorted(set(FILE.findall(stem)))
     target = next((k for k,r in TYPES if re.search(r,stem[-60:],re.I)),'unknown')
     if re.search('图片|照片|像素|压缩包|真实格式|文件格式|分辨率|图像|多媒体',stem):

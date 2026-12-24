@@ -49,7 +49,7 @@ pi-forensics/
 │   └── ...
 ├── gui/                         # 本地 Web 控制台（server.py + index.html）
 ├── .agents/skills/              # 8 条原子专家链 SKILL.md + 专项取证技能文档
-├── tools/                       # 通用取证辅助脚本（磁盘/MFT/数据库/缓存/MCP）
+├── tools/                       # 通用取证辅助脚本（恶意样本/APK 分诊、受损 PNG 修复、磁盘/MFT/数据库/缓存/MCP）
 ├── config/                      # 配置模板（*.example.json，不含真实凭据与本机路径）
 ├── packaging/                   # PyInstaller 打包入口与 spec
 ├── scripts/                     # 19 套离线回归测试套件（accept_runtime.py）
@@ -62,8 +62,15 @@ pi-forensics/
 
 ### 1. 环境准备
 - Python **3.11+**（仅依赖 Python 标准库即可运行核心内核与全部离线回归测试）
+- 支持 **Linux（Kali / WSL2 / Ubuntu）**、**macOS（Apple Silicon / Intel）** 与 **Windows**
 - 已安装 [Pi Coding Agent CLI](https://github.com/mariozechner/pi-coding-agent) 并完成模型 Provider 配置（如 `deepseek` 或本地 OpenAI-compatible 端点）
-- （可选）按需安装本机取证 CLI 工具（`tshark`、`exiftool`、`regipy`、`hayabusa`、`chainsaw`、`7z`、`lovelycarve-cli` 等）
+- （可选）按需安装本机取证 CLI 工具（`tshark`、`exiftool`、`regipy`、`hayabusa`、`chainsaw`、`7z`/`7zz`、`fls`、`icat`、`vol`、`readpst`、`veracrypt`、`lovelycarve-cli` 等）
+
+> **第三方工具声明（LovelyCarve 等）**  
+> 本仓库**不包含** LovelyCarve 或任何其他第三方取证工具的源码、二进制或插件包；仓库中仅保留轻量的外部调用适配层（`ctl/lc_bridge.py`、`ctl/pf_lovely.py`、`tools/lcbackend.py`）。  
+> 如需使用磁盘镜像只读解析与插件分析能力，请自行安装外部依赖并配置路径：
+> - **Python 库方式（Linux / macOS 15+ / Windows 通用）**：`pip install lovelycarve`（无需单独安装 CLI 即可提供 E01/VMDK/VHDX/raw/归档只读浏览与读取）
+> - **独立 CLI 方式（含 v1.7 插件分析器）**：自行从 LovelyCarve 官方发布渠道获取对应平台版本（Linux AppImage 可用 `--appimage-extract` 解压出 `squashfs-root/usr/bin/lovelycarve-cli`；macOS 将 `.dmg` 拖入 `/Applications/LovelyCarve.app` 后会自动探测 `/Applications/LovelyCarve.app/Contents/MacOS/lovelycarve-cli`），或通过 `PF_LOVELYCARVE_CLI` 环境变量 / `config/tool_paths.json` 指定路径。
 
 复制配置模板并按本机环境修改：
 
@@ -76,18 +83,21 @@ cp config/machines.example.json config/machines.json
 ### 2. 运行离线全量回归（无需 API Key 或真实检材）
 
 ```bash
-python -I -B -X utf8 scripts/accept_runtime.py
+python3 -I -B -X utf8 scripts/accept_runtime.py
 ```
 
-预期输出 19 套测试套件 **264 / 264 项全部通过**。
+预期输出 19 套测试套件 **274 / 274 项全部通过**（支持 Windows / Linux / macOS 跨平台运行）。
 
 ### 3. 启动 Web 控制台 GUI
 
 ```bash
-python -I -B -X utf8 gui/server.py --port 8878
+# Linux / macOS
+./start_gui.sh demo-case 8878
+# 或直接运行
+python3 -I -B -X utf8 gui/server.py --port 8878
 ```
 
-浏览器访问 `http://127.0.0.1:8878/`，可在界面中创建任务、检验模型连通性、调整并发与验证策略并实时追踪每道题的证据回执。
+Windows 下也可直接双击或运行 `start_gui.bat`。浏览器访问 `http://127.0.0.1:8878/`，可在界面中创建任务、检验模型连通性、自动探测本机取证 CLI、调整并发与验证策略并实时追踪每道题的证据回执。
 
 ### 4. CLI 运行示例
 
@@ -101,6 +111,7 @@ python -I -B -X utf8 ctl/forensics_ctl.py runtime   --task /path/to/tasks/demo-c
 
 - [系统整体框架设计](docs/PROJECT-FRAMEWORK-DESIGN.md)
 - [并发调度、持久会话与专家架构设计](docs/AGENT-CONCURRENCY-AND-EXPERT-DESIGN.md)
+- [实现状态与验收基线](docs/PROJECT-IMPLEMENTATION-STATUS.md)
 - [系统架构参考](docs/PROJECT-ARCHITECTURE.md)
 - [多机分布式 Worker 架构](docs/MULTI-MACHINE-ARCHITECTURE.md)
 - [鲁棒性与容错设计](docs/AGENT-ROBUSTNESS.md)

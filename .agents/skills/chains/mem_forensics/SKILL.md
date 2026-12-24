@@ -14,7 +14,7 @@ description: 内存取证链。适用于 .raw/.mem/.dmp/.vmem 或数 GB 无扩�
 
 ## 主路径
 
-0. **大内存镜像共享缓存 Fast-Path（必走）**：先查 `scratch/shared_facts.json` 与 `scratch/vol/` 是否已有同板块缓存；若无，通过 `PF_META_DIR/tools_index.json` 读取 `volatility3` 路径，在单次脚本内依次输出 `windows.info`、`windows.pslist`、`windows.cmdline`、`windows.netscan` 落盘到 `scratch/vol/{info,pslist,cmdline,netscan}.txt`，并把路径与关键进程/系统信息写入 `scratch/shared_facts.json`，供同板块全部内存题直接复用（严禁每题重复全盘扫描数 GB `.dmp`）；检索特定魔数/密钥标记（如勒索脚本标记）时用 Python 64MB 分块流式扫描，禁止一次性 `read()` 整份镜像。
+0. **大内存镜像共享缓存 Fast-Path（必走）**：超过 512MB 的 `.dmp/.raw/.vmem` 无需经 `files` 暂存（直接传 `files=[]`，在 `run_python` 中读取 `inputs/manifest.json["readonly_files"]` 里的只读 `original_path`）。先查 `scratch/shared_facts.json` 与 `scratch/vol/` 是否已有同板块缓存；若无，通过 `PF_META_DIR/tools_index.json` 读取 `volatility3` 路径，在单次脚本内依次输出 `windows.info`、`windows.pslist`、`windows.cmdline`、`windows.netscan` 落盘到 `scratch/vol/{info,pslist,cmdline,netscan}.txt`，并把路径与关键进程/系统信息写入 `scratch/shared_facts.json`，供同板块全部内存题直接复用（严禁每题重复全盘扫描数 GB `.dmp`）；检索特定魔数/密钥标记（如勒索脚本标记）时用 Python 64MB 分块流式扫描，禁止一次性 `read()` 整份镜像。
 1. **确认 profile**：`windows.info` / `banners`，记录 OS 版本、kernel、架构。
    → 产出：OS 版本、kernel 版本。
 2. **进程三表交叉**：`pslist` + `pstree` + `psscan`，找“用户目录下的系统同名进程”、孤儿进程、已退出但残留的进程。

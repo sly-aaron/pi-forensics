@@ -165,11 +165,11 @@ Runtime（单 Python 进程，SQLite 单写者）
 
 ### 2.3 当前实现的问题（真实全卷运行暴露）
 
-最近百题级综合评测集 2,833 次模型调用、约 large-scale tokens，约 14k 输入 tokens/调用、cacheRead/Write=0，平均输出约 1k tokens/调用）：
+最近美亚 128 题两轮真实运行（共 2,833 次模型调用、约 40.3M tokens，约 14k 输入 tokens/调用、cacheRead/Write=0，平均输出约 1k tokens/调用）：
 
 | 现象 | 实测（大致） | 根因 |
 |---|---:|---|
-| 输入 token 大 | 第二轮 1,633 次调用、large-scale tokens；平均输入 ~14k tokens/次；`cacheRead/cacheWrite=0` | 每步新建 Pi、每轮重建并重发完整前缀：系统指令、工具 schema、capabilities/adapters、54 条 local_tools、专家、catalog、历史回执；上下文几乎顶到 42,000 字符上限（`context_trims` 3,025） |
+| 输入 token 大 | 第二轮 1,633 次调用、24.9M tokens；平均输入 ~14k tokens/次；`cacheRead/cacheWrite=0` | 每步新建 Pi、每轮重建并重发完整前缀：系统指令、工具 schema、capabilities/adapters、54 条 local_tools、专家、catalog、历史回执；上下文几乎顶到 42,000 字符上限（`context_trims` 3,025） |
 | 单步速率低 | 第二轮 90 分钟 1,633 次调用 ≈ 18.1 次/分钟；模型 p50 5.07s / p95 18.12s | 3 个 model slots；工具/磁盘排队高（`tool_wait_s` 累计 159,583s）；默认 `disk:physical:1=2`；大量 `run_python` staging；`content-io` 7.5GB |
 | 无效/重复开销 | `replans=208`、`duplicates=193`、`tool:error=93`、`retries=34`；第二步大量 `abstained_no_progress` | 128 题同时进入调度池轮转、无 session 局部性、题面/专家无预算差异；工具 I/O 阻塞模型步骤；模型反复探索 |
 | 专家名不副实 | `expert_routing` 有每题选择，但每轮只是 `control.expert` 文本；`expert_selected` 随 prompt 累加；`budget_hint`/`verify_profile` 不生效 | 只实现了“知识提示注入”，未实现设计文档 §4.6 的“专家决定知识起点、预算、验证严格度”；没有专家绑定的 session/worker |
@@ -288,12 +288,12 @@ Program Adjudication（pf_reason.decide）
 
 | 层 | 建议参数（起点，须实测） | 管什么 / 行为 |
 |---|---|---|
-| ① 任务/案件槽 `task_slots` | 重全卷默认 **1**（轻型题可 2–3，FIFO） | 同时活跃的 task 数；防止两份全卷同时抢同一模型/磁盘/LC（之前综合取证评测/多源评测同跑时，多源评测 2 slots 实际拿不到资源、白耗 90 分钟预算） |
+| ① 任务/案件槽 `task_slots` | 重全卷默认 **1**（轻型题可 2–3，FIFO） | 同时活跃的 task 数；防止两份全卷同时抢同一模型/磁盘/LC（之前美亚/獬豸同跑时，獬豸 2 slots 实际拿不到资源、白耗 90 分钟预算） |
 | ② 活跃题窗 `question_window` | 每 task **6–12**（默认 8） | 同时处于求解/验证窗口的题数；依赖 DAG 满足才进窗；防止 128 题全入池导致 tool 队列和上下文抖动 |
 | ③ 角色会话/Pi 闸 `session_slots` + `pi_max_live` | 全局 Pi 活进程 **16–24（硬顶 ≤32）**；每 task solve **4–6**，verify **2–4（单独保留）**，review/oneshot 共享全局 **4–8** | 同时活着的 Pi RPC 子进程；按 `(task,role,expert)` 复用/空闲回收；参考项目思路：项目配额只算 solve/verify 主角色，复核/一次性不占项目配额但仍占全局上限；超时/挂起通过 stdin abort + kill_tree |
 | ④ 模型请求槽 `model_slots` | 每 `(provider, model, credential)` 起始 **3–6**，AIMD 自适应；全局共享 | 真正在途 LLM 请求并发（RPM/TPM 约束）。与 Pi 进程槽分离：有很多 Pi 会话不等于同时打很多 API；429 窗口减半并冷却，成功后恢复；要求 429<1%、p95<2×p50 |
 | ⑤ 工具执行槽 `tool_slots` | 重型内存/镜像工具 **2–4**；轻 CLI **4–8**，按工具类型分桶 | 工具回调并发；run_python/run_command 的 staging/输出限额；长工具异步票据，不占空等模型槽 |
-| ⑥ 磁盘/检材槽 `disk_group_slots` + source locks | 每物理盘（E:）**2–4**（需按 `st_dev` 标定）；每 image/version：1 个索引 builder；LC 常驻 session/只读 mount keeper，多读者共享；staging 内容哈希缓存 | 物理盘寻道/吞吐；同一镜像/派生版本只建一次；按 `(source, version)` 锁；重复 staging（如 IMG-WIN-01/SYSTEM）缓存/去重，避免 7.5GB 工作目录膨胀 |
+| ⑥ 磁盘/检材槽 `disk_group_slots` + source locks | 每物理盘（E:）**2–4**（需按 `st_dev` 标定）；每 image/version：1 个索引 builder；LC 常驻 session/只读 mount keeper，多读者共享；staging 内容哈希缓存 | 物理盘寻道/吞吐；同一镜像/派生版本只建一次；按 `(source, version)` 锁；重复 staging（如 Com-01/SYSTEM）缓存/去重，避免 7.5GB 工作目录膨胀 |
 | 复核/一次性槽 | 参考项目式独立桶：全局 **4–8**（与大 Pi 总闸共享上限） | verify/audit/review/query_text；防止 solve 占满后无验证容量；不占项目 solve 配额 |
 
 **逻辑调度（不占物理槽，但决定顺序）：**
@@ -466,7 +466,7 @@ GUI 题目面应展示：`qid / role / expert_id / session_id / state / 当前 p
 3. **资源不超卖**：并发/压测下 `live_sessions ≥ sessions 配额`、`model_inflight ≥ model_slots`、磁盘/工具/工具回调并发都不超过各硬闸；背压不静默超卖；超时进程被回收。
 4. **故障恢复**：kill 任意 Pi session/coordinator 重启后，verified/candidate/insufficient 语义与冻结结果保持；未完成题续跑不重复产生旧内容/不丢 checkpoint；旧 session 回调被租约拒绝。
 5. **上下文/token**：记录 `per-session prompt tokens`、`cacheRead/cacheWrite`、context high-water、compaction 次数；目标是把每次工具步重复输入从当前 ~14k 大幅降下来（以优化前后同卷同预算 A/B 实测判定），同时保持 `context_limits=0` 和 0 静默截断。
-6. **端到端回归**：合成数据下验证 solve→candidate→独立 verify→decide→freeze/replay；离线统一验收通过；真实模型小切片（如 Q73 单题 / IMG-MEDIA-01 截图片段）确认 token/吞吐/正确性不退化。
+6. **端到端回归**：合成数据下验证 solve→candidate→独立 verify→decide→freeze/replay；离线统一验收通过；真实模型小切片（如 Q73 单题 / VTM-1 截图片段）确认 token/吞吐/正确性不退化。
 
 ### 3.12 落地顺序（建议）
 
@@ -574,22 +574,102 @@ GUI 题目面应展示：`qid / role / expert_id / session_id / state / 当前 p
 
 ---
 
-## 8. 架构落地与演进摘要
+## 8. 2026-12-21 P0/P1/P2 落地与验证
 
-### 8.1 会话池、资源闸与工具网关（P0/P1/P2）
-- **P0（SessionManager 与专家绑定）**：`ctl/pf_session_manager.py` 为 `(task_id, qid, role)` 绑定专家知识起点、预算档案（`soft_cost`/`hard_cost`/`max_tool_calls`/`max_session_minutes`）与验证档案；`handoff` 继承已消耗预算并记录会话谱系。
-- **P1（持久 Pi RPC 会话）**：`ctl/pf_rpc.py` 维护常驻 `pi --mode rpc --no-session` 子进程，首帧发精简完整 Prompt，后续帧仅追加新增观察与控制增量，配合 `reap_idle` 回收空闲进程；`solve` 与 `verify` 物理隔离。
-- **P2（受控本机工具回调 `--session-mode rpc-tools`）**：`ctl/pf_tool_gateway.py` 仅绑定 `127.0.0.1` + 每运行随机 token 鉴权，经 `ctl/pi_forensics_extension.ts` 转发工具调用并由 Python 主控落盘回执。
+- **P0 ✅**：`pf_session_manager.py` 为每 `(qid,role)` 绑定专家/预算/验证档案，支持 `question_window`、`session_slots`、`verify_slots`、`handoff` lineage、session-routing/status/manifest 指标；`pf_experts.py` 增加 `BUDGET_PROFILES`/`session_profile`；`pf_reason.decide(..., verify_profile=...)` 消费验证策略。
+- **P1 ✅**：`pf_rpc.py` 实现 Pi RPC 持久进程（`--mode rpc --no-session`，JSONL prompt/response/event/agent_settled，timeout/abort/Job 回收）；`SessionManager` 复用进程，首轮/重启发 full prompt，后续发增量观察与精简 control；solve/verify 使用独立会话池与独立 full prompt；`reap_idle` 回收空闲进程。
+- **P2 ✅（opt-in `--session-mode rpc-tools`）**：`pf_tool_gateway.py`（127.0.0.1 HTTP，token+session 鉴权）；`pi_forensics_extension.ts` 注册唯一原生 `forensics` 工具并回调网关；Pi 内置工具/MCP/skills 仍禁用；`Runtime.handle_tool_callback` 复用 L2/L3 工具并落回执，`collect` 吸收回调回执；GUI 新增 session worker 表。
+- **CLI 默认**：`--session-mode rpc`、`--question-window 8`；`--session-slots/--verify-slots/--pi-max-live` 默认 0（不额外限制）；`rpc-tools` 为显式 opt-in。直接构造 `Runtime` 默认 `legacy`/`question_window=0` 以保持旧离线测试语义。
+- **离线验收**：`python -I -B -X utf8 scripts/accept_runtime.py` → **239 项通过**（旧 225 + 新 `pf_concurrency` 14）。
+- **真实模型合成单题 smoke**（`_sealed_runs/p0p1p2-smoke-1221`）：`rpc` run `5c861255f56b4aeeb56cf95f397f1c90`、`rpc-tools` run `12e1d48d8bd04b58ae21ce7c20041e02` 均 `state=completed, verified=1`；均为合成文件，不涉及比赛题/历史答案。
+- **真实 smoke 修复**：audit `valid(row, replay=True)` 只对候选 `evidence` 引用回执做完整重放（非引用探索性 stdout 不再造成假 `stale_evidence`）；`pf_reason._cards` 兼容媒体层 helper 缺省 role 与额外佐证回执（仅 helper 引用仍不足）。
+- **未完成/边界**：未在真实比赛题目上重跑新会话架构；并发闸/模型槽/热度参数未做真实供应商与物理盘阶梯标定；真实持久会话的长对话压缩仍需真实切片验证；旧暂停全卷任务因代码身份变化需新任务/重跑。
 
-### 8.2 上下文治理、128K 默认定稿与动态专家加载
-- **静态大表文件指针化**：运行时将完整能力矩阵、适配器参数与本地 CLI 路径导出至 `PF_META_DIR/tools_index.json`，将 9 份原子专家链导出至 `PF_META_DIR/experts/<id>.md` + `index.json`，首轮 Prompt 控制在 `11k–12k` 字符。
-- **主动折叠策略**：在线 1M 模型与大窗口本地模型（≥256K）默认 `compact_soft_tokens = 128,000`、`compact_turn_interval = 0`（纯按 Token 阈值触发，避免按轮次过早打断 KV-Cache）；离线小窗口模型自动按 `contextWindow × 65%` 动态计算软阈；单题总消耗由 `--max-question-tokens`（默认 `2,500,000`）封顶。
-- **未知工具会话内纠偏**：`pf_runtime.replan()` 区分低级参数笔误（`param_bad`）与外部 CLI 误作内置 `tool` 名（`unknown_tool_bad`），前 2 次在同热会话内给出内置工具清单与 `PF_META_DIR/tools_index.json` 指引，不误触发 `handoff`。
-- **载体优先路由与 `load_expert`**：当授权检材为整盘镜像且目标涉及子载体（如镜像内嵌流量包/隐写/数据库）时，先由载体专家定位文件并落盘共享 `scratch/`，再在同会话内调用 `{"action":"load_expert","name":"<expert_id>"}` 一次性增量加载专项手册（最多叠加 3 个，0 冷启动、不毁 KV-Cache）。
+---
 
-### 8.3 双模式调度、分层验证、回炉池与并行冻结
-- **双模式自适应调度（`--schedule-policy auto`）**：离线/低并发自动采用 `solve_first`（先全解拿保底候选，再集中盲验）；在线高并发自动采用 `pipelined` 交错流水线 + 根板块轮询准入。
-- **比赛分层验证（`--verify-mode tiered`）**：Tier-A（高置信单值可重放 `result.json`）零模型重放直通 L2 `verified_light`；Tier-B 轻量定向复核（`light_review`）；Tier-C 完整定向复算。
-- **空闲回炉池与防降级保护**：`reopen_full` 备份 `_solve_backup` 防丢答并生成 ≤1.2KB 压缩交接卡 `reopen_brief`（仅注入 `solve`，严禁泄漏给 `verify`）；`verified_light` 升级失败自动回滚不降级。
-- **并行 `freeze()` 与热切换收尾**：同跑审计重放签名复用 + `ContentIO.sources_intact()` 原件完整性校验 + 多线程并行冻结；`runtime-harvest` 支持运行期热切换优先全卷保底出答案。
-- **离线验收**：`python -I -B -X utf8 scripts/accept_runtime.py` 全量 19 套 263 项离线测试通过。
+## 9. 2026-12-22 主动上下文折叠、非 verified 空闲回炉与双模式自适应调度
+
+基于美亚 2026 个人赛初赛全卷 128 题真实实跑（DeepSeek `deepseek-flash` + LovelyCarve 1.7.0 + 7 插件 / 50 分析器）暴露的三个生产级瓶颈——长尾探索 $O(T^2)$ Token 膨胀、非 `verified` 终态浪费末尾空闲并发、以及离线低并发场景下 `solve`/`verify` 交替导致未摸完卷——完成了以下三项架构升级：
+
+### 9.1 主动上下文折叠压缩（Active Session Context Compaction）
+
+- **定位**：归属 L1 `SessionManager`（[ctl/pf_session_manager.py](../ctl/pf_session_manager.py)）与 L0 `Runtime.build_prompt`（[ctl/pf_runtime.py](../ctl/pf_runtime.py)），在持久 Pi RPC 会话（`rpc` / `rpc-tools`）跨多轮探索时主动折叠历史对话，遏制 $O(T^2)$ Token 消耗，同时不破坏 L4 结构化回执与 L7 盲验隔离。
+- **在线 vs 离线动态上下文上限**：
+  - **在线模式（`model_mode=online`）**：硬上限默认 **`1,000,000` tokens（1M）**（支持 `--context-window` 覆写），同时设置成本保护软阈值 `compact_soft_tokens = 32,000`（`--compact-tokens` 可调，设为 `0` 时完全按硬上限 × 65% 触发）。
+  - **离线/本地模式（`model_mode=local`）**：动态读取 `~/.pi/agent/models.json` / `models-store.json` 中目标 `provider/model` 的 `contextWindow` 字段（未配置时回退 `32,768`），按窗口 **65%** 自动计算折叠触发阈值 `compact_trigger_tokens()`（大窗口本地模型 ≥128k 同样受 `32,000` 软阈值保护）。
+- **双触发条件（`SessionManager.maybe_compact()`）**：
+  1. `prompt_tokens_last >= compact_trigger_tokens()`（基于每轮真实 `input + cacheRead + cacheWrite` 用量）；
+  2. `turns_since_compact >= compact_turn_interval`（默认 `8` 轮，`--compact-turns` 可调）。
+- **Prompt 瘦身与长尾封顶**：首轮 `control` 裁剪 `local_tools`（仅保留 18 个核心取证 CLI）、精简 `adapters` 与 `capabilities` 视图（首轮提示从 ~28k 字符压至 ~17k 字符），增量帧 `build_incremental_prompt()` 去除重复 `session`/`intent` 并收紧 `summary[:2400]`；`pf_experts.BUDGET_PROFILES` 收紧至 `soft=18..42 / hard=42..90 / max_tool_calls=30..60`，根除单题 100+ 轮烧掉 11M Token 的现象。
+- **无损折叠机制**：平滑关闭旧 Pi RPC 子进程（**不计入 `handoffs`、不记为失败**，单独记入 `metrics.session_compactions`），置 `force_full=True`；下轮由 `Runtime.build_prompt()` 从 SQLite 持久化回执中重建精简上下文——仅保留最近 6 条完整观察，将更早回执折叠为单行摘要 `{call_id, tool, status, folded:true, summary[:180]}` 并注入 `control.folded_notice`，`solve`/`verify` 严格各读各的回执集合。
+
+### 9.2 真实比赛两层终态与空闲并发回炉池（Two-Tier Terminal + Reopen Pool）
+
+- **定位**：归属 L0/L5 `Runtime.schedule()`（[ctl/pf_runtime.py](../ctl/pf_runtime.py)）与 `SessionManager.reset_for_reopen()`（[ctl/pf_session_manager.py](../ctl/pf_session_manager.py)）。
+- **核心原则**：真实比赛环境下，**只有 `verified` 才是理想终态**；`conflict` / `insufficient` / `blocked`（不含 `evaluation_scope_excluded` / `waiting_capability` / `waiting_evidence` / 上游未验证）在剩余并发腾出时不应躺死，而应进入可再入池（`--reopen-limit`，CLI 默认 `1`，直接构造 `Runtime` 默认 `0` 以保持既有单元测试语义）。
+- **两梯队调度与隔离保证**：
+  - **Tier 1（首轮全覆盖）**：始终优先接纳所有未尝试的 `pending` / `drafted` 题，禁止回炉题抢占新题并发；
+  - **Tier 2（空闲回炉攻坚）**：仅当 Tier 1 无待入窗题目、活跃题数 `< question_window` 且未进入最后 10% `global_closing` 时，按优先级 `blocked(有 solve 候选) → insufficient → conflict → blocked(无 solve)` 抽题回炉；
+  - **恢复路径与防降级/防丢答保底**：
+    - `blocked`（已有密封 `solve` 候选）或 `verified_light`（L2 冲刺 L3）：保留 `solve` 与其回执，仅重置并新开独立 `verify` 会话（按 `--reopen-budget-scale` 缩放预算）；`verified_light` 额外备份 `_light_backup`，若升级失败/冲突/超时自动回滚保持 L2 不降级；
+    - `conflict` / `insufficient` / 无候选 `blocked`（`reopen_full`）：归档旧结果到审计字段 `reopen_history`（永不透传给 `verify`），若上轮存在非空 `solve` 答案则备份 `_solve_backup`（防止回炉失败洗白候选），向新 `solve` 注入简洁失败原因诊断 `control.reopen_hint` 并切换至 `open_ended` 路由，按 `--reopen-budget-scale`（默认 `0.65`）收紧新会话预算；
+    - **ROI 门控**：累计 Token 已达 `--max-question-tokens` 的题目、或已耗 ≥`1.5M` 仍为空答案 `abstained_no_progress` 的黑洞题不再进入回炉；
+    - **结构化压缩交接卡（`reopen_brief`）与 `--reopen-l2` 控制**：`reopen_full` 由 `_build_reopen_brief()` 从上轮 SQLite 回执确定性提取 `visited_paths`、`dead_ends`、`prev_solve_answer` 与诊断方向（≤1.2KB）注入回炉 `solve`（**严禁传给 `verify`**），避免重爬目录与重踩死路；同时新增 `--reopen-l2` / `--no-reopen-l2` 开关（`tiered` 模式下默认关闭，确保 100+ 高精度 L2 不阻塞全卷自动 `freeze()`）；`max_question_tokens` 触顶收口后自动为 `verify` 保留 `+350k` token 的 `light_review` 宽限。
+  - 状态与审计：记入 `reopen_count`、`reopen_history`（含 `rollback_to_light` / `restored_solve_backup`）、`metrics.reopens` 与 `schedule_phase='reopen_sweep'`。
+
+### 9.3 双模式自适应调度（离线 `solve_first` vs 在线 `pipelined`）
+
+- **配置项**：`--schedule-policy auto|pipelined|solve_first`（CLI 默认 `auto`；直接构造 `Runtime` 默认 `pipelined` 兼容旧测试）。
+- **自动判定规则（`mode=all` 且 `schedule_policy=auto`）**：
+  - **离线 / 低并发（`model_mode=local` 或 `model_slots <= 3`）→ `solve_first`（先全解一遍再盲验）**：
+    - **Phase 1（`solve_sweep`）**：所有并发全部投入 `solve`；任一题产出候选（`status='drafted'`）即**立刻释放 `question_window` 槽位**给下一道 `pending` 题，确保有限并发下先把全卷所有题摸完一遍、所有送分题先拿保底候选；
+    - **Phase 2（`verify_sweep`）**：全卷 `pending`/`solving` 清空（或总时长进入最后 35% 盲验保底窗口）后自动切换至集中盲验，按分值与优先级批量执行独立 `verify`；
+    - **Phase 3（`reopen_sweep`）**：盲验清空且仍有空闲并发时触发 Tier 2 回炉攻坚。
+  - **在线 / 高并发（`model_mode=online` 且 `model_slots >= 4`）→ `pipelined`（交错流水线 + 空闲回炉）**：
+    - 保持“首份候选即盲验”的快速验证反馈，结合根板块轮询准入（按 `B1..B9` 均衡分布，避免重度 OCR/子块队头阻塞），主扫完成后自动进入 `reopen_sweep`。
+
+### 9.4 配套工程修复与离线验收
+
+- **并发槽位自动扩缩**：[ctl/forensics_ctl.py](../ctl/forensics_ctl.py) 将 `--model-slots`/`--tool-slots`/`--disk-slots`/`--question-window`/`--budget-duration` 默认改为 `0`（随 `--workers` 与在线/离线模式自动扩缩），CLI 与 GUI 完全统一。
+- **512 MiB 流式缓存 + 硬链接与 `timeout` `stale_evidence` 根治**：[ctl/lc_bridge.py](../ctl/lc_bridge.py)、[ctl/pf_bridge.py](../ctl/pf_bridge.py)、[ctl/pf_exec.py](../ctl/pf_exec.py)、[ctl/pf_content_io.py](../ctl/pf_content_io.py) 解决 121 MiB PCAP / 125 MiB 注册表 32/64 MiB 死锁，`_replay_exec` 全量走磁盘缓存；`pf_runtime.valid()` 跳过非 `ok/empty`（含 `run_adapter` `timeout`）辅助回执校验，彻底消除 `COM-01` 误报 `stale_evidence`。
+- **GUI 进度口径对齐**：[gui/index.html](../gui/index.html) 顶栏与工作台同时展示 `进度(已结束)`（与 `runtime/status.json` `done` 一致）、`已作答` 与 `已验证`；`prepare()` 定期调用 `publish()` 消除续跑重放期 GUI 假 `0/128`。
+- **`soft_cost` / `hard_cost` 解耦与预提交格式护栏**：[ctl/pf_runtime.py](../ctl/pf_runtime.py) 将 `budget_state.near`（越过 `soft_cost`）改为注入 `control.budget_warning` 软收敛提醒，仅在真正触达 `budget_state.over`（`hard_cost` / `max_tool_calls` / `max_session_minutes`）时才阻断工具并强制收尾，同时为 `_fmt_replan` 保留 1 次写 `result.json` 的工具宽限；选择题预提交护栏升级为拦截一切非纯选项字母（`A-H`）答案，非空 `alternatives` 预提醒阈值降至 `conf >= 0.60`。
+- **离线验收与全卷实测**：在美亚 2026 个人赛初赛 128 题全卷上，剩余 37 道高难余题实跑仅耗 **`36.42M tokens`（约 ¥24.72，单题均耗 `0.98M`，较重构前 `2.66M/q` 压降 2.7 倍，长尾大户 `Q12` 由 `11.04M` 降至 `1.95M`）**，触发 `206` 次主动折叠与 `3` 次空闲回炉，单轮净增 `11` 题独立盲验通过，全卷合并唯一 `verified` 达到 **`102 / 128`（79.7%）**。随后在线/离线全模式统一落地了文件指针化上下文与持久 `scratch/`、`read_ref`、`batch` 复合执行、Dokan 2.0s 就绪与 `mounted_roots`、板块级共享会话（`--block-sessions`）以及定向复算与分级可信度裁决（已全面融入上文 §3.4 / §3.5 / §3.7 架构正文），离线验收达 252/252。
+
+---
+
+## 10. 2026-12-22 长尾治理、分层验证 `tiered`、并行冻结与热切换立即收尾（260/260 验收）
+
+在 `meiya-full-abcd-1222` 128 题单次完整实跑（`105 L3 + 7 L2 = 112/128`，`140.05M` / ¥78.39，`135.0m`）暴露“多会话乘法长尾（handoff 清零预算 + 低级参数触发 handoff + 回炉满额重置）”与“串行 `freeze()` 耗时 21.6 分钟”两大瓶颈后，完成以下演进：
+
+1. **低级参数容错与会话预算继承**：`pf_rpc._normalize_action()` + `pf_content_io.authorize()` 归一化参数别名与多余注释键；`pf_runtime.replan()` 区分 `param_bad`（热会话内纠错最多 3 次不触发 handoff）与策略失败；`SessionManager.handoff()` 扣减旧会话已用成本/工具/时长，消除 handoff 预算翻倍。
+2. **跨会话单题 Token 硬顶与回炉预算缩放**：新增 `--max-question-tokens`（CLI 默认 `2,500,000`，`Runtime` 默认 `0` 兼容单测）与 `--reopen-budget-scale`（默认 `0.65`）；修复 `reopen_full` 失败洗白候选（`_solve_backup`）与 `closing=True` 误调工具直接 `blocked`（新增 1 次 `closing_notice` 强制兜底提示）。
+3. **比赛三层分层验证（`--verify-mode tiered`）**：Tier-A（非多选、`conf ≥ 0.90`、单值可重放 `result.json`）零额外模型调用直通 L2 `verified_light`（空闲时仍可回炉冲 L3 且零降级）；Tier-B（`0.80 ≤ conf < 0.90`）轻复核（`soft=8/hard=18/tools=6`）；Tier-C 完整定向复算。
+4. **并行 `freeze()` 与同跑重放复用**：`audit_pending`/`tiered` 通过后记录 `_audited_replay_sig`，`freeze()` 通过 `ContentIO.sources_intact()` 快速核验回执与原件哈希，免去重复跑脚本；未复用项经 `ThreadPoolExecutor(max_workers=min(workers, 8))` 并行重放。
+5. **热切换立即收尾（`runtime-harvest`）**：`runtime/harvest.flag` 触发后优先进入 `schedule_phase='harvest_answers'`，暂停 Verify、一次性重放空答案阻塞题并加速在跑题收口；全卷可派题均有答案后自动清除 flag 恢复正常 Verify/Reopen。
+6. **统一离线验收**：`python -I -B -X utf8 scripts/accept_runtime.py` → **263 / 263 项全部通过**（`pf_concurrency` 32 项，`gui_runtime` 11 项，全部 19 套 0 失败）。
+
+---
+
+## 11. 2026-12-23 上下文 128K 默认定稿、未知工具纠偏与 `load_expert` 动态按需加载专家链
+
+1. **在线默认 `128K` + 不设固定轮次折叠（`--compact-turns 0`）**：结合首轮 Prompt 瘦身（`11k–12k` 字符 + `PF_META_DIR/tools_index.json` 文件指针化），在线模式与大窗口（≥256K）默认 `compact_soft_tokens = 128_000`、`compact_turn_interval = 0`（纯按 Token 阈值触发，避免高频按轮次打碎 KV-Cache），离线小窗口继续按 `contextWindow × 65%` 动态自适应，并由 `--max-question-tokens 2500000` 守住单题总预算封顶。
+2. **未知工具会话内 2 次纠偏**：`pf_runtime.replan()` 新增 `unknown_tool_bad` 计数；模型误将外部 CLI（如 `tshark`/`exiftool`/`volatility`）直接作为内置 `tool` 名调用时，前 2 次不计 `bad`、不触发 `handoff`，在同热会话内给出可用内置工具名及 `PF_META_DIR/tools_index.json` 读取指引。
+3. **载体优先路由（Carrier-First）与 `load_expert` 同会话按需加载专家链**：保持 8 份正交原子专家链 `SKILL.md` 不组合爆炸，启动时导出至 `PF_META_DIR/experts/<id>.md` + `index.json`；当授权检材为整盘磁盘镜像且目标含子载体（如 Linux 镜像内嵌 `.pcapng`）时，优先以载体专家入场定位文件并落盘 `scratch/`，再通过 `{"action":"load_expert","name":"<expert_id>"}` 在同一热会话内一次性增量加载专项手册（`control.loaded_expert_playbook`，最多叠加 3 个，0 冷启动、不毁 KV-Cache）。
+4. **自然整块入场 + 板块级共享 `scratch/` + 三事件运行期动态拆分（在线/离线通用，v4.1 统一修复）**：`--block-max-questions` 默认改为 `0`（自然整块不预切），并将 `work_dir` 与执行句柄解耦——同根板块下全部 `solve` 子块/摘出慢题统一共享 `sessions/block_<root_id>/work/scratch/` 并通过 `control.shared_scratch_files` 自动广播已有落盘产物（`verify` 严格隔离）。运行期按**窗口防占槽 → Event C 优先 → Event B 限额保底 → Event A 独立记账**执行：① `active_questions` 每子块最多准入 1 道 `solve` 题、`solve_target` 对齐 `question_window`，确保新偷子块同 tick 入窗；② **Event C** 优先从 `recon_ready` 大块尾部切分稳定子块 `rb#D*` 共享 `scratch/`、零破坏原热句柄；③ **Event B**（`detach_straggler`）仅在 Event C 后仍有空槽时按剩余空槽限额触发，移除 70% Token 误触发并收紧至真长尾（在线 `≥14 轮 / ≥180s&≥6 轮`，离线 `≥12 轮 / ≥300s&≥6 轮`），且摘出题在 `maybe_compact()` 保留 `1.25x` 块级压缩余量避免秒压；④ **Event A** 切题上下文轮换独立记入 `context_rotations` 与 `rec.compactions`，Event B/C 实时落盘 `dynamic-splits.jsonl` 并刷新 `session-routing.json`。离线验收升级至 **267 / 267 PASS**。
+
+---
+
+## 12. 2026-12-23 全量代码审计：并发死锁、隔离安全与稳定性加固（273/273 验收）
+
+在动态分块 v2 落地后，对全仓库进行了 5 路并行逐文件代码审计，直接修复以下影响并发调度、盲验隔离与运行稳定性的核心隐患并补齐回归测试：
+
+- **依赖死锁与 `global_closing` 漏冻结根治（`ctl/pf_runtime.py`）**：
+  - `schedule()` 入窗前执行失败依赖前置级联，且 `solve_first` 的 `has_unsolved` 判断自动忽略上游已失败题，彻底消除 `question_window` 满窗或 `solve_first` 下的永久挂起死锁；
+  - `global_closing` 空窗收口改为设置 `_closed_early` 标记、保存检查点并继续执行 `freeze()`，不再丢弃已验证成果；
+  - Event B 摘出前强制校验 `rec.qid not in busy`（杜绝 in-flight 并发拆柄竞态）；`prepare()` 调整为先解析 `blocks.json` 再路由专家；`handle_tool_callback` 补齐独立子目录 `cb_N` 与全资源锁。
+- **会话池与 RPC 线程安全（`ctl/pf_session_manager.py`、`ctl/pf_rpc.py`）**：
+  - 全量共享字典统一由 `self._lock` 守护，`handle.run()` / `new_session()` 期间释放锁并在返回后校验句柄一致性；`rpc-tools` 模式禁用 `blk:` 共享（避免冻结的 `PF_SESSION_ID` 跨题串扰）；修复 `handoff()` / `reset_for_reopen()` / `_evict_idle()` 句柄清理与 16 MiB/4096 队列有界读取。
+- **跨会话隔离与工具安全（`ctl/pf_exec.py`、`ctl/lc_bridge.py`、`ctl/pf_adapters.py`、`ctl/pf_tool_gateway.py`）**：
+  - `lc-cache` 由可写硬链接改为独立副本拷贝 + `image_source_hash` 校验，消除 `solve` 误改缓存污染 `verify` 的风险；`lc_bridge.py` 禁止跟随镜像内符号链接越界读取宿主机，并修复 `extract_to()` stderr 管道死锁；`pf_tool_gateway.py` 加锁保护计数并优雅捕获客户端断连；全源码去除本机硬编码工具路径，改为环境变量 / `config/tool_paths.json` / `PATH` 便携解析。
+- **验收**：离线统一验收升级至 **273 / 273 PASS**（19 个套件 0 失败，含 6 组新增全量审计专项回归测试）。

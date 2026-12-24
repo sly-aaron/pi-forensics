@@ -433,6 +433,24 @@ class WorkbenchTests(unittest.TestCase):
         with self.assertRaises(wb.WorkbenchError):
             AnalysisWorkspace({'a': [{'x': 1}]}, tables={'a': [{'x': 2}]})
 
+    def test_audit_bool_ne_none_limit_and_concat_sep(self):
+        rows = [
+            {'id': 1, 'flag': True, 'dept': 'ops', 'tag': 'a', 'ts': -500},
+            {'id': 2, 'flag': False, 'dept': 'dev', 'tag': None, 'ts': 1000},
+            {'id': 3, 'flag': True, 'dept': None, 'tag': 'c', 'ts': 2000},
+        ]
+        ws = AnalysisWorkspace({'t': rows}, work=self.base / 'work_audit')
+        # Boolean filter + 'ne' on string + 'limit' op alias + concat with sep in select
+        r = ws.call('analyze', {'media_id': 't', 'plan': _plan([
+            {'op': 'filter', 'where': {'flag': {'op': 'eq', 'value': True}, 'dept': {'op': 'ne', 'value': 'dev'}}},
+            {'op': 'select', 'columns': {'id': 'id', 'joined': {'op': 'concat', 'columns': ['dept', 'tag'], 'sep': '-'}}},
+            {'op': 'limit', 'n': 5},
+        ], 't')})
+        self.assertEqual(r['status'], 'ok', r['summary'])
+        self.assertEqual(self.values(r), [[1, 'ops-a'], [3, '-c']])
+        # Pre-1970 negative sub-second timestamp formatting
+        self.assertEqual(wb._fmt_date(-0.5), '1969-12-31T23:59:59.500Z')
+
 
 if __name__ == '__main__':
     unittest.main()

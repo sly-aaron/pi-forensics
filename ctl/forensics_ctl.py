@@ -34,6 +34,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -182,9 +183,12 @@ def find_pi_bin(arg: str | None) -> str:
     if found:
         return found
     candidates = [
+        Path.home() / ".local" / "bin" / "pi",
+        Path("/usr/local/bin/pi"),
+        Path("/opt/homebrew/bin/pi"),
+        Path.home() / ".npm-global" / "bin" / "pi",
         Path.home() / "Downloads" / "pi-windows-x64" / "pi.exe",
         Path.home() / "Downloads" / "pi-windows-x64" / "pi",
-        Path.home() / ".local" / "bin" / "pi",
     ]
     for c in candidates:
         if c.exists():
@@ -405,12 +409,17 @@ def _paramiko_exec(machine: dict, remote_cmd: str, logfile: Path) -> None:
             pass
 
 
+def _detached_popen_kw() -> dict:
+    if os.name == "nt":
+        flags = (getattr(subprocess, "DETACHED_PROCESS", 0) |
+                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
 def spawn_worker(task: Path, machine: dict | None, worker_argv: list, logfile: Path):
     """启动本地或远程 worker；远程要求任务目录/检材路径在目标机可见（共享盘或同路径）。"""
-    flags = 0
-    if os.name == "nt":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | \
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW
+    popen_kw = _detached_popen_kw()
     if machine and machine.get("transport", "local") != "local":
         remote_task = map_task_path(task, machine)
         argv = replace_argv_value(worker_argv, "--task", remote_task)
@@ -435,19 +444,19 @@ def spawn_worker(task: Path, machine: dict | None, worker_argv: list, logfile: P
             with open(logfile, "a", encoding="utf-8") as lf:
                 proc = subprocess.Popen(helper, cwd=str(task), stdout=subprocess.DEVNULL,
                                         stderr=lf, stdin=subprocess.DEVNULL,
-                                        creationflags=flags, env=child_env())
+                                        env=child_env(), **popen_kw)
             return proc
         cmd = ssh_command(machine, remote_cmd)
         with open(logfile, "w", encoding="utf-8") as lf:
             proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, creationflags=flags,
-                                    env=child_env())
+                                    stdin=subprocess.DEVNULL,
+                                    env=child_env(), **popen_kw)
         return proc
     cmd = [sys.executable, "-I", str(CTL_PATH)] + [str(x) for x in worker_argv]
     with open(logfile, "w", encoding="utf-8") as lf:
         proc = subprocess.Popen(cmd, cwd=str(task), stdout=lf, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, creationflags=flags,
-                                env=child_env())
+                                stdin=subprocess.DEVNULL,
+                                env=child_env(), **popen_kw)
     return proc
 
 
@@ -644,9 +653,12 @@ def kill_tree(pid: int) -> None:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
     else:
         try:
-            os.kill(pid, 15)
+            os.killpg(pid, signal.SIGTERM)
         except Exception:
-            pass
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
 
 
 def pid_alive(pid: int) -> bool:
@@ -2283,7 +2295,7 @@ def tool_routing_text(block: dict) -> str:
         "文件/目录：`disk.py ls/stat/cat/find/grep` → `fls/icat` → 原始字节搜索。",
         "路径失败 2 条命令或 2 分钟无结果，立即换下一条；不要在同一路径反复调参。",
     ]
-    if expert == "windows" or any(k in text for k in ("windows", "IMG-WIN-01", "注册表", "hive", "ntuser", "evtx", "mft", "prefetch")):
+    if expert == "windows" or any(k in text for k in ("windows", "com-01", "注册表", "hive", "ntuser", "evtx", "mft", "prefetch")):
         lines += [
             "注册表：`regipy` → `python-registry` → `dissect.regf` → 原始 hive + LOG/事务回放。",
             "MFT/$SI/$FILE_NAME/ADS：`tools/mft_query.py` → `dissect.target` MFT 记录 → `pytsk3/icat` → 全盘 MFT 解析（最后手段）。",
@@ -2291,7 +2303,7 @@ def tool_routing_text(block: dict) -> str:
             "Prefetch/UserAssist/RecentDocs/计划任务：`disk.py plugin` 或 `dissect.target`。",
             "浏览器：`sqlite3` 只读查询 History/Login Data/Web Data。",
         ]
-    if expert == "linux" or any(k in text for k in ("linux", "IMG-LINUX-01", "IMG-LINUX-02", "kali", "树莓派")):
+    if expert == "linux" or any(k in text for k in ("linux", "wkh-02", "wkh-03", "kali", "树莓派")):
         lines += [
             "ext4：`disk.py ls/cat/grep` → `dissect.target` → `debugfs/tsk`。",
             "系统日志：`journalctl --file` / `syslog` / `auth.log` / `kern.log`，先 grep 时间与关键词。",
@@ -2300,7 +2312,7 @@ def tool_routing_text(block: dict) -> str:
         lines += [
             "pcap：`tshark -r -Y` / `-T fields` → `follow stream` → `dpkt/scapy` 重组 → 原始字节 grep。",
         ]
-    if expert == "mobile" or any(k in text for k in ("iphone", "whatsapp", "IMG-MOB-01", "ios", "android")):
+    if expert == "mobile" or any(k in text for k in ("iphone", "whatsapp", "fc-01", "ios", "android")):
         lines += [
             "手机备份：`sqlite3` 只读 → `Manifest.db` → iLEAPP/ALEAPP。",
         ]
@@ -2537,12 +2549,43 @@ def _run_preflight(task: Path, material_root: str, outdir: Path,
 
 
 def _lc_exe() -> str:
-    for p in (r"lovelycarve-cli",
-              r"lovelycarve-cli",
-              r"C:\Program Files\LovelyCarve\lovelycarve-cli.exe"):
-        if os.path.exists(p):
-            return p
-    return ""
+    for env_key in ("PF_LOVELYCARVE_CLI", "LOVELYCARVE_CLI"):
+        env_p = os.environ.get(env_key, "").strip()
+        if env_p and os.path.exists(env_p):
+            return env_p
+    for cfg_rel, section, keys in (
+        ("config/tool_paths.json", "paths", ("lovelycarve_cli", "lovelycarve")),
+        ("tools/toolbox.json", "tools", ("lovelycarve_cli", "lovelycarve")),
+    ):
+        try:
+            cfg = json.loads((ROOT / cfg_rel).read_text(encoding="utf-8-sig"))
+            sec = cfg.get(section) if isinstance(cfg, dict) else None
+            if isinstance(sec, dict):
+                for k in keys:
+                    val = sec.get(k)
+                    raw = val.get("path") if isinstance(val, dict) else val
+                    if isinstance(raw, str) and raw.strip():
+                        w = shutil.which(raw)
+                        if w:
+                            return w
+                        if os.path.exists(raw):
+                            return raw
+        except (OSError, ValueError):
+            pass
+    bundled = ROOT / "tools" / ("lovelycarve-cli.exe" if os.name == "nt" else "lovelycarve-cli")
+    if bundled.is_file():
+        return str(bundled)
+    if os.name != "nt":
+        for p in (
+            Path.home() / ".local" / "bin" / "lovelycarve-cli",
+            Path("/Applications/LovelyCarve.app/Contents/MacOS/lovelycarve-cli"),
+            Path.home() / "Applications" / "LovelyCarve.app" / "Contents" / "MacOS" / "lovelycarve-cli",
+            Path("/usr/local/bin/lovelycarve-cli"),
+            Path("/opt/homebrew/bin/lovelycarve-cli"),
+        ):
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+    return shutil.which("lovelycarve-cli") or shutil.which("lovelycarve-cli.exe") or ""
 
 
 def _lc_is_v17(lc: str) -> bool:
@@ -2635,7 +2678,9 @@ def build_tool_manifest(expert: str = "", chain: str = "", max_chars: int = 1800
         "SQLite: sqlite_query(db,sql)；CLI 路径见 config/tool_paths.json 的 sqlite3",
         "MySQL: mysql_query / mysql8_query；5.7 与 8.0 的 mysqld/mysqlbinlog 路径见 config/tool_paths.json（mysqlbinlog 需 --no-defaults）；SQL dump 也可用 Python 直接解析，不强制服务端",
         "加密/压缩: veracrypt_mount(volume,password,letter) / sevenzip_extract(archive,out) / hashcat_crack / john_crack",
-        f"VC: 必须用 `\"{sys.executable}\" -I \"{ROOT / 'tools' / 'vc_mount.py'}\" --volume <vol> --letter V --password <pw> [--keyfile <k>]`；卸载加 `--dismount V`。不要从 bash 直调 VeraCrypt.exe（msys 会把全角密码传坏，报“解析命令行时出错”）；隐藏卷用隐藏密码自动匹配；不要 `/readonly`、`/hp`，不要重写 VC 头 KDF。",
+        (f"VC: 必须用 `\"{sys.executable}\" -I \"{ROOT / 'tools' / 'vc_mount.py'}\" --volume <vol> --letter V --password <pw> [--keyfile <k>]`；卸载加 `--dismount V`。不要从 bash 直调 VeraCrypt.exe（msys 会把全角密码传坏，报“解析命令行时出错”）；隐藏卷用隐藏密码自动匹配；不要 `/readonly`、`/hp`，不要重写 VC 头 KDF。"
+         if os.name == "nt" else
+         f"VC: 必须用 `\"{sys.executable}\" -I \"{ROOT / 'tools' / 'vc_mount.py'}\" --volume <vol> --mount-point <dir> --password <pw> [--keyfile <k>]`（也可传 `--letter V` 自动映射临时挂载点）；卸载加 `--dismount <dir>`；隐藏卷用隐藏密码自动匹配，不要重写 VC 头 KDF。"),
         "时间/字符串: time_normalize / strings_scan",
         "载体: image_carrier(file,out) —— 图片 LSB/位平面/二维码/EXIF/尾附加/strings；VC 隐藏卷口令题先跑",
         "BitLocker: bitlocker_keys(path) —— 枚举恢复密钥并按 protector ID 匹配，旧密钥/诱饵会被标 unmatched",
@@ -3602,20 +3647,20 @@ def block_image_key(block: dict) -> str:
         if kw in low:
             return name
     patterns = (
-        ("IMG-WIN-01", r"img_win[\s_-]*0?1"),
-        ("IMG-MOB-01", r"img_mob[\s_-]*0?1"),
-        ("IMG-LINUX-01", r"img_linux[\s_-]*0?1"),
-        ("IMG-LINUX-02", r"img_linux[\s_-]*0?2"),
-        ("IMG-MEDIA-01", r"vtm[\s_-]*1"),
-        ("IMG-MEDIA-01", r"vtm[\s_-]*2"),
+        ("COM-01", r"com[\s_-]*0?1"),
+        ("FC-01", r"fc[\s_-]*0?1"),
+        ("WKH-02", r"wkh[\s_-]*0?2"),
+        ("WKH-03", r"wkh[\s_-]*0?3"),
+        ("VTM-1", r"vtm[\s_-]*1"),
+        ("VTM-2", r"vtm[\s_-]*2"),
     )
     for name, pat in patterns:
         if re.search(pat, text, re.I):
             return name
     # CT-1620 的板块编号兜底：B4-C5 这类子块标题里没有检材名。
     prefix_map = {
-        "B1": "VTM", "B2": "IMG-MOB-01", "B3": "IMG-WIN-01", "B4": "IMG-WIN-01", "B5": "IMG-WIN-01",
-        "B6": "IMG-LINUX-01", "B7": "IMG-LINUX-02", "B8": "IMG-LINUX-02", "B9": "IMG-LINUX-02",
+        "B1": "VTM", "B2": "FC-01", "B3": "COM-01", "B4": "COM-01", "B5": "COM-01",
+        "B6": "WKH-02", "B7": "WKH-03", "B8": "WKH-03", "B9": "WKH-03",
     }
     base = str(block.get("id") or "").upper().split("-")[0]
     if base in prefix_map:
@@ -6011,15 +6056,12 @@ def cmd_consult_approve(args) -> None:
     write_json(p, req)
     pf.append_req(task, {**req, "rid": args.id, "event": "approve"})
     log = task / "logs" / f"consult-{args.id}.log"
-    flags = 0
-    if os.name == "nt":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW
     with open(log, "w", encoding="utf-8") as lf:
         proc = subprocess.Popen([sys.executable, "-I", str(CTL_PATH), "consult-run",
                                  "--task", str(task), "--id", args.id],
                                 cwd=str(task), stdout=lf, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, creationflags=flags,
-                                env=child_env())
+                                stdin=subprocess.DEVNULL,
+                                env=child_env(), **_detached_popen_kw())
     req["pid"] = proc.pid
     write_json(p, req)
     print(json.dumps({"request": args.id, "status": "running", "pid": proc.pid}, ensure_ascii=False))
@@ -6856,10 +6898,34 @@ def check_final(task: Path) -> tuple[bool, list[str]]:
 def cmd_status(args) -> None:
     task = ensure_task(args.task)
     st = load_state(task)
+    rt_stat = {}
+    try:
+        import pf_runtime as _prt
+        rt_stat = _prt.read_status(task)
+    except Exception:
+        rt_stat = {}
+    rt_qs = rt_stat.get("questions") if isinstance(rt_stat, dict) and isinstance(rt_stat.get("questions"), dict) else {}
+    _st_zh = {
+        "pending": "待处理", "solving": "解题中", "drafted": "未验证", "verifying": "验证中",
+        "verified": "已验证", "verified_light": "轻验证", "conflict": "存在冲突",
+        "insufficient": "证据不足", "failed": "失败", "blocked": "被阻塞",
+    }
+    def _row_for(q: str) -> dict:
+        af, _ = read_fm(task / "answers" / f"{q}.md")
+        r = rt_qs.get(q)
+        if isinstance(r, dict):
+            rst = str(r.get("status") or "")
+            af.update(
+                status=_st_zh.get(rst, rst or af.get("status", "未作答")),
+                level=r.get("tier") or ("L3" if rst == "verified" else "L2" if rst == "verified_light" else af.get("level", "L0")),
+                answer=r.get("answer", af.get("answer", "")),
+                conf=r.get("conf", af.get("conf", "")),
+            )
+        return af
     if getattr(args, "json", False):
         qs = []
         for q in all_qids(task):
-            af, _ = read_fm(task / "answers" / f"{q}.md")
+            af = _row_for(q)
             qs.append({"id": q, "status": af.get("status", "未作答"),
                        "level": af.get("level", "L0"),
                        "answer": af.get("answer", ""),
@@ -6878,6 +6944,7 @@ def cmd_status(args) -> None:
             "phase": st["fm"].get("phase", ""),
             "revision": st["fm"].get("revision", 0),
             "material_root": st["fm"].get("material_root", ""),
+            "runtime_state": rt_stat.get("state", "") if isinstance(rt_stat, dict) else "",
             "questions": qs,
             "blocks": load_blocks(task).get("blocks", []),
             "jobs": jobs,
@@ -6886,11 +6953,12 @@ def cmd_status(args) -> None:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
     print(f"任务：{task}")
-    print(f"阶段：{st['fm'].get('phase', '-')}  修订：{st['fm'].get('revision', '-')}")
+    rt_s = f"  主控：{rt_stat.get('state')}" if isinstance(rt_stat, dict) and rt_stat.get("state") else ""
+    print(f"阶段：{st['fm'].get('phase', '-')}  修订：{st['fm'].get('revision', '-')}{rt_s}")
     print("| 题号 | 状态 | 等级 | 答案 |")
     print("|---|---|---|---|")
     for q in all_qids(task):
-        af, _ = read_fm(task / "answers" / f"{q}.md")
+        af = _row_for(q)
         ans = str(af.get("answer", ""))[:40]
         print(f"| {q} | {af.get('status', '未作答')} | {af.get('level', '-')} | {ans} |")
 
@@ -6994,6 +7062,7 @@ def cmd_runtime(args):
             ctx_window = 32768
             _think_tags = {'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
             base_model = model.rsplit(':', 1)[0] if (':' in model and model.rsplit(':', 1)[1].lower() in _think_tags) else model
+            _found_ctx = False
             for p_name in ('models.json', 'models-store.json'):
                 try:
                     p_file = Path.home() / '.pi' / 'agent' / p_name
@@ -7004,9 +7073,12 @@ def cmd_runtime(args):
                     for item in (pdata.get('models') or [] if isinstance(pdata, dict) else []):
                         if isinstance(item, dict) and str(item.get('id') or '') in (model, base_model) and item.get('contextWindow'):
                             ctx_window = int(item['contextWindow'])
+                            _found_ctx = True
                             break
                 except Exception:
                     pass
+                if _found_ctx:
+                    break
         else:
             ctx_window = 1_000_000
     model_key = f'{provider}/{model}'
@@ -7020,7 +7092,7 @@ def cmd_runtime(args):
                          turns=getattr(args, 'turns', 10), retries=getattr(args, 'retries', 2),
                          mode=mode or 'all', questions=getattr(args, 'questions', None),
                          blocks=getattr(args, 'block', None), rerun=getattr(args, 'rerun', False) or getattr(args, 'all', False),
-                         session_mode=getattr(args, 'session_mode', 'legacy'),
+                         session_mode=getattr(args, 'session_mode', 'rpc'),
                          question_window=question_window,
                          session_slots=getattr(args, 'session_slots', 0),
                          verify_slots=getattr(args, 'verify_slots', 0),
@@ -7729,7 +7801,22 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _raise_nofile_limit(target: int = 4096) -> None:
+    """macOS defaults to a 256 soft FD limit; bump safely for concurrent workers."""
+    if os.name == "nt":
+        return
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except Exception:
+        pass
+
+
 def main() -> None:
+    _raise_nofile_limit()
     ap = build_parser()
     args = ap.parse_args()
     if str(os.environ.get("PF_LEADER_POLICY", "")).strip() == "1" and args.cmd not in LEADER_ALLOWED:

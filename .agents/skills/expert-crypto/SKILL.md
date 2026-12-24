@@ -14,17 +14,17 @@ description: 密码与加密取证。适用于哈希破解、加密容器、压�
 
 | 工具 | 路径 |
 |---|---|
-| hashcat | `<FORENSIC_TOOL_PATH>` |
-| john jumbo | `<FORENSIC_TOOL_PATH>` |
+| hashcat | `<TOOLS_DIR>/digital-forensics\hashcat-7.1.2\hashcat.exe` |
+| john jumbo | `<TOOLS_DIR>/digital-forensics\john-1.9.0-jumbo-1-win64\run\john.exe` |
 | 2john 系列 | 同目录：`bitlocker2john/keepass2john/rar2john/zip2john/7z2john…` |
-| Passware Kit | `<FORENSIC_TOOL_PATH> kit 2022\PasswareKitForensic.exe`（人工） |
-| bkcrack | `<FORENSIC_TOOL_PATH>`（ZipCrypto 已知明文） |
+| Passware Kit | `<TOOLS_DIR>/digital-forensics\Passware kit 2022\PasswareKitForensic.exe`（人工） |
+| bkcrack | `<TOOLS_DIR>\ctf\bkcrack-1.8.0-win64\bkcrack.exe`（ZipCrypto 已知明文） |
 
 ## 常用命令
 
 ```bash
-HASHCAT="<FORENSIC_TOOL_PATH>"
-JOHN="<FORENSIC_TOOL_PATH>"
+HASHCAT="<TOOLS_DIR>/digital-forensics\hashcat-7.1.2\hashcat.exe"
+JOHN="<TOOLS_DIR>/digital-forensics\john-1.9.0-jumbo-1-win64\run\john.exe"
 
 # 识别哈希类型后破解（示例：NTLM）
 "$HASHCAT" -m 1000 hashes.txt wordlist.txt
@@ -39,7 +39,7 @@ JOHN="<FORENSIC_TOOL_PATH>"
 ## 判断要点
 
 - 先识别算法（`hashid`/hashcat 示例哈希/文件头），再选模式；不要盲跑
-- 字典优先（SecLists 在 `<FORENSIC_TOOL_PATH>`），再规则/掩码；GPU 任务注意散热
+- 字典优先（SecLists 在 `<TOOLS_DIR>\ctf\SecLists`），再规则/掩码；GPU 任务注意散热
 - 密码只是手段：最终要回到“解密后文件内容”作为证据
 - BitLocker：优先用火眼 `ges task bitlocker`（有恢复密钥时）；VeraCrypt 用 VeraCrypt GUI
 

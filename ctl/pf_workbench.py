@@ -88,7 +88,7 @@ _FLOAT = {'type': 'number', 'minimum': -1e300, 'maximum': 1e300}
 _INT = {'type': 'integer', 'minimum': -(10**15), 'maximum': 10**15}
 _SCALAR = {'type': ['string', 'number', 'boolean', 'null'], 'maxLength': 512,
            'minimum': -(10**38), 'maximum': 10**38}
-_STR_OP = {'type': 'string', 'enum': ['contains', 'prefix', 'suffix', 'eq', 'in', 'regex', 'gt', 'ge', 'lt', 'le']}
+_STR_OP = {'type': 'string', 'enum': ['contains', 'prefix', 'suffix', 'eq', 'ne', 'in', 'regex', 'gt', 'ge', 'lt', 'le']}
 _NUM_OP = {'type': 'string', 'enum': ['eq', 'ne', 'gt', 'ge', 'lt', 'le']}
 _EXPR_OPS = ['upper', 'lower', 'trim', 'length', 'concat', 'coalesce', 'hash']
 _DATE_OPS = ['unix_s', 'unix_ms', 'unix_us', 'iso', 'sqlite_us', 'sqlite_s', 'sqlite_ms']
@@ -257,11 +257,11 @@ def _validate_plan(plan):
 
 def _validate_step(step, i):
     label = f'步骤 {i + 1}'
-    if type(step) is not dict or type(step.get('op')) is not str or step['op'] not in _SCHEMA['ops']:
+    if type(step) is not dict or type(step.get('op')) is not str or (step['op'] not in _SCHEMA['ops'] and step['op'] != 'limit'):
         raise WorkbenchError(f'{label}: 未知或缺失的 op')
-    spec = _SCHEMA['ops'][step['op']]
-    # limit is an alias of top with n
     op = step['op']
+    spec = _SCHEMA['ops']['top' if op == 'limit' else op]
+    # limit is an alias of top with n
     allowed = set(spec['props']) | {'op', 'label'}
     if op == 'limit':
         allowed = {'op', 'label', 'n'}
@@ -393,7 +393,7 @@ def _semantic(step, label):
                         _compile_pattern(v, label)
                     elif type(v) is list:
                         raise WorkbenchError(f'{label}: {rule["op"]} 需要标量值')
-                    elif rule['op'] in ('gt', 'ge', 'lt', 'le', 'ne') and type(v) not in (int, float, str, type(None)) or type(v) is bool:
+                    elif rule['op'] in ('gt', 'ge', 'lt', 'le') and (type(v) not in (int, float, str, type(None)) or type(v) is bool):
                         raise WorkbenchError(f'{label}: {rule["op"]} 值类型无效')
         if key == 'columns' and type(value) is dict:
             for out, expr in value.items():
@@ -566,15 +566,14 @@ def _fmt_date(epoch, integer=False):
     from decimal import Decimal
     import datetime
     d = Decimal(str(epoch))
-    whole = int(d)
-    frac = d - whole
+    total_ms = int((d * 1000).to_integral_value())
+    whole, ms = divmod(total_ms, 1000)
     try:
         dt = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=whole)
     except OverflowError:
         return None
-    if frac == 0:
+    if ms == 0:
         return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
-    ms = int((frac * 1000).to_integral_value())
     return dt.strftime('%Y-%m-%dT%H:%M:%S') + f'.{ms:03d}Z'
 
 
@@ -638,23 +637,31 @@ def _apply(kind, value, spec):
         if value is None:
             return False if op != 'ne' else True
         v = _match_number(value)
+        if v is None:
+            return op == 'ne'
         return {'eq': v == target, 'ne': v != target, 'gt': v > target,
                 'ge': v >= target, 'lt': v < target, 'le': v <= target}[op]
     if kind == 'bool':
         if value is None:
             return op == 'ne'
         return (value is target) if op == 'eq' else (value is not target)
-    # string column; non-string scalars compare through their text form
+    # string column; handle None BEFORE coercing scalars to text
+    if value is None:
+        if op == 'in':
+            return None in target
+        if op == 'eq':
+            return target is None
+        if op == 'ne':
+            return target is not None
+        return False
     if type(value) is not str:
         value = _text(value)
-    if ci and type(target) is str:
+    if ci and (type(target) is str or op == 'in'):
         value = value.lower()
     if op == 'regex':
-        return value is not None and target.search(value) is not None
+        return target.search(value) is not None
     if op == 'in':
-        return value is not None and value in target
-    if value is None:
-        return op == 'ne' and target is not None
+        return value in target
     if type(target) is not str:
         return op == 'ne'
     text = value.lower() if ci else value
@@ -761,9 +768,9 @@ class _Run:
                         if not isinstance(target, list) or not all(
                                 type(t) in (str, int, float, bool) or t is None for t in target):
                             raise WorkbenchError('filter: in 需要标量数组')
-                        pool = [t for t in target if type(t) is str]
+                        pool = [None if t is None else (t if type(t) is str else _text(t)) for t in target]
                         if rule.get('ci') is True:
-                            pool = [t.lower() for t in pool]
+                            pool = [t.lower() if type(t) is str else t for t in pool]
                         out[col] = (op, frozenset(pool))
                     elif op == 'regex':
                         if type(target) is not str:
@@ -854,9 +861,8 @@ class _Run:
             for c in expr['columns']:
                 if c not in table.columns:
                     raise WorkbenchError('select: 未知列')
-            if 'sep' in expr:
-                raise WorkbenchError('concat 暂不支持 sep')
-            return ''.join('' if v is None else (v if type(v) is str else self._as_text(v)) for v in vals)
+            sep = expr.get('sep', '')
+            return sep.join('' if v is None else (v if type(v) is str else self._as_text(v)) for v in vals)
         if op == 'coalesce':
             if not expr.get('columns'):
                 raise WorkbenchError('coalesce 需要 columns')
@@ -1316,7 +1322,7 @@ def _snapshot_bytes(records, columns):
 
 def _check_scalar_row(row):
     for k, v in row.items():
-        if type(k) is not str or not 1 <= len(k) <= 128 or re.search(r'[ - ]', k):
+        if type(k) is not str or not 1 <= len(k) <= 128 or re.search(r'[\x00-\x1f]', k):
             raise WorkbenchError('列名无效')
         if type(v) is str:
             if len(v) > MAX_STRING:
@@ -1433,7 +1439,7 @@ class AnalysisWorkspace:
             if source is None:
                 continue
             if not isinstance(source, dict):
-                raise WorkbenchError(f'{name} 需要 {media_id: records}')
+                raise WorkbenchError(f'{name} 需要 {{media_id: records}}')
             for mid, rec in source.items():
                 if type(mid) is not str or not 1 <= len(mid) <= 512 or not mid.strip():
                     raise WorkbenchError('media_id 无效')

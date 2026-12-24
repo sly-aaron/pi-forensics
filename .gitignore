@@ -4,6 +4,16 @@ __pycache__/
 *$py.class
 *.egg-info/
 .pytest_cache/
+.venv/
+venv/
+
+# Third-party external tools & binaries (do not commit LovelyCarve or other external CLIs)
+.tools-linux/
+.tools-macos/
+tools/lovelycarve-cli
+tools/lovelycarve-cli.exe
+tools/LovelyCarve*
+*.AppImage
 
 # Local runtime, tasks, evidence & outputs
 tasks/

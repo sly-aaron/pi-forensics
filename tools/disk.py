@@ -21,15 +21,23 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pybackend import FastImage  # noqa: E402
-from lcbackend import LCImage  # noqa: E402
+try:
+    from pybackend import FastImage  # noqa: E402
+except Exception:
+    FastImage = None
+try:
+    from lcbackend import LCImage  # noqa: E402
+except Exception:
+    LCImage = None
 
-EVIDENCE_ROOT = Path(r"/path/to/evidence")
-TASK_ROOT = Path(r"<PROJECT_ROOT>\tasks")
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+EVIDENCE_ROOT = Path(os.environ.get("PF_EVIDENCE_ROOT") or "/path/to/evidence")
+TASK_ROOT = Path(os.environ.get("PF_TASK_ROOT") or (_PROJECT_ROOT / "tasks"))
 
 
 def try_fast(args):
@@ -45,7 +53,13 @@ def try_fast(args):
             order = [b]
         for name in order:
             try:
-                return LCImage(args.image) if name == "lovelycarve" else FastImage(args.image)
+                if name == "lovelycarve":
+                    if LCImage is None:
+                        raise RuntimeError("lovelycarve backend unavailable")
+                    return LCImage(args.image)
+                if FastImage is None:
+                    raise RuntimeError("pytsk3 fast backend unavailable")
+                return FastImage(args.image)
             except Exception:
                 if b == name:
                     raise

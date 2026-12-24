@@ -18,7 +18,7 @@ description: Linux/服务器取证。适用于 Kali/Debian/Ubuntu/树莓派 ext4
 ## 常用操作
 
 ```bash
-PY="python"
+PY="D:\Programs\Python\Python313\python.exe"
 DISK="<PROJECT_ROOT>\tools\disk.py"
 IMG=<image>
 

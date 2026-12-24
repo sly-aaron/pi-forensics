@@ -2,7 +2,7 @@
 """PyInstaller spec for a portable onedir pi-forensics build.
 
 Build:
-  cd E:\\取证智能体\\pi-forensics
+  cd <PROJECT_ROOT>
   pyinstaller --noconfirm packaging/pi_forensics.spec
 
 Output:

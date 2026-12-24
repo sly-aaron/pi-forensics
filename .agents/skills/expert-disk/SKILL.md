@@ -13,16 +13,16 @@ description: 磁盘与镜像分析。适用于 E01/EWF、raw 分区、NTFS/ext4/
 ## 工具
 
 - `<PROJECT_ROOT>\tools\disk.py`（只读；**auto 后端**：E01/VMDK→LovelyCarve，raw→fast=pytsk3；`--backend dissect` 用于 info/plugin/兜底）
-- **Sleuthkit CLI 4.15**：`<FORENSIC_TOOL_PATH>`（`fls/icat/mmls/fsstat`，raw 分区）
-- **bulk_extractor 2.2**：`<FORENSIC_TOOL_PATH>`（特征提取/雕刻）
+- **Sleuthkit CLI 4.15**：`<TOOLS_DIR>/digital-forensics\sleuthkit\sleuthkit-4.15.0-win32\bin\fls.exe`（`fls/icat/mmls/fsstat`，raw 分区）
+- **bulk_extractor 2.2**：`<TOOLS_DIR>/digital-forensics\bulk_extractor\bulk_extractor64.exe`（特征提取/雕刻）
 - Python：`dissect.target`、`pytsk3`
-- 7z：`<PROGRAMS_DIR>`（压缩包/部分容器）
+- 7z：`D:\Programs\7-Zip\7z.exe`（压缩包/部分容器）
 - 其他路径（人工）：火眼 GES `ges ls/read`（服务可达，需已解析案件）、X-Ways `xwforensics64.exe`（挂载/脚本）、LovelyCarve（雕刻/挂载）、WinHex
 
 ## 常用命令
 
 ```bash
-PY="python"
+PY="D:\Programs\Python\Python313\python.exe"
 DISK="<PROJECT_ROOT>\tools\disk.py"
 
 # 建议先跑基准，确认本机最快后端
@@ -57,7 +57,7 @@ MCP 等价：`mcp__pf-tools__disk_info / disk_ls / disk_read / disk_hash / disk_
 
 ## 注意
 
-- 分区镜像（如 IMG-MOB-01.bin）也能直接打开，`info` 会显示文件系统类型。
+- 分区镜像（如 FC-01.bin）也能直接打开，`info` 会显示文件系统类型。
 - NTFS 根目录的 `$MFT/$LogFile` 等是系统文件，答案题常忽略。
 - `extract` 会拒绝写入检材目录；输出路径必须在 `pi-forensics/tasks` 下。
 - 时间戳可能是 Unix 秒或 Windows FILETIME，注意换算。

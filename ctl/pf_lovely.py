@@ -1,8 +1,9 @@
 """Allocated directory metadata only, from a stable local snapshot (see pf_volume).
 
-One bounded Windows LovelyCarve JSONL process; no resident session, case or
-user-supplied command. LC reopens the source by name. Use a trusted private
-parent. The in-process pf_volume fallback retains its cooperative limits.
+One bounded LovelyCarve JSONL process (Windows Job Object or POSIX process group);
+no resident session, case or user-supplied command. LC reopens the source by name.
+Use a trusted private parent. The in-process pf_volume fallback retains its
+cooperative limits.
 """
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
@@ -11,7 +12,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import shutil as _shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -22,8 +27,42 @@ _spec = importlib.util.spec_from_file_location('_volume', Path(__file__).with_na
 v = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(v)
 _tsk, _scan = v._open_backend, v._scan
-import shutil as _shutil
-_LC = Path(os.environ.get('PF_LOVELYCARVE_CLI') or _shutil.which('lovelycarve-cli') or 'lovelycarve-cli')
+_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _find_lc_cli() -> Path:
+    env_p = os.environ.get('PF_LOVELYCARVE_CLI')
+    if env_p:
+        return Path(env_p)
+    try:
+        tp = _ROOT / 'config' / 'tool_paths.json'
+        if tp.is_file():
+            cfg = (json.loads(tp.read_text(encoding='utf-8-sig')) or {}).get('paths') or {}
+            raw = cfg.get('lovelycarve_cli')
+            if raw:
+                resolved = _shutil.which(str(raw)) or (str(raw) if Path(str(raw)).exists() else '')
+                if resolved:
+                    return Path(resolved)
+    except Exception:
+        pass
+    found = _shutil.which('lovelycarve-cli')
+    if found:
+        return Path(found)
+    name = 'lovelycarve-cli.exe' if os.name == 'nt' else 'lovelycarve-cli'
+    local = _ROOT / 'tools' / name
+    if local.exists():
+        return local
+    if sys.platform == 'darwin':
+        for mac_cand in (
+            Path('/Applications/LovelyCarve.app/Contents/MacOS/lovelycarve-cli'),
+            Path.home() / 'Applications' / 'LovelyCarve.app' / 'Contents' / 'MacOS' / 'lovelycarve-cli',
+        ):
+            if mac_cand.is_file():
+                return mac_cand
+    return Path(name)
+
+
+_LC = _find_lc_cli()
 _PAGE = 256
 _MEMORY = 384 * v.MiB
 
@@ -42,18 +81,138 @@ def _number(n):
     return n
 
 
+def _posix_proc_read_bytes(pid: int) -> int:
+    """Read Linux /proc/<pid>/io byte counters when available (0 on macOS)."""
+    if not sys.platform.startswith('linux'):
+        return 0
+    try:
+        text = Path(f'/proc/{pid}/io').read_text(encoding='ascii', errors='ignore')
+    except OSError:
+        return 0
+    rchar = read_bytes = 0
+    for line in text.splitlines():
+        if line.startswith('read_bytes:'):
+            try:
+                read_bytes = int(line.split(':', 1)[1].strip())
+            except ValueError:
+                pass
+        elif line.startswith('rchar:'):
+            try:
+                rchar = int(line.split(':', 1)[1].strip())
+            except ValueError:
+                pass
+    return max(read_bytes, rchar)
+
+
+@contextmanager
+def _session_posix(image, check, report):
+    try:
+        lc_path = v._local(_LC)
+        v._directory(lc_path.parent)
+        v._checked(lc_path)
+    except (OSError, ValueError):
+        raise _Retry('unavailable')
+    _require(os.access(lc_path, os.X_OK), 'unavailable')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        args = [str(lc_path), '-q', '--timezone', 'UTC', '--image', str(image), 'session', '--jobs', '1']
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'LD_LIBRARY_PATH',
+                                          'DYLD_LIBRARY_PATH') if k in os.environ}
+        env.update(TMPDIR=tmp, TEMP=tmp, TMP=tmp)
+        check()
+        try:
+            proc = subprocess.Popen(
+                args, cwd=tmp, env=env, bufsize=0, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            raise _Retry('launch_failed')
+        try:
+            fd = proc.stdout.fileno()
+            serial = 0
+
+            def poll(deadline):
+                check()
+                _require(time.monotonic() < deadline, 'cli_timeout')
+                n = _posix_proc_read_bytes(proc.pid)
+                if n:
+                    report['coverage']['read_bytes'] = max(report['coverage'].get('read_bytes', 0), n)
+                    if report['coverage']['read_bytes'] > report['limits']['max_read_bytes']:
+                        raise v._Stop('max_read_bytes')
+
+            def request(command, **params):
+                nonlocal serial
+                serial += 1
+                deadline = time.monotonic() + 15
+                poll(deadline)
+                data = v._json(dict(id=str(serial), command=command, args=params))
+                _require(len(data) <= 4096 and proc.stdin.write(data) == len(data), 'cli_request')
+                line = bytearray()
+                while not line.endswith(b'\n'):
+                    poll(deadline)
+                    ready, _, _ = select.select([fd], [], [], 0.005)
+                    if not ready:
+                        _require(proc.poll() is None, 'cli_exit')
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        _require(False, 'cli_exit')
+                    _require(len(line) + len(chunk) <= 2 * v.MiB, 'response_limit')
+                    line.extend(chunk)
+                reply = json.loads(line.decode('utf-8'))
+                _require(reply['id'] == str(serial) and not reply.get('error') and
+                         isinstance(reply.get('result'), dict), 'cli_error')
+                return reply['result']
+
+            yield request
+            proc.stdin.close()
+            deadline = time.monotonic() + 3
+            while proc.poll() is None:
+                poll(deadline)
+                time.sleep(.01)
+            _require(proc.returncode == 0, 'cli_exit')
+            poll(deadline)
+        finally:
+            try:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream and not stream.closed:
+                        stream.close()
+                except OSError:
+                    pass
+
+
 @contextmanager
 def _session(image, check, report):
-    _require(os.name == 'nt', 'unavailable')
+    if os.name != 'nt':
+        with _session_posix(image, check, report) as request:
+            yield request
+        return
     try:
         v._directory(v._local(_LC).parent)
         v._checked(_LC)
     except (OSError, ValueError):
         raise _Retry('unavailable')
-    import ctypes
-    import msvcrt
-    import _winapi
-    import win32job as j
+    try:
+        import ctypes
+        import msvcrt
+        import _winapi
+        import win32job as j
+    except ImportError:
+        raise _Retry('unavailable')
 
     with tempfile.TemporaryDirectory() as tmp, closing(j.CreateJobObject(None, '')) as job:
         kind = j.JobObjectExtendedLimitInformation
@@ -118,11 +277,18 @@ def _session(image, check, report):
             _require(proc.returncode == 0, 'cli_exit')
             poll(deadline)
         finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait(timeout=3)
-            proc.stdin.close()
-            proc.stdout.close()
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
 
 class _Lovely:

@@ -463,7 +463,14 @@ def _values(spec, r, items):
         if body.get('result_origin') not in ('result.json','stdout-json'):
             return
         inputs=body.get('inputs') or []
-        ids={x.get('id') for x in inputs}; sources={x.get('source') for x in inputs}
+        ro_files=body.get('readonly_files') or []
+        m_roots=body.get('mounted_roots') if isinstance(body.get('mounted_roots'), dict) else {}
+        ids={x.get('id') for x in inputs if isinstance(x, dict)} | {x.get('id') for x in ro_files if isinstance(x, dict)}
+        sources=(
+            {x.get('source') for x in inputs if isinstance(x, dict)}
+            | {x.get('source') for x in ro_files if isinstance(x, dict)}
+            | set(m_roots.keys())
+        )
         for required in spec.get('media_ids') or []:
             if required not in ids and required not in sources:
                 raise ValueError('执行回执缺少题目检材')
@@ -591,7 +598,7 @@ def _values(spec, r, items):
             if not field:
                 continue
             _instant(val)
-        if _nonempty(val) or type(val) is int or ('record' in spec and _scalar(val)):
+        if _scalar(val):
             yield str(val)
 def check_format(spec,answer):
     fmt=spec.get('output_format')
@@ -599,11 +606,16 @@ def check_format(spec,answer):
     value=answer.strip();kind=spec.get('answer_type')
     if kind in ('int','count','size') and not re.fullmatch(r'[+-]?\d+',value):return '整数格式'
     if kind in ('amount','float','number') and not re.fullmatch(r'[+-]?\d+(?:\.\d+)?',value):return '数值格式'
-    want=re.search(r'(?:固定长度\s*\d+|长度\s*[=为]?\s*\d+|\d+\s*位)',fmt)
+    want=re.search(
+        r'(?:固定长度\s*\d+|长度\s*[=为]?\s*\d+|'
+        r'(?<!保留)(?<!小数点后)(?<!精确到)\d+\s*位(?![\s]*(?:小数|系统|整数|端口|地址|掩码|进制|架构|操作)))',
+        fmt)
     if want and len(value)!=int(re.search(r'\d+',want.group()).group()):return '固定长度'
-    case_fmt=fmt.replace('大小写','')
-    if ('大写' in case_fmt or '全部大写' in fmt) and re.search('[a-z]',value):return '要求大写'
-    if ('小写' in case_fmt or '全部小写' in fmt) and re.search('[A-Z]',value):return '要求小写'
+    case_fmt=re.sub(r'大小写|首字母大写|不含大写|非大写|不含小写|非小写','',fmt)
+    want_upper = ('全部大写' in fmt or '纯大写' in fmt or '全大写' in fmt or ('大写' in case_fmt and '小写' not in case_fmt))
+    want_lower = ('全部小写' in fmt or '纯小写' in fmt or '全小写' in fmt or ('小写' in case_fmt and '大写' not in case_fmt))
+    if want_upper and not want_lower and re.search('[a-z]',value):return '要求大写'
+    if want_lower and not want_upper and re.search('[A-Z]',value):return '要求小写'
     if any(w in fmt for w in ('不含空格','不含前后空格','禁止空格')) and any(c.isspace() for c in value):return '禁止空格'
     if '不含' in fmt and '连字符' in fmt and '-' in value:return '禁止连字符'
     if '阿拉伯数字' in fmt and not any(w in fmt for w in ('英文','字母','日期','时间','连字符','符号','小数','格式','例如')) and not value.isdigit():return '仅阿拉伯数字'
@@ -624,19 +636,23 @@ def _answers_equivalent(spec: dict, a, b) -> bool:
     if sa == sb:
         return True
     qtype = str(spec.get('question_type') or '')
-    is_choice = (
-        qtype in ('single_choice', 'multi_choice', 'choice')
-        or (bool(re.fullmatch(r'[A-Ha-h](?:[\s,，、]*[A-Ha-h])*', sa))
-            and bool(re.fullmatch(r'[A-Ha-h](?:[\s,，、]*[A-Ha-h])*', sb)))
-    )
-    if is_choice:
-        la = sorted(re.findall(r'[A-H]', sa.upper()))
-        lb = sorted(re.findall(r'[A-H]', sb.upper()))
-        if la and la == lb:
-            return True
     kind = str(spec.get('answer_type') or '')
-    qtext = (str(spec.get('text') or '') + ' ' + str(spec.get('output_format') or '')).lower()
-    if kind not in ('sha256', 'hash', 'password', 'line') and not any(m in qtext for m in _CASE_SENSITIVE_MARKERS):
+    qtext_raw = str(spec.get('text') or '')
+    qtext = (qtext_raw + ' ' + str(spec.get('output_format') or '')).lower()
+    is_sensitive = kind in ('sha256', 'hash', 'password', 'line') or any(m in qtext for m in _CASE_SENSITIVE_MARKERS)
+    choice_cue = (
+        qtype in ('single_choice', 'multi_choice', 'multiple_choice', 'choice')
+        or ('单选' in qtext_raw or '多选' in qtext_raw or '选项' in qtext_raw)
+        or (('A.' in qtext_raw and 'B.' in qtext_raw) or ('A、' in qtext_raw and 'B、' in qtext_raw))
+    )
+    if choice_cue and not is_sensitive:
+        if (re.fullmatch(r'[A-Ha-h](?:[\s,，、]*[A-Ha-h])*', sa)
+                and re.fullmatch(r'[A-Ha-h](?:[\s,，、]*[A-Ha-h])*', sb)):
+            la = sorted(re.findall(r'[A-H]', sa.upper()))
+            lb = sorted(re.findall(r'[A-H]', sb.upper()))
+            if la and len(la) == len(set(la)) and la == lb:
+                return True
+    if not is_sensitive:
         if sa.casefold() == sb.casefold():
             return True
     return False
@@ -695,7 +711,7 @@ def _cards(spec, role, candidate, receipts, seen, versions):
         content_tool = r.get('tool') in content_tools
         # Content receipts use a content ID as media_id and a logical source
         # name in content_source; media_ids may name either the content ID or
-        # the logical source (e.g. 'IMG-LINUX-01').  Do not drop valid lc_path/lc_list
+        # the logical source (e.g. 'WKH-02').  Do not drop valid lc_path/lc_list
         # citations merely because media_id is not the source-name label.
         scoped = (mid in spec.get('media_ids', [])) or (content_tool and r.get('content_source') in spec.get('media_ids', []))
         if not content_tool and spec.get('media_ids') and not scoped:
@@ -814,13 +830,17 @@ def _decide_core(spec: dict, solve: dict, verify: dict, solve_receipts: list[dic
         fmt = check_format(spec, solve['answer'])
         if fmt:
             return _result('insufficient', '格式约束未满足: ' + fmt, float(conf))
-        if b_ok and not has_alt:
+        if a_ok and b_ok and not has_alt:
             pct = max(90, min(99, int(round(conf * 100))))
             result = _result('verified', '盲验独立执行复算一致', float(conf),
                              confidence_pct=pct, tier='L3')
-        elif b_ok and has_alt:
+        elif a_ok and b_ok and has_alt:
             pct = max(75, min(88, int(round(conf * 100)) - 10))
             result = _result('verified_light', '双方独立执行一致（存在次要备选说明，记为轻验证 L2）', float(conf),
+                             confidence_pct=pct, tier='L2')
+        elif b_ok and not a:
+            pct = max(75, min(86, int(round(conf * 100)) - 10))
+            result = _result('verified_light', '盲验可复算且结论一致（求解未落盘 result.json，记为轻验证 L2）', float(conf),
                              confidence_pct=pct, tier='L2')
         elif not b and a_ok:
             pct = max(75, min(85, int(round(conf * 100)) - 12))
@@ -879,11 +899,18 @@ def decide(spec: dict, solve: dict, verify: dict, solve_receipts: list[dict],
             return _result('insufficient', 'verify_profile=cross_source 需要至少两个独立来源',
                            float(result.get('conf') or 0.))
     if profile == 'time_normalized' and spec.get('answer_type') in ('time', 'datetime'):
-        try:
-            _instant(str(solve.get('answer', '')).strip())
-        except ValueError:
-            return _result('insufficient', 'verify_profile=time_normalized 需要带时区的时间值',
-                           float(result.get('conf') or 0.))
+        ofmt = str(spec.get('output_format') or '').strip()
+        tzless_fmt = bool(
+            ofmt
+            and re.search(r'(?:YYYY|YY)[-/.年]M{1,2}[-/.月]D{1,2}', ofmt, re.I)
+            and not re.search(r'(?:Z|UTC|GMT|[+-]\d{2}|时区|offset)', ofmt, re.I)
+        )
+        if not tzless_fmt:
+            try:
+                _instant(str(solve.get('answer', '')).strip())
+            except ValueError:
+                return _result('insufficient', 'verify_profile=time_normalized 需要带时区的时间值',
+                               float(result.get('conf') or 0.))
     out = dict(result)
     out['verify_profile'] = profile
     return out

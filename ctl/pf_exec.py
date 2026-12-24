@@ -41,28 +41,41 @@ def _safe_part(value, fallback='source'):
     return (text or fallback)[:80]
 
 
+def _is_reparse_or_link(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+        if os.name == 'nt' and (getattr(st, 'st_file_attributes', 0) & 0x0400):
+            return True
+        return path.is_symlink()
+    except OSError:
+        return True
+
+
 def _snapshot_dir(root: Path | None, limit_files: int = 128, max_bytes: int = 32 * 1024 * 1024):
     """Hash bounded files in a persistent scratch directory for replay auditing."""
     if root is None or not root.is_dir():
         return []
     items = []
     total = 0
-    for path in sorted(root.rglob('*')):
-        if len(items) >= limit_files:
-            break
-        if path.is_symlink() or not path.is_file():
-            continue
-        try:
-            rel = path.relative_to(root).as_posix()
-            sz = path.stat().st_size
-            if sz > max_bytes or total + sz > max_bytes * 4:
-                items.append({'path': rel, 'size': sz, 'sha256': ''})
+    for dp, dn, fn in os.walk(str(root), followlinks=False):
+        dn[:] = sorted(d for d in dn if not _is_reparse_or_link(Path(dp) / d))
+        for fname in sorted(fn):
+            if len(items) >= limit_files:
+                return items
+            path = Path(dp) / fname
+            if _is_reparse_or_link(path):
                 continue
-            data = path.read_bytes()
-            total += len(data)
-            items.append({'path': rel, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
-        except OSError:
-            continue
+            try:
+                rel = path.relative_to(root).as_posix()
+                sz = path.stat().st_size
+                if sz > max_bytes or total + sz > max_bytes * 4:
+                    items.append({'path': rel, 'size': sz, 'sha256': ''})
+                    continue
+                data = path.read_bytes()
+                total += len(data)
+                items.append({'path': rel, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+            except OSError:
+                continue
     return items
 
 
@@ -73,14 +86,11 @@ def _attach_dir_link(link_path: Path, target_dir: Path) -> bool:
         if link_path.exists() or link_path.is_symlink():
             return True
         if os.name == 'nt':
-            # NTFS directory junction works without admin privileges.
-            res = subprocess.run(
-                [os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/c', 'mklink', '/J',
-                 str(link_path), str(target_dir.resolve())],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
-            )
-            return res.returncode == 0 and link_path.exists()
+            # Use native _winapi.CreateJunction instead of cmd.exe /c mklink /J
+            # to eliminate cmd metacharacter (&|<>^%) injection and breakage.
+            import _winapi
+            _winapi.CreateJunction(str(target_dir.resolve()), str(link_path))
+            return link_path.exists()
         os.symlink(str(target_dir.resolve()), str(link_path), target_is_directory=True)
         return True
     except Exception:
@@ -88,7 +98,7 @@ def _attach_dir_link(link_path: Path, target_dir: Path) -> bool:
 
 
 def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=True,
-                 scratch_dir=None, mounted_roots=None, meta_dir=None):
+                 scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None):
     """Copy authorized extracted materials into work/inputs and write manifest.
 
     lc_inputs are image paths read through the Artifact Access Layer (LovelyCarve)
@@ -112,9 +122,10 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
         src = Path(entry['dir']) / entry['material_name']
         if not src.is_file():
             raise ExecError('授权材料不存在')
-        data = src.read_bytes()
-        if len(data) > MAX_INPUT_BYTES or total + len(data) > MAX_INPUT_BYTES:
+        src_sz = src.stat().st_size
+        if src_sz > MAX_INPUT_BYTES or total + src_sz > MAX_INPUT_BYTES:
             raise ExecError('授权输入总大小超限')
+        data = src.read_bytes()
         total += len(data)
         source = _safe_part(entry.get('source'), 'source')
         original = entry.get('path') or entry.get('material_name') or 'file'
@@ -130,6 +141,7 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
                              staged='inputs/' + target.relative_to(inputs).as_posix(),
                              source_hash=entry.get('source_hash'), sha256=hashlib.sha256(data).hexdigest(),
                              size=len(data)))
+    seen_lc = set()
     for spec in lc_inputs or []:
         if not isinstance(spec, dict):
             raise ExecError('lc_files 项必须为对象')
@@ -137,6 +149,12 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
         max_bytes = spec.get('max_bytes', MAX_INPUT_BYTES)
         if not isinstance(mid, str) or not isinstance(image_path, str) or not image_path.startswith('/'):
             raise ExecError('lc_files 需要 file 与 /image-path')
+        if '\\' in image_path or '\x00' in image_path or any(seg in ('..', '.') for seg in image_path.split('/') if seg):
+            raise ExecError('lc_files 路径含非法片段')
+        lc_key = (mid, image_path)
+        if lc_key in seen_lc:
+            continue
+        seen_lc.add(lc_key)
         if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_INPUT_BYTES:
             raise ExecError('lc_files max_bytes 无效')
         row = bridge.raw_item(mid)
@@ -161,14 +179,18 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
             if sz > MAX_INPUT_BYTES or total + sz > MAX_INPUT_BYTES:
                 raise ExecError('授权输入总大小超限')
             total += sz
+            # Always copy (never hardlink) from shared lc-cache into writable work/inputs
+            # so solve scripts opening SQLite/files read-write cannot poison verify/replay cache!
+            shutil.copy2(cache_path, target)
             try:
-                os.link(cache_path, target)
+                os.chmod(target, 0o666)
             except OSError:
-                shutil.copy2(cache_path, target)
+                pass
             manifest.append(dict(id='lc:' + mid + ':' + image_path, source=row.get('source'),
                                  path=image_path, lc_path=image_path,
                                  staged='inputs/' + target.relative_to(inputs).as_posix(),
                                  source_hash=hashlib.sha256((mid + ':' + image_path).encode()).hexdigest(),
+                                 image_source_hash=row.get('source_hash') or '',
                                  sha256=sha, size=sz, lc=True))
             continue
         data = bridge.lc_read(mid, image_path, max_bytes=max_bytes)
@@ -184,6 +206,7 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
                              path=image_path, lc_path=image_path,
                              staged='inputs/' + target.relative_to(inputs).as_posix(),
                              source_hash=hashlib.sha256((mid + ':' + image_path).encode()).hexdigest(),
+                             image_source_hash=row.get('source_hash') or '',
                              sha256=hashlib.sha256(data).hexdigest(), size=len(data), lc=True))
     if alias_flat:
         src_counts = {}
@@ -219,6 +242,8 @@ def stage_inputs(bridge, ids, work, *, fresh=False, lc_inputs=None, alias_flat=T
         doc['scratch'] = 'scratch' if linked else str(sdir)
     if mounted_roots:
         doc['mounted_roots'] = mounted_roots
+    if readonly_files:
+        doc['readonly_files'] = readonly_files
     if meta_dir is not None and Path(meta_dir).is_dir():
         doc['meta_dir'] = str(Path(meta_dir))
     (inputs / 'manifest.json').write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -258,18 +283,26 @@ def _kill(proc):
 
 def _read_cap(path, limit=MAX_STREAM):
     try:
-        data = Path(path).read_bytes()
+        with Path(path).open('rb') as fh:
+            data = fh.read(limit + 1)
     except OSError:
         return '', False
+    truncated = len(data) > limit
     chunk = data[:limit]
     try:
         text = chunk.decode('utf-8')
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as exc:
+        if truncated and exc.reason == 'unexpected end of data' and exc.start >= len(chunk) - 3:
+            try:
+                text = chunk[:exc.start].decode('utf-8')
+                return text, truncated
+            except UnicodeDecodeError:
+                pass
         try:
             text = chunk.decode('gbk')
         except UnicodeDecodeError:
             text = chunk.decode('utf-8', 'replace')
-    return text, len(data) > limit
+    return text, truncated
 
 
 def _parse_result(work, stdout):
@@ -310,21 +343,26 @@ def _outputs(work):
     result = []
     total = 0
     work = Path(work)
-    for path in sorted(work.rglob('*')):
-        try:
-            rel = path.relative_to(work).as_posix()
-        except ValueError:
-            continue
-        if rel in ('inputs', 'scratch', 'receipts') or rel.startswith(('inputs/', 'scratch/', 'receipts/')):
-            continue
-        if path.is_symlink() or not path.is_file():
-            continue
-        info = path.stat()
-        if len(result) >= MAX_OUTPUT_FILES or total + info.st_size > MAX_OUTPUT_BYTES:
-            continue
-        data = path.read_bytes()
-        total += len(data)
-        result.append(dict(path=rel, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    for dp, dn, fn in os.walk(str(work), followlinks=False):
+        rel_dp = Path(dp).relative_to(work).as_posix()
+        if rel_dp == '.':
+            dn[:] = sorted(d for d in dn if d not in ('inputs', 'scratch', 'receipts') and not _is_reparse_or_link(Path(dp) / d))
+        else:
+            dn[:] = sorted(d for d in dn if not _is_reparse_or_link(Path(dp) / d))
+        for fname in sorted(fn):
+            path = Path(dp) / fname
+            if _is_reparse_or_link(path):
+                continue
+            try:
+                rel = path.relative_to(work).as_posix()
+                info = path.stat()
+                if len(result) >= MAX_OUTPUT_FILES or total + info.st_size > MAX_OUTPUT_BYTES:
+                    continue
+                data = path.read_bytes()
+                total += len(data)
+                result.append(dict(path=rel, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
+            except OSError:
+                continue
     return result
 
 
@@ -393,14 +431,15 @@ def run_process(command, work, *, timeout=DEFAULT_TIMEOUT, check=None, kind='pyt
 
 def execute(bridge, ids, work, *, kind='python', code='', timeout=DEFAULT_TIMEOUT,
             check=None, fresh=False, lc_inputs=None, alias_flat=True,
-            scratch_dir=None, mounted_roots=None, meta_dir=None):
+            scratch_dir=None, mounted_roots=None, meta_dir=None, readonly_files=None):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     sdir = Path(scratch_dir) if scratch_dir else None
     scratch_before = _snapshot_dir(sdir) if sdir is not None else None
     manifest = stage_inputs(bridge, ids, work, fresh=fresh, lc_inputs=lc_inputs,
                             alias_flat=alias_flat, scratch_dir=sdir,
-                            mounted_roots=mounted_roots, meta_dir=meta_dir)
+                            mounted_roots=mounted_roots, meta_dir=meta_dir,
+                            readonly_files=readonly_files)
     extra_env = {}
     if sdir is not None:
         extra_env['PF_SCRATCH_DIR'] = str(sdir.resolve())

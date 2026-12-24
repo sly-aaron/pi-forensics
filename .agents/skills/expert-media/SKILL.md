@@ -11,17 +11,17 @@ description: 媒体取证。适用于截图/录屏/图片/视频：时长、分�
 
 ## 工具
 
-- `<PROGRAMS_DIR>`
+- `D:\Programs\ffmpeg\ffmpeg-2025-12-10-git-4f947880bd-essentials_build\bin\ffprobe.exe`
 - `...\ffmpeg.exe`
-- **ExifTool 13.64**：`<FORENSIC_TOOL_PATH>`
-- **tesseract OCR**：`<FORENSIC_TOOL_PATH>`
+- **ExifTool 13.64**：`<TOOLS_DIR>/digital-forensics\exiftool\ExifTool.exe`
+- **tesseract OCR**：`<TOOLS_DIR>/digital-forensics\autopsy\autopsy\Tesseract-OCR\tesseract.exe`
 - Python：`PIL`（图片元数据/像素）、`fitz`（PDF 内图片）
 - MCP：`mcp__pf-tools__media_info`
 
 ## 常用命令
 
 ```bash
-FF="<PROGRAMS_DIR>"
+FF="D:\Programs\ffmpeg\ffmpeg-2025-12-10-git-4f947880bd-essentials_build\bin"
 # 媒体信息（JSON）
 "$FF\ffprobe.exe" -v quiet -print_format json -show_format -show_streams <file>
 # 时长/分辨率速查
@@ -29,9 +29,9 @@ FF="<PROGRAMS_DIR>"
 # 抽帧到 work（每 5 秒一帧）
 "$FF\ffmpeg.exe" -i <video> -vf fps=1/5 work/<QX>/frame_%04d.png -hide_banner -loglevel error
 # 元数据/EXIF
-"<FORENSIC_TOOL_PATH>" -a -u <file>
+"<TOOLS_DIR>/digital-forensics\exiftool\ExifTool.exe" -a -u <file>
 # OCR（先抽帧/裁图，再识别；中文用 chi_sim）
-"<FORENSIC_TOOL_PATH>" <image.png> "work/<QX>/ocr" -l chi_sim+eng
+"<TOOLS_DIR>/digital-forensics\autopsy\autopsy\Tesseract-OCR\tesseract.exe" <image.png> "work/<QX>/ocr" -l chi_sim+eng
 ```
 
 ```python

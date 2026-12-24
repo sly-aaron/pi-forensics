@@ -61,14 +61,23 @@ def load(run):
                             evidence=r['solve']['evidence'],verification=r['verify']['evidence'],decision=r['decision']),
                     '冻结结果与事务记录不符')
     require(set(scope)<=set(latest), '缺少题目记录')
-    # Only observed content can be attested without rereading an entire image set.
+    # Only observed non-synthetic media can be attested without rereading an entire image set.
     observed = {}
     for row in latest.values():
         for receipts in row['receipts'].values():
             for card in receipts:
-                if card.get('status') in ('ok','empty') and card.get('source_sha256'):
-                    observed.setdefault(card['media_id'],set()).add(card['source_sha256'])
-    sealed['observed'] = {mid:sorted(hashes) for mid,hashes in observed.items()}
+                mid = card.get('media_id')
+                if (card.get('status') in ('ok', 'empty') and card.get('source_sha256')
+                        and mid and not str(mid).startswith('exec:')):
+                    observed.setdefault(mid, set()).add(card['source_sha256'])
+    sealed['observed'] = {mid: sorted(hashes) for mid, hashes in observed.items()}
+    if isinstance(sealed.get('light_answers'), dict):
+        require(set(sealed['light_answers']) == {q for q, r in latest.items() if r['status'] == 'verified_light'},
+                '轻验证收录集合不符')
+        for q, la in sealed['light_answers'].items():
+            r = latest[q]
+            require(la.get('answer') == r['solve'].get('answer') and la.get('candidate_hash') == r.get('candidate_hash'),
+                    '轻验证冻结结果与事务记录不符')
     return manifest,sealed
 
 
@@ -101,17 +110,18 @@ def evaluate(run, key_path=None, subset=False):
     for q in scope:
         out = s['outcomes'][q]
         score = float(m['specs'][q]['score'])
-        require(math.isfinite(score) and score>0, '分值非法')
+        require(math.isfinite(score) and score >= 0, '分值非法')
         points += score
         answer = s['answers'].get(q)
         candidate = out['candidate']
         row = dict(status=out['status'], candidate=bool(candidate), included=bool(answer))
         if key:
-            refs = key['answers'][q]
-            hit = bool(answer and answer['answer'] in refs)
+            refs = {str(v).strip() for v in key['answers'][q]}
+            hit = bool(answer and str(answer['answer']).strip() in refs)
             if hit:
                 earned += score
-            row.update(hit=hit,candidate_hit=candidate in refs,high=bool(candidate and (out['confidence'] or 0)>=.8))
+            cand_hit = bool(candidate is not None and str(candidate).strip() in refs)
+            row.update(hit=hit, candidate_hit=cand_hit, high=bool(candidate and (out['confidence'] or 0) >= .8))
         rows[q] = row
     values = rows.values()
     n = len(rows)

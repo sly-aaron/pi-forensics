@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import stat
 import struct
+import sys
 import threading
 import uuid
 import weakref
@@ -172,6 +173,22 @@ def _link(info):
     return stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
+_MACOS_SYSTEM_LINKS = {'/tmp': 'private/tmp', '/var': 'private/var', '/etc': 'private/etc'}
+
+
+def _is_macos_system_link(part, info):
+    """Allow macOS's SIP-protected root symlinks (/tmp, /var, /etc -> private/*)."""
+    if sys.platform != 'darwin' or not stat.S_ISLNK(info.st_mode):
+        return False
+    expected = _MACOS_SYSTEM_LINKS.get(str(part))
+    if not expected:
+        return False
+    try:
+        return os.readlink(part) == expected and part.stat().st_uid == 0 and stat.S_ISDIR(part.stat().st_mode)
+    except OSError:
+        return False
+
+
 def _directory(path, create=False):
     """Check each component before descending, including Windows junctions."""
     if os.name == 'nt' and path.drive.startswith('\\\\'):
@@ -184,6 +201,9 @@ def _directory(path, create=False):
                 raise
             part.mkdir(mode=0o700, exist_ok=True)
             info = part.lstat()
+        if _is_macos_system_link(part, info):
+            info = part.stat()
+            continue
         if _link(info) or not stat.S_ISDIR(info.st_mode):
             raise ValueError('unsafe directory')
     return info

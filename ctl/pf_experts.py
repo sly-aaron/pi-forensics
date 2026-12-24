@@ -10,6 +10,7 @@ packages as bounded guidance; ``open_ended`` is always available as fallback.
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import re
 
@@ -68,14 +69,16 @@ META = {
         'tools': ['mysql', 'sqlite3'],
     },
     'reverse': {
-        'route_keywords': ['apk', 'jar', 'exe', 'dll', 'so', 'dex', '逆向', '加固', '脱壳',
-                           '反编译', 'jadx', 'ida', 'dnspy', '协议还原'],
+        'route_keywords': ['apk', 'jar', 'exe', 'dll', 'so', 'dex', 'abc', '逆向', '加固', '脱壳',
+                           '反编译', 'jadx', 'ida', 'dnspy', '协议还原', '木马', '恶意样本',
+                           '远控', 'rat', 'c2', '互斥体', 'mutex', 'pyinstaller', '涉诈',
+                           'shellcode', 'webshell', '宏'],
         'input_types': ['pe_executable', 'elf_executable', 'macho_executable', 'dex_bytecode',
                         'apk_archive', 'java_class', 'unknown_binary'],
         'capability_requires': ['binary_strings'],
         'route_hints': ['general'], 'budget_hint': 'medium-high',
         'verify_profile': 'independent_recompute',
-        'tools': ['strings', 'jadx', 'apktool', 'ida', 'x64dbg', 'upx', 'die'],
+        'tools': ['malware_triage', 'diec', 'pyinstxtractor', 'upx', 'jadx', 'apktool', 'idat', 'strings'],
     },
     'timeline_log': {
         'route_keywords': ['evtx', '日志', '时间线', '事件', '登录', '关机', '开机',
@@ -224,11 +227,20 @@ def _text_of(spec):
 def _carrier_expert_for_disk_image(text: str) -> str:
     """Pick the best filesystem/OS entry expert when evidence is a mounted disk image."""
     t = str(text or '').casefold()
-    if any(k in t for k in ('iphone', 'ios', 'android', 'whatsapp', 'wechat', '微信', '手机备份', 'IMG-MOB-01')):
+    if any(k in t for k in ('iphone', 'ios', 'android', 'whatsapp', 'wechat', '微信', '手机备份', 'fc-01')):
         return 'mobile_app_db'
-    if any(k in t for k in ('windows', 'ntuser', 'registry', '注册表', 'evtx', 'mft', 'sam', 'c:\\', 'IMG-WIN-01')):
+    if any(k in t for k in ('windows', 'ntuser', 'registry', '注册表', 'evtx', 'mft', 'sam', 'c:\\', 'com-01')):
         return 'win_artifact'
     return 'server_db'
+
+
+def _kw_in_text(kw: str, text: str) -> bool:
+    k = kw.casefold()
+    # Short/ASCII keywords (like 'so', 'dex', 'rat', 'exe', 'ida', 'sam', 'app', 'c2')
+    # must match on ASCII token boundaries so 'json'/'index'/'operation'/'sample' don't misroute.
+    if k.isascii():
+        return bool(re.search(r'(?<![a-z0-9])' + re.escape(k) + r'(?![a-z0-9])', text))
+    return k in text
 
 
 def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is_disk_image=False):
@@ -247,7 +259,7 @@ def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is
             continue
         score = 0
         for kw in pkg['route_keywords']:
-            if kw.casefold() in text:
+            if _kw_in_text(kw, text):
                 score += 2
         score += 3 * len(kinds.intersection(pkg['input_types']))
         if any(h in pkg['route_hints'] for h in hints if h):
@@ -264,7 +276,7 @@ def select(spec, kinds=None, limit=2, reroute=False, context_hint='', carrier_is
     # Carrier-first rule: if authorized evidence is a disk image (no bare pcap/pcapng file)
     # yet net_traffic ranked first, enter via the disk/OS carrier expert first and keep
     # net_traffic as the secondary on-demand playbook via load_expert.
-    has_bare_pcap = any(tok in str(context_hint or '').casefold() for tok in ('.pcap', '.pcapng', '.cap '))
+    has_bare_pcap = bool(re.search(r'\.(?:pcapng|pcap|cap)(?:$|\s|[,;)])', str(context_hint or '').casefold()))
     if carrier_is_disk_image and not has_bare_pcap and chosen and chosen[0] == 'net_traffic':
         carrier = _carrier_expert_for_disk_image(text)
         rest = [e for e in chosen if e != carrier]
@@ -417,8 +429,10 @@ def session_profile(expert_id, capability_inventory=None, spec=None):
             merged = dict(doc['budget_profile'])
             for key in ('soft_cost', 'hard_cost', 'max_tool_calls',
                         'max_session_minutes', 'context_chars'):
-                if isinstance(override.get(key), (int, float)) and not isinstance(override.get(key), bool):
-                    merged[key] = override[key]
+                val = override.get(key)
+                if (isinstance(val, (int, float)) and not isinstance(val, bool)
+                        and math.isfinite(val) and val > 0):
+                    merged[key] = val
             doc['budget_profile'] = merged
         if isinstance(spec.get('verify_profile'), str) and spec['verify_profile']:
             doc['verify_profile'] = spec['verify_profile'][:64]

@@ -54,5 +54,21 @@ class ScriptTests(unittest.TestCase):
                 with self.assertRaises(pf_script.ScriptError):
                     pf_script.validate_expression(bad)
 
+    def test_audit_slicing_cancel_and_overflow_guards(self):
+        # Sequence slicing works cleanly
+        val, _ = pf_script.execute('[r["id"] for r in rows[1:3]]', self.rows, ['id'])
+        self.assertEqual(val, [2, 3])
+        val2, _ = pf_script.execute('"abcdef"[1:5:2]', [], [])
+        self.assertEqual(val2, 'bd')
+        # Huge range overflows / exceeds budget cleanly as ScriptError
+        with self.assertRaises(pf_script.ScriptError):
+            pf_script.execute('list(range(10**20))', [], [])
+        # String expansion via join/replace bounded
+        with self.assertRaises(pf_script.ScriptError):
+            pf_script.execute('("x" * 1000).replace("x", "y" * 2000)', [], [])
+        # Cooperative cancellation stops execution
+        with self.assertRaises(pf_script.ScriptError):
+            pf_script.execute('sum(r["amount"] for r in rows)', self.rows, ['amount'], check=lambda: True)
+
 
 if __name__=='__main__': unittest.main()

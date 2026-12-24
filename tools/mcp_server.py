@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -24,12 +25,35 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 DISK = HERE / "disk.py"
 PY = sys.executable
-VOL = Path(r"python")
-TSHARK = Path(r"python")
-FFPROBE = Path(r"python")
-EVIDENCE_ROOT = Path(r"/path/to/evidence")
+
+
+def _resolve_tool(key: str, *names: str) -> Path:
+    try:
+        tp = ROOT / "config" / "tool_paths.json"
+        if tp.is_file():
+            raw = (json.loads(tp.read_text(encoding="utf-8-sig")).get("paths") or {}).get(key)
+            if raw:
+                w = shutil.which(str(raw))
+                if w:
+                    return Path(w)
+                if os.path.exists(str(raw)):
+                    return Path(str(raw))
+    except Exception:
+        pass
+    for n in names:
+        w = shutil.which(n)
+        if w:
+            return Path(w)
+    return Path(names[0] if names else key)
+
+
+VOL = _resolve_tool("vol", "vol", "vol3", "volatility3")
+TSHARK = _resolve_tool("tshark", "tshark")
+FFPROBE = _resolve_tool("ffprobe", "ffprobe")
+EVIDENCE_ROOT = Path(os.environ.get("PF_EVIDENCE_ROOT") or "/path/to/evidence")
 
 mcp = FastMCP("pf-tools")
 

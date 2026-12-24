@@ -14,27 +14,27 @@ description: 手机与应用取证。适用于 iOS/Android 备份、APK、应用
 
 | 工具 | 路径 |
 |---|---|
-| iLEAPP | `<FORENSIC_TOOL_PATH>` |
-| ALEAPP | `<FORENSIC_TOOL_PATH>` |
-| APPAnalysisV4 | `<FORENSIC_TOOL_PATH>` |
-| jadx | `<FORENSIC_TOOL_PATH>`（1.4.8，包装器设 JAVA_HOME） |
-| apktool | `<FORENSIC_TOOL_PATH>`（3.0.3） |
-| mvt-ios / mvt-android | `<FORENSIC_TOOL_PATH>` / `mvt-android.exe` |
+| iLEAPP | `<TOOLS_DIR>/digital-forensics\iLEAPP-2026.4.4-windows-x64-portable\ileapp.exe` |
+| ALEAPP | `<TOOLS_DIR>/digital-forensics\ALEAPP-2026.4.5-windows-x64-portable\aleapp.exe` |
+| APPAnalysisV4 | `<TOOLS_DIR>/digital-forensics\APPAnalysisV4\APPAnalysis.exe` |
+| jadx | `<TOOLS_DIR>/digital-forensics\jadx-cli.bat`（1.4.8，包装器设 JAVA_HOME） |
+| apktool | `<TOOLS_DIR>/digital-forensics\apktool\apktool.bat`（3.0.3） |
+| mvt-ios / mvt-android | `<TOOLS_DIR>/digital-forensics\mvt\mvt-ios.bat` / `mvt-android.exe` |
 | IDA 9.4 / ILSpy | 见 expert-reverse |
 
 ## 常用命令
 
 ```bash
 # iLEAPP / ALEAPP 生成报表（输出到 work，不写检材）
-"<FORENSIC_TOOL_PATH>" -t "<iOS备份或文件系统>" -o "work/<QX>/ileapp"
-"<FORENSIC_TOOL_PATH>" -t "<Android提取目录>" -o "work/<QX>/aleapp"
+"<TOOLS_DIR>/digital-forensics\iLEAPP-2026.4.4-windows-x64-portable\ileapp.exe" -t "<iOS备份或文件系统>" -o "work/<QX>/ileapp"
+"<TOOLS_DIR>/digital-forensics\ALEAPP-2026.4.5-windows-x64-portable\aleapp.exe" -t "<Android提取目录>" -o "work/<QX>/aleapp"
 
 # APK 反编译（jadx 包装器；输出到 work）
-"<FORENSIC_TOOL_PATH>" -d "work/<QX>/jadx" "<app.apk>"
+"<TOOLS_DIR>/digital-forensics\jadx-cli.bat" -d "work/<QX>/jadx" "<app.apk>"
 # 资源/Manifest/smali
-"<FORENSIC_TOOL_PATH>" d "<app.apk>" -o "work/<QX>/apktool" -f
+"<TOOLS_DIR>/digital-forensics\apktool\apktool.bat" d "<app.apk>" -o "work/<QX>/apktool" -f
 # iOS 备份 IOC 扫描（先只读复制备份到 work，再分析）
-"<FORENSIC_TOOL_PATH>" check-backup "work/<QX>/ios-backup" --output "work/<QX>/mvt"
+"<TOOLS_DIR>/digital-forensics\mvt\mvt-ios.bat" check-backup "work/<QX>/ios-backup" --output "work/<QX>/mvt"
 ```
 
 ## 判断要点

@@ -12,15 +12,15 @@ description: 网络流量分析。适用于 pcap/pcapng：协议统计、HTTP/DN
 
 ## 工具
 
-- `<PROGRAMS_DIR>`（CLI）
-- `<PROGRAMS_DIR>`（抓包，需授权）
-- `<PROGRAMS_DIR>`（扫描，需授权，不要在比赛中乱扫）
+- `D:\Programs\Wireshark\tshark.exe`（CLI）
+- `D:\Programs\Wireshark\dumpcap.exe`（抓包，需授权）
+- `D:\Programs\Nmap\nmap.EXE`（扫描，需授权，不要在比赛中乱扫）
 - MCP：`mcp__pf-tools__tshark_query`
 
 ## 常用命令
 
 ```bash
-TS="<PROGRAMS_DIR>"
+TS="D:\Programs\Wireshark\tshark.exe"
 PCAP=<file.pcap>
 
 # 概况/协议分层

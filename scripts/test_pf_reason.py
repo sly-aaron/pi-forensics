@@ -288,6 +288,23 @@ class Arbitration(unittest.TestCase):
                                [self.a], [self.b, extra])
         self.assertEqual(result['status'], 'conflict')
 
+    def test_audit_format_decimal_choice_anagram_and_float_evidence(self):
+        # "保留2位小数" must not be misread as 2-character length constraint
+        self.assertIsNone(reason.check_format({'output_format': '保留2位小数'}, '123.45'))
+        # Text answers must NOT treat anagrams as equivalent
+        self.assertFalse(reason._answers_equivalent({'answer_type': 'text', 'question_type': 'fill_blank'}, 'CAFE', 'FACE'))
+        # Multi-choice answers DO normalize letter order
+        self.assertTrue(reason._answers_equivalent({'answer_type': 'text', 'question_type': 'multiple_choice'}, 'BC', 'CB'))
+        # Float values in evidence must be extracted by _values
+        items = [dict(record=1, value={'score': 98.5})]
+        rec = self.receipt('f1', tool='read_json', items=items)
+        self.assertIn('98.5', list(reason._values({'field': 'score'}, rec, items)))
+        # When solve is absent and only verify passes, status must NEVER promote to L3 verified
+        self.spec = dict(qid='Q9', answer_type='text', media_ids=['M1'])
+        res = reason.decide(self.spec, None, self.candidate(self.b), [], [self.b])
+        self.assertNotEqual(res['status'], 'verified', res)
+        self.assertNotEqual(res['tier'], 'L3')
+
 
 if __name__ == '__main__':
     unittest.main()

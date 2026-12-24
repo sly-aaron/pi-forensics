@@ -18,6 +18,15 @@
     "icat": "icat",
     "ileapp": "ileapp",
     "aleapp": "aleapp",
-    "lovelycarve_cli": "lovelycarve-cli"
+    "lovelycarve_cli": "lovelycarve-cli",
+    "strings": "strings",
+    "ffprobe": "ffprobe",
+    "olevba": "olevba",
+    "veracrypt": "veracrypt",
+    "readpst": "readpst",
+    "hashcat": "hashcat",
+    "john": "john",
+    "foremost": "foremost",
+    "bulk_extractor": "bulk_extractor"
   }
 }

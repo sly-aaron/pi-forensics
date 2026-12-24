@@ -211,6 +211,8 @@ def probe_bytes(data, name='', size=None):
     if head.startswith((b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08')):
         if b'AndroidManifest.xml' in head or suffix == '.apk':
             return found('apk_archive', 'high' if suffix == '.apk' else 'medium')
+        if suffix in ('.docx', '.xlsx', '.pptx', '.docm', '.xlsm', '.pptm') or b'[Content_Types].xml' in head:
+            return found('office_document', 'high' if suffix in ('.docx', '.xlsx', '.pptx', '.docm', '.xlsm', '.pptm') else 'medium')
         return found('zip_archive')
     if head[257:263] in (b'ustar\x00', b'ustar '):
         return found('tar_archive', 'high')
@@ -234,6 +236,19 @@ def probe_bytes(data, name='', size=None):
     if head.startswith(b'\x0a\x0d\x0d\x0a'):
         return found('pcapng_capture')
 
+    # Executables / bytecode (check before loose MBR/ext2 signatures) ----
+    if head.startswith(b'MZ') and (b'PE\x00\x00' in head or len(head) < 64 or suffix in ('.exe', '.dll', '.sys')):
+        return found('pe_executable', 'high' if b'PE\x00\x00' in head else 'medium')
+    if head.startswith(b'\x7fELF'):
+        return found('elf_executable')
+    if head[:4] in (b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe',
+                    b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe'):
+        return found('macho_executable')
+    if head.startswith(b'\xca\xfe\xba\xbe'):
+        return found('java_class')
+    if head.startswith(b'dex\n'):
+        return found('dex_bytecode')
+
     # Disk / memory / container images ----------------------------------
     if head.startswith(b'EVF\x09\x0d\x0a\xff\x00'):
         return found('ewf_image')
@@ -251,9 +266,9 @@ def probe_bytes(data, name='', size=None):
         return found('disk_image')
     if head[54:62].startswith((b'FAT12', b'FAT16', b'FAT')) or head[82:90].startswith(b'FAT32'):
         return found('disk_image')
-    if len(head) >= 1082 and head[1080:1082] == b'\x53\xef':
+    if head[3:11] == b'-FVE-FS-':
         return found('disk_image', 'medium')
-    if head[3:12] == b'-FVE-FS-':
+    if len(head) >= 1082 and head[1080:1082] == b'\x53\xef':
         return found('disk_image', 'medium')
     if len(head) >= 520 and head[512:520] == b'EFI PART':
         return found('disk_image', 'medium')
@@ -264,25 +279,12 @@ def probe_bytes(data, name='', size=None):
     if head[:4] == b'ISO\x00' or (suffix == '.iso' and len(head) > 32773 and head[32769:32774] == b'CD001'):
         return found('disk_image', 'medium')
 
-    # Executables / bytecode --------------------------------------------
-    if head.startswith(b'MZ') and (b'PE\x00\x00' in head or len(head) < 64 or suffix in ('.exe', '.dll', '.sys')):
-        return found('pe_executable', 'high' if b'PE\x00\x00' in head else 'medium')
-    if head.startswith(b'\x7fELF'):
-        return found('elf_executable')
-    if head[:4] in (b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe',
-                    b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe'):
-        return found('macho_executable')
-    if head.startswith(b'\xca\xfe\xba\xbe'):
-        return found('java_class')
-    if head.startswith(b'dex\n'):
-        return found('dex_bytecode')
-
     # Text-like data -----------------------------------------------------
     text = _decode_text_prefix(head)
     if text is not None:
         stripped = text.lstrip('\ufeff \t\r\n')
         low = stripped[:256].casefold()
-        if stripped.startswith(('<?xml', '<html', '<!doctype html')):
+        if low.startswith(('<?xml', '<html', '<!doctype html')):
             return found('xml_document' if low.startswith('<?xml') else 'html_document',
                          'medium')
         if stripped.startswith(('[', '{')):
@@ -314,15 +316,28 @@ def _decode_text_prefix(head):
         else:
             text = head.decode('utf-8', 'strict')
     except UnicodeDecodeError:
-        # A truncated multi-byte tail is fine for a prefix probe; otherwise
-        # only accept a strict legacy encoding for plausibly readable text.
-        try:
-            if head.startswith(b'\xff\xfe') or head.startswith(b'\xfe\xff'):
-                text = head[:-1].decode('utf-16', 'ignore')
-            else:
-                text = head.decode('gbk', 'strict')
-        except (UnicodeDecodeError, UnicodeError):
-            return None
+        # A truncated multi-byte UTF-8 sequence at the end of a bounded prefix
+        # should be trimmed (up to 3 bytes) before falling back to GBK.
+        text = None
+        if head.startswith(b'\xff\xfe') or head.startswith(b'\xfe\xff'):
+            try:
+                text = head[:-1].decode('utf-16', 'strict')
+            except (UnicodeDecodeError, UnicodeError):
+                return None
+        else:
+            enc = 'utf-8-sig' if head.startswith(b'\xef\xbb\xbf') else 'utf-8'
+            for trim in (1, 2, 3):
+                if len(head) > trim:
+                    try:
+                        text = head[:-trim].decode(enc, 'strict')
+                        break
+                    except UnicodeDecodeError:
+                        continue
+            if text is None:
+                try:
+                    text = head.decode('gbk', 'strict')
+                except (UnicodeDecodeError, UnicodeError):
+                    return None
     if not text:
         return None
     if '\x00' in text:

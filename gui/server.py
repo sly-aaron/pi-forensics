@@ -139,6 +139,13 @@ def safe_task(name: str) -> Path:
     return p
 
 
+def safe_qid(raw: str | None) -> str:
+    q = ("Q1" if raw is None else str(raw)).strip().upper()
+    if not re.fullmatch(r"Q\d+", q):
+        raise ValueError(f"非法题号：{raw}")
+    return q
+
+
 def qids(task: Path) -> list[str]:
     return sorted([p.stem for p in (task / "questions").glob("Q*.md") if re.fullmatch(r"Q\d+", p.stem)],
                   key=lambda x: int(x[1:]))
@@ -352,15 +359,20 @@ def _load_manifest_policy(task: Path, rt: dict | None) -> dict:
         doc = json.loads(mp.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
             return {}
+        budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
+        model_val = str(doc.get("model") or "")
+        provider_val = str(doc.get("provider") or "")
+        if not provider_val and "/" in model_val:
+            provider_val, model_val = model_val.split("/", 1)
         return {
             "session_policy": doc.get("session_policy") or {},
-            "budget_duration": doc.get("budget_duration"),
-            "cost_budget": doc.get("cost_budget"),
-            "workers": doc.get("workers"),
-            "timeout": doc.get("timeout"),
+            "budget_duration": doc.get("budget_duration") if doc.get("budget_duration") is not None else budget.get("duration"),
+            "cost_budget": doc.get("cost_budget") if doc.get("cost_budget") is not None else budget.get("cost"),
+            "workers": doc.get("workers") if doc.get("workers") is not None else budget.get("workers"),
+            "timeout": doc.get("timeout") if doc.get("timeout") is not None else budget.get("timeout"),
             "mode": doc.get("mode"),
-            "model": doc.get("model"),
-            "provider": doc.get("provider"),
+            "model": model_val or doc.get("model"),
+            "provider": provider_val or doc.get("provider"),
         }
     except Exception:
         return {}
@@ -457,9 +469,10 @@ def block_for_qid(task: Path, qid: str) -> dict | None:
 
 
 def finalize_blockers(task: Path) -> dict[str, int]:
+    rt = runtime_status(task)
     counts: dict[str, int] = {}
     for q in qids(task):
-        status = read_fm(task / "answers" / f"{q}.md")[0].get("status", "未作答")
+        status = answer_status(task, q, rt)[0].get("status", "未作答")
         if status not in ("已验证", "用户确认不需验证"):
             counts[status] = counts.get(status, 0) + 1
     return counts
@@ -483,9 +496,13 @@ def _pi_bin() -> str:
     if env and Path(env).exists():
         return env
     found = shutil.which("pi")
-    if found:
+    if found and (os.name == "nt" or not found.startswith("/mnt/")):
         return found
-    for c in (Path.home() / "Downloads" / "pi-windows-x64" / "pi.exe",
+    for c in (Path.home() / ".local" / "bin" / "pi",
+              Path("/usr/local/bin/pi"),
+              Path("/opt/homebrew/bin/pi"),
+              Path.home() / ".npm-global" / "bin" / "pi",
+              Path.home() / "Downloads" / "pi-windows-x64" / "pi.exe",
               Path.home() / "Downloads" / "pi-windows-x64" / "pi"):
         if c.exists():
             return str(c)
@@ -583,6 +600,12 @@ def models_payload() -> dict:
     providers.sort(key=lambda x: x["id"].casefold())
     flat.sort(key=lambda x: (x["value"].casefold()))
     cfg_data = cfg.get("config") or {}
+    pi_bin_str = ""
+    if (Path.home() / ".pi" / "agent").exists():
+        try:
+            pi_bin_str = _pi_bin()
+        except ValueError:
+            pi_bin_str = ""
     return {
         "providers": providers,
         "models": flat,
@@ -594,7 +617,7 @@ def models_payload() -> dict:
         "thinkingLevels": THINKING_LEVELS,
         "models_json": str(_pi_agent_dir() / "models.json"),
         "auth_path": str(_pi_agent_dir() / "auth.json"),
-        "pi_bin": _pi_bin() if (Path.home() / ".pi" / "agent").exists() else "",
+        "pi_bin": pi_bin_str,
     }
 
 
@@ -774,17 +797,29 @@ def discover_models(body: dict) -> dict:
     api_key = str(body.get("apiKey") or "").strip()
     auth = _load_auth_store()
     cfg = _pi_configured_providers()
+    entry = cfg.get(provider) if provider else {}
+    entry = entry if isinstance(entry, dict) else {}
+    configured_base = str(entry.get("baseUrl") or "").strip().rstrip("/")
     if not base_url:
-        entry = cfg.get(provider) or {}
-        base_url = str(entry.get("baseUrl") or "").rstrip("/")
-    if not api_key and provider and isinstance(auth.get(provider), dict):
-        api_key = str(auth[provider].get("key") or "")
-    if not api_key and provider:
-        cfg_key = str((cfg.get(provider) or {}).get("apiKey") or "")
-        if cfg_key and not cfg_key.startswith(("$", "!")):
-            api_key = cfg_key
+        base_url = configured_base
     if not base_url:
         raise ValueError("需要 baseUrl，或先选择已配置的 provider")
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("baseUrl 必须以 http:// 或 https:// 开头且包含有效主机名")
+    # Never forward stored provider credentials to a different origin than configured.
+    same_origin = False
+    if configured_base:
+        cp = urlparse(configured_base)
+        same_origin = (parsed.scheme.lower() == cp.scheme.lower()
+                       and parsed.netloc.lower() == cp.netloc.lower())
+    if not api_key and provider and same_origin:
+        if isinstance(auth.get(provider), dict):
+            api_key = str(auth[provider].get("key") or "")
+        if not api_key:
+            cfg_key = str(entry.get("apiKey") or "")
+            if cfg_key and not cfg_key.startswith(("$", "!")):
+                api_key = cfg_key
     url = base_url + "/models"
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     if api_key:
@@ -978,7 +1013,7 @@ def _bounded_find(roots: list[Path], names: set[str], max_depth: int = 4,
                 with os.scandir(d) as it:
                     for e in it:
                         try:
-                            if e.is_file(follow_symlinks=False) and e.name.lower() in names:
+                            if e.is_file(follow_symlinks=(os.name != "nt")) and e.name.lower() in names:
                                 return str(Path(e.path))
                             if e.is_dir(follow_symlinks=False) and depth < max_depth:
                                 if e.name.lower() not in skip:
@@ -990,34 +1025,104 @@ def _bounded_find(roots: list[Path], names: set[str], max_depth: int = 4,
     return ""
 
 
+def _which_prefer_native(name: str) -> str:
+    if not name:
+        return ""
+    hit = shutil.which(name)
+    if hit and os.name != "nt" and hit.startswith("/mnt/"):
+        for base in os.environ.get("PATH", "").split(os.pathsep):
+            if not base or base.startswith("/mnt/"):
+                continue
+            cand = Path(base) / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        return ""
+    return str(hit) if hit else ""
+
+
 def detect_tool_paths() -> dict:
     data = _load_json_file(TOOL_PATHS, {}) or {}
-    current = data.get("paths") or {}
+    current = dict(data.get("paths") or {})
+    if not current:
+        example = _load_json_file(ROOT / "config" / "tool_paths.example.json", {}) or {}
+        current = dict(example.get("paths") or {})
     found = {}
     missing = []
-    search_names = {
-        "binwalk": ["binwalk.exe"], "foremost": ["foremost.exe"],
-        "hashcat": ["hashcat.exe"], "john": ["john.exe"],
-        "vol": ["vol.exe"], "tshark": ["tshark.exe"],
-        "exiftool": ["exiftool.exe", "ExifTool.exe"],
-        "regipy": ["regipy.bat"], "hayabusa": ["hayabusa.exe"],
-        "chainsaw": ["chainsaw.exe"], "jadx": ["jadx-cli.bat", "jadx.bat"],
-        "apktool": ["apktool.bat"], "zsteg": ["zsteg.bat"],
-        "steghide": ["steghide.exe"], "bulk_extractor": ["bulk_extractor64.exe"],
-        "fls": ["fls.exe"], "icat": ["icat.exe"], "mysql": ["mysql.exe"],
-        "ileapp": ["ileapp.exe"], "aleapp": ["aleapp.exe"], "dcode": ["DCode.exe"],
-    }
-    for key, val in current.items():
-        if os.path.exists(str(val)) or shutil.which(str(val)):
-            found[key] = str(val)
-            continue
-        names = {n.lower() for n in search_names.get(key, [])}
-        hit = shutil.which(key) or (shutil.which(next(iter(names), "")) if names else "")
+    if os.name == "nt":
+        search_names = {
+            "binwalk": ["binwalk.exe"], "foremost": ["foremost.exe"],
+            "hashcat": ["hashcat.exe"], "john": ["john.exe"],
+            "vol": ["vol.exe"], "tshark": ["tshark.exe"],
+            "exiftool": ["exiftool.exe", "ExifTool.exe"],
+            "regipy": ["regipy.bat", "regipy.exe"], "hayabusa": ["hayabusa.exe"],
+            "chainsaw": ["chainsaw.exe"], "jadx": ["jadx-cli.bat", "jadx.bat", "jadx.exe"],
+            "apktool": ["apktool.bat"], "zsteg": ["zsteg.bat"],
+            "steghide": ["steghide.exe"], "bulk_extractor": ["bulk_extractor64.exe", "bulk_extractor.exe"],
+            "fls": ["fls.exe"], "icat": ["icat.exe"], "mysql": ["mysql.exe"],
+            "sqlite3": ["sqlite3.exe"], "sevenzip": ["7z.exe"],
+            "ileapp": ["ileapp.exe"], "aleapp": ["aleapp.exe"], "dcode": ["DCode.exe"],
+            "veracrypt": ["VeraCrypt.exe"], "lovelycarve_cli": ["lovelycarve-cli.exe"],
+            "ffprobe": ["ffprobe.exe"], "ffmpeg": ["ffmpeg.exe"],
+        }
+        default_roots = [ROOT / "tools", Path(os.environ.get("ProgramFiles", r"C:\Program Files"))]
+    else:
+        search_names = {
+            "binwalk": ["binwalk"], "foremost": ["foremost"],
+            "hashcat": ["hashcat"], "john": ["john"],
+            "vol": ["vol", "vol3", "volatility3"], "tshark": ["tshark"],
+            "exiftool": ["exiftool"],
+            "regipy": ["regipy", "regipy-dump"], "hayabusa": ["hayabusa"],
+            "chainsaw": ["chainsaw"], "jadx": ["jadx", "jadx-cli"],
+            "apktool": ["apktool"], "zsteg": ["zsteg"],
+            "steghide": ["steghide"], "bulk_extractor": ["bulk_extractor"],
+            "fls": ["fls"], "icat": ["icat"], "mysql": ["mysql"],
+            "mysqld": ["mysqld"], "mysqlbinlog": ["mysqlbinlog"],
+            "sqlite3": ["sqlite3"], "sevenzip": ["7z", "7zz", "7za"],
+            "ileapp": ["ileapp"], "aleapp": ["aleapp"],
+            "veracrypt": ["veracrypt", "VeraCrypt"],
+            "lovelycarve_cli": ["lovelycarve-cli"],
+            "readpst": ["readpst"], "ffprobe": ["ffprobe"], "ffmpeg": ["ffmpeg"],
+            "strings": ["strings"], "olevba": ["olevba"], "tesseract": ["tesseract"],
+            "memprocfs": ["memprocfs"],
+        }
+        default_roots = [
+            Path("/usr/bin"), Path("/usr/local/bin"), Path("/usr/sbin"),
+            Path("/opt/homebrew/bin"), Path.home() / ".local" / "bin",
+            ROOT / "tools", Path("/opt"),
+        ]
+        if sys.platform == "darwin":
+            default_roots.extend([
+                Path("/Applications/LovelyCarve.app/Contents/MacOS"),
+                Path.home() / "Applications" / "LovelyCarve.app" / "Contents" / "MacOS",
+                Path("/Applications/Wireshark.app/Contents/MacOS"),
+                Path("/Applications/VeraCrypt.app/Contents/MacOS"),
+            ])
+    keys = list(current.keys()) or list(search_names.keys())
+    for key in keys:
+        val = str(current.get(key) or "").strip()
+        if val:
+            if Path(val).is_absolute() and os.path.exists(val):
+                found[key] = val
+                continue
+            hit = _which_prefer_native(val)
+            if hit:
+                found[key] = hit
+                continue
+        cands = list(search_names.get(key, []))
+        if key not in cands:
+            cands.append(key)
+        hit = ""
+        for cand in cands:
+            hit = _which_prefer_native(cand)
+            if hit:
+                break
         if hit:
-            found[key] = str(hit)
+            found[key] = hit
         else:
             missing.append(key)
-    roots = [Path(p) for p in os.environ.get("PF_TOOL_SEARCH_ROOTS", "").split(os.pathsep) if p] + [Path(r"C:\Program Files")]
+    raw_roots = os.environ.get("PF_TOOL_ROOTS") or os.environ.get("PF_TOOL_SEARCH_ROOTS") or ""
+    env_roots = [Path(r) for r in raw_roots.split(os.pathsep) if r.strip()]
+    roots = env_roots + [r for r in default_roots if r not in env_roots]
     for key in list(missing):
         names = {n.lower() for n in search_names.get(key, [])}
         if not names:
@@ -1157,8 +1262,8 @@ def tool_settings_payload() -> dict:
     paths = dict(registry.get("defaults") or {})
     paths.update(path_data.get("paths") or {})
     node1 = ((machines.get("machines") or {}).get("node1") or {})
-    node1.setdefault("shared_host_path", r"/mnt/shared-dir")
-    node1.setdefault("shared_guest_path", r"\\vmware-host\Shared Folders\windows-shared-directory")
+    node1.setdefault("shared_host_path", "")
+    node1.setdefault("shared_guest_path", "")
     node1.setdefault("tasks_subdir", r"pf-forensics\tasks")
     tools = []
     for tid, t in (registry.get("tools") or {}).items():
@@ -1332,7 +1437,7 @@ def governance_payload(task: Path) -> dict:
 
 
 def trace_payload(task: Path, qid: str) -> dict:
-    qid = str(qid or "Q1").upper()
+    qid = safe_qid(qid)
     case = task / "case"
     trace = _jsonl_rows(case / "trace" / f"{qid}.jsonl")
     evidence = [r for r in _jsonl_rows(case / "evidence.jsonl")
@@ -1478,14 +1583,25 @@ def session_payload(task: Path, rel: str) -> dict:
 
 def export_session_bytes(task: Path) -> bytes:
     buf = io.BytesIO()
-    stamp = time.strftime("%Y%m%d-%H%M%S")
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         patterns = [
             "logs/*.jsonl", "case/trace/*.jsonl", "case/evidence.jsonl",
             "case/answers.jsonl", "case/reqs.jsonl", "case/state/*.json",
             "case/reports/*", "answers/*.md", "work/*/alt-*.json",
             "state.md", "next.md", "verification.md", "leader-log.md",
+            "runtime/status.json",
         ]
+        rt = runtime_status(task)
+        rid = str((rt or {}).get("run_id") or "")
+        if rid:
+            patterns.extend([
+                f"runtime/runs/{rid}/manifest.json",
+                f"runtime/runs/{rid}/frozen.json",
+                f"runtime/runs/{rid}/evidence-index.json",
+                f"runtime/runs/{rid}/session-routing.json",
+                f"runtime/runs/{rid}/expert-routing.json",
+                f"runtime/runs/{rid}/dynamic-splits.jsonl",
+            ])
         seen = set()
         for pat in patterns:
             for p in task.glob(pat):
@@ -1503,7 +1619,7 @@ def export_session_bytes(task: Path) -> bytes:
             pass
         z.writestr("EXPORT-INFO.txt",
                    f"task={task.name}\nexported_at={time.strftime('%Y-%m-%dT%H:%M:%S')}\n"
-                   f"note=logs + case trace/evidence/answers + alt candidates; no material binaries\n")
+                   f"note=logs + runtime snapshots + case trace/evidence/answers + alt candidates; no material binaries\n")
     return buf.getvalue()
 
 
@@ -1590,14 +1706,20 @@ def cases_payload(status: str = "all", tag: str = "", text: str = "") -> dict:
 def case_export_bytes(task: Path) -> bytes:
     names = ["case.json", "state.md", "next.md", "brief.md", "leader-log.md",
              "chat-log.md", "errors.md", "verification.md", "writeup.md",
-             "blocks.json", "important/INFO.md"]
-    files = [task / n for n in names if (task / n).exists()]
+             "blocks.json", "important/INFO.md", "runtime/status.json"]
+    rt = runtime_status(task)
+    rid = str((rt or {}).get("run_id") or "")
+    if rid:
+        for fn in ("manifest.json", "frozen.json", "evidence-index.json",
+                   "session-routing.json", "expert-routing.json", "dynamic-splits.jsonl"):
+            names.append(f"runtime/runs/{rid}/{fn}")
+    files = [task / n for n in names if (task / n).is_file()]
     for sub in ("questions", "answers", "commands", "findings", "final-answers"):
         files.extend(sorted((task / sub).glob("*.md")))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for p in files:
-            z.write(p, f"{task.name}/{p.relative_to(task)}")
+            z.write(p, f"{task.name}/{p.relative_to(task).as_posix()}")
     return buf.getvalue()
 
 
@@ -1605,6 +1727,8 @@ def safe_task_name(name: str) -> str:
     name = (name or "").strip()
     if not name:
         name = "case-" + time.strftime("%Y%m%d-%H%M%S")
+    if name in (".", "..") or ".." in name or name.startswith(".") or name.endswith("."):
+        raise ValueError("任务名不能包含路径穿越或以点开头/结尾")
     if not re.fullmatch(r"[\w\u4e00-\u9fff.-]{1,64}", name):
         raise ValueError("任务名只能包含中英文、数字、下划线、点和短横线")
     return name
@@ -1729,6 +1853,10 @@ def state_payload(task: Path) -> dict:
         "cache_hit_pct": hit_pct,
         "est_rmb": est_rmb,
         "compactions": int(m.get("session_compactions") or 0),
+        "context_rotations": int(m.get("context_rotations") or 0),
+        "dynamic_splits": int(m.get("dynamic_splits") or 0),
+        "work_steals": int(m.get("work_steals") or 0),
+        "straggler_detaches": int(m.get("straggler_detaches") or 0),
         "reopens": int(m.get("reopens") or 0),
         "handoffs": int(m.get("handoffs") or 0),
         "model_calls": int(m.get("model_calls") or 0),
@@ -1784,7 +1912,7 @@ def _read_sqlite_row(task: Path, qid: str) -> dict | None:
 
 
 def question_detail_payload(task: Path, qid: str) -> dict:
-    qid = str(qid or "Q1").strip().upper()
+    qid = safe_qid(qid)
     base = q_payload(task, qid)
     rt = runtime_status(task)
     row = _read_sqlite_row(task, qid) or {}
@@ -1866,6 +1994,7 @@ def question_detail_payload(task: Path, qid: str) -> dict:
 
 
 def q_payload(task: Path, qid: str) -> dict:
+    qid = safe_qid(qid)
     _, qbody = read_fm(task / "questions" / f"{qid}.md")
     qtext = qbody.replace("【原题】", "").strip()
     af, abody = answer_status(task, qid, runtime_status(task))
@@ -2111,7 +2240,25 @@ def _activity_events(p: Path, limit: int = 14) -> list[dict]:
 def activity_payload(task: Path) -> dict:
     rt = runtime_status(task)
     if rt:
-        return {"runtime": rt, "items": [], "count": len(rt["questions"])}
+        events = []
+        rid = str(rt.get("run_id") or "")
+        if rid:
+            sp = task / "runtime" / "runs" / rid / "dynamic-splits.jsonl"
+            for row in _jsonl_rows(sp, limit=30):
+                events.append({"kind": "dynamic_split", **row})
+        for s in sorted((rt.get("sessions") or []),
+                        key=lambda x: float((x or {}).get("last_active_at") or 0),
+                        reverse=True)[:20]:
+            if isinstance(s, dict):
+                events.append({
+                    "kind": "session",
+                    "qid": s.get("qid"), "role": s.get("role"),
+                    "expert": s.get("expert_id"), "block": s.get("block_id"),
+                    "state": "active" if s.get("active") else s.get("state"),
+                    "turns": s.get("model_turns"), "tools": s.get("tool_calls"),
+                    "tokens": s.get("total_tokens"),
+                })
+        return {"runtime": rt, "items": [], "events": events, "count": len(rt["questions"])}
     jobs = []
     jd = task / "jobs"
     files = sorted(jd.glob("*.json"), key=lambda x: x.stat().st_mtime) if jd.exists() else []
@@ -2166,14 +2313,18 @@ def activity_payload(task: Path) -> dict:
 
 
 def spawn(cmd: list[str], cwd: Path, log: Path) -> subprocess.Popen:
-    flags = 0
+    popen_kw: dict = {}
     if os.name == "nt":
-        flags = (getattr(subprocess, "DETACHED_PROCESS", 0) |
-                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | 0x08000000)
+        popen_kw["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0) |
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | 0x08000000
+        )
+    else:
+        popen_kw["start_new_session"] = True
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w", encoding="utf-8") as lf:
         proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=lf, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, creationflags=flags)
+                                stdin=subprocess.DEVNULL, **popen_kw)
     return proc
 
 
@@ -2235,12 +2386,12 @@ def start_runtime(task: Path, body: dict, previous: dict) -> dict:
         cmd.append("--reopen-l2" if bool(body["reopen_l2"]) else "--no-reopen-l2")
     int_flags = {
         "block_max_questions": ("--block-max-questions", 0, 32),
-        "reopen_limit": ("--reopen-limit", 0, 10),
+        "reopen_limit": ("--reopen-limit", 0, 5),
         "question_window": ("--question-window", 0, 64),
-        "model_slots": ("--model-slots", 0, 64),
+        "model_slots": ("--model-slots", 0, 32),
         "tool_slots": ("--tool-slots", 0, 64),
         "disk_slots": ("--disk-slots", 0, 32),
-        "session_slots": ("--session-slots", 0, 128),
+        "session_slots": ("--session-slots", 0, 64),
         "verify_slots": ("--verify-slots", 0, 64),
         "pi_max_live": ("--pi-max-live", 0, 128),
         "context_window": ("--context-window", 0, 10_000_000),
@@ -2248,7 +2399,7 @@ def start_runtime(task: Path, body: dict, previous: dict) -> dict:
         "compact_turns": ("--compact-turns", 0, 200),
         "budget_duration": ("--budget-duration", 0, 604800),
         "max_calls": ("--max-calls", 0, 100000),
-        "retries": ("--retries", 0, 10),
+        "retries": ("--retries", 0, 8),
         "reserve_mb": ("--reserve-mb", 0, 1048576),
         "max_question_tokens": ("--max-question-tokens", 0, 100_000_000),
     }
@@ -2486,11 +2637,15 @@ def task_action(task: Path, body: dict) -> dict:
         if kind == "verify-audit":
             cmd += ["verify-audit", "--task", str(task)]
         elif kind == "benchmark":
-            key = body.get("answer_key") or str(ROOT / "benchmarks" / "answer-key.md")
+            key = str(body.get("answer_key") or "").strip()
+            if not key:
+                raise ValueError("benchmark 诊断需要指定 answer_key 路径")
             cmd += ["benchmark", "--task", str(task), "--answer-key", key]
         elif kind == "stability":
-            tasks = body.get("tasks") or ["tasks/fulltest-20261126-1", "tasks/fulltest-20261125-5"]
-            key = body.get("answer_key") or str(ROOT / "benchmarks" / "answer-key.md")
+            tasks = body.get("tasks") or []
+            key = str(body.get("answer_key") or "").strip()
+            if not tasks or not key:
+                raise ValueError("stability 诊断需要指定 tasks 列表与 answer_key 路径")
             cmd += ["stability", "--tasks", *[str(t) for t in tasks], "--answer-key", key, "--verbose"]
         elif kind == "remote-check":
             machine = str(body.get("machine") or "node1")
@@ -2614,7 +2769,7 @@ class Handler(BaseHTTPRequestHandler):
                 safe_report = False
                 if rel.startswith("case/reports/") and rel.endswith(".md"):
                     p = (task / rel).resolve()
-                    safe_report = task.resolve() in p.parents
+                    safe_report = (task / "case" / "reports").resolve() in p.parents
                 if rel not in allowed and not safe_report:
                     self._json({"error": "不允许读取该文件"}, 400)
                     return
@@ -2778,8 +2933,24 @@ class Handler(BaseHTTPRequestHandler):
                           "/api/model_delete", "/api/model_discover"):
             self._json({"error": "not found"}, 404)
             return
+        # Reject cross-origin browser POST requests (CSRF protection on localhost)
+        origin = (self.headers.get("Origin") or "").strip()
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if origin:
+            op = urlparse(origin)
+            if op.netloc.lower() != host_hdr:
+                self._json({"ok": False, "error": "cross_origin_rejected"}, 403)
+                return
         try:
-            n = int(self.headers.get("Content-Length", "0"))
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                n = int(raw_len)
+            except ValueError:
+                self._json({"ok": False, "error": "invalid Content-Length"}, 400)
+                return
+            if n < 0 or n > 10 * 1024 * 1024:
+                self._json({"ok": False, "error": "request body too large"}, 413)
+                return
             body = json.loads(self.rfile.read(n) or b"{}")
             if u.path == "/api/login":
                 tok = str(body.get("token") or "")
@@ -2851,7 +3022,21 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _raise_nofile_limit(target: int = 4096) -> None:
+    if os.name == "nt":
+        return
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except Exception:
+        pass
+
+
 def main():
+    _raise_nofile_limit()
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default="sandbox")
     ap.add_argument("--port", type=int, default=8765)
@@ -2867,7 +3052,8 @@ def main():
     SERVER_BIND = host
     AUTH_TOKEN = ""
     if not args.no_auth:
-        AUTH_TOKEN = args.token or (secrets.token_urlsafe(12) if args.lan else "")
+        non_local = host not in ("127.0.0.1", "localhost", "::1")
+        AUTH_TOKEN = args.token or (secrets.token_urlsafe(12) if (args.lan or non_local) else "")
     srv = ThreadingHTTPServer((host, args.port), Handler)
     ips = []
     try:

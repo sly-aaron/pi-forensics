@@ -1,52 +1,51 @@
 ---
 name: chain-reverse
-description: 逆向与协议还原链。适用于 apk/jar/exe/dll/so/dex；从包结构、入口、常量、加密函数到协议复现。
+description: 应急响应与取证向逆向链（木马/RAT/勒索病毒/涉诈APK/脚本木马）。从静态分诊、壳/编译器识别、源码/字节码还原、C2与加密配置提取到证据复算。
 ---
 
 # 专家链：reverse
 
 ## 入口判断
 
-- `.apk/.jar/.exe/.dll/.so/.dex`；
-- 题面提“逆向/协议/加密/通信/脱壳”。
+- 样本为 `.exe/.dll/.elf/.so/.apk/.dex/.jar/.abc/.ps1/.vbs/.hta/.php` 等恶意木马、远控 RAT、勒索加密器、涉诈 APK 或加密脚本；
+- 题面问：C2 IP/端口/域名、传输协议、互斥体（Mutex）、User-Agent、勒索加密算法与密钥来源、涉诈 APK 包名/权限/签名/外联接口、脱壳与协议还原。
 
 ## 主路径
 
-0. **首轮静态 Fast-Path（必走）**：先查 `scratch/shared_facts.json` 与 `scratch/rev_*.json` 是否已有同样本静态分析缓存；若无，用一次 `run_python` 合并完成 PE/ELF/APK 结构识别（`pefile` 节区/熵值/导入导出/PDB + UTF-8/UTF-16LE 字符串正则提取 URL/IP/端口/互斥体/加解密常量 + UPX/PyInstaller/.NET 壳特征判定），全量摘要落盘 `scratch/rev_<样本名>.json` 并把关键路径/常量/脱壳目录写入 `scratch/shared_facts.json`，供同样本后续题直接复用。
-1. **包结构**：apk 用 `unzip` 看 `AndroidManifest.xml`、`classes.dex`、`lib/`；exe/dll 看导入表/节区。
-   → 产出：组件与 native 库清单。
-2. **入口定位**：MainActivity / Application / `main` / `DllMain`。
-   → 产出：入口类与初始化逻辑。
-3. **字符串与常量**：URL、AES key、固定 header、证书。
-   → 产出：可疑常量表。
-4. **加密函数定位**：从常量交叉引用反查调用链，确认算法与参数（AES/RSA/MD5/自定义）。
-   → 产出：算法 + key 来源。
-5. **协议还原**：字段顺序、编码、签名规则。
-   → 产出：请求模板。
-6. **复现**：用 curl/python 复现一次请求，比对题面期望格式。
-   → 产出：可复现请求 + 响应。
+0. **一键静态分诊（首轮必走，禁运行样本）**：先查 `scratch/shared_facts.json`；未缓存则调 `tools_index.json["local_tools"]["malware_triage"]` 跑 `python malware_triage.py --input <样本> --out-json scratch/triage.json`，一步出哈希/熵值、`diec` 壳/编译器、PE/ELF 节区与加密/网络 API、APK 清单/高危权限/证书/加固及 IOC。
+1. **按格式/壳分支还原（禁对压缩壳裸 `strings` 瞎猜）**：
+   - **PyInstaller**：`pyinstxtractor` 解包至 `scratch/pyi_out/`，用 `marshal.loads(data[16:])`（跨版本用 `xdis`）+ `dis.dis`/`co_consts`/`co_names` 还原入口脚本；
+   - **UPX**：拷到 `scratch/` 后 `upx -d` 脱壳再分析；
+   - **Android APK / 涉诈木马**：查包名/入口/高危权限（`READ_SMS`/`BIND_ACCESSIBILITY_SERVICE`/`BOOT_COMPLETED`）/证书与加固，再 `jadx -d scratch/jadx_out --deobf <apk>` 反编译，Python 批量扫 `assets/`、`res/raw/`、网络（`OkHttp`/`Retrofit`/`Socket`）与加密（`Cipher`/`SecretKeySpec`）；
+   - **原生 PE/ELF/SO（C/C++/Go/Rust/勒索）**：`pefile`/`pyelftools`+`capstone` 追加密/网络 API 交叉引用，复杂逻辑调无头 `idat.exe -A -S<script.py>`；
+   - **脚本木马（PS1/VBS/HTA/PHP）**：Python 静态解多层 Base64/XOR/Gzip。
+2. **C2 与协议**：提 IP:Port、域名、传输层（区分裸 TCP/UDP 与应用层 HTTP/DNS/ICMP）、UA、心跳包、Header/Token。
+3. **行为与加解密**：提 Mutex、持久化键/服务、勒索算法与密钥来源（硬编码/`CryptGenRandom`/内存残留），必要时联动解密。
+4. **沉淀出证**：源码摘要与 IOC 写 `scratch/shared_facts.json`，单次 `run_python` 写 `result.json`。
 
 ## 分支
 
-- 加固/壳（360/梆梆/腾讯）：先脱壳或用动态方式取内存 dex；
-- DEX 转 SO（关键逻辑下沉 native）：直接上 IDA/objdump 看 so；
-- .NET：ILSpy/dnSpy；Java：jadx；原生：IDA/x64dbg。
+- **APK 加固/跨平台框架**：识别出 360/梆梆/爱加密/乐固/娜迦壳时先确认 `assets/` 加密载荷与 `Application` 壳入口；Flutter 查 `libapp.so`/快照串，UniApp/ReactNative/小程序优先搜 `assets/apps/__UNI__` 或 `index.android.bundle` 明文 JS；关键逻辑下沉 `lib/<abi>/*.so` 时转 `idat.exe`/`capstone`；详细清单见 `.agents/skills/chains/reverse/references/apk-forensics.md`。
+- **Go / Rust / .NET / Nuitka / 鸿蒙 `.abc`**：Go 查 `Go buildinfo` 与 `.rodata`/`.gopclntab` 函数名；Rust 查 `aes-gcm`/`chacha20` 常量与去符号串；.NET 查 CIL 元数据/UserStrings 堆（`#US`）；鸿蒙 `.abc` 可用 `jadx_abc`（`app-reverse .abc`）；详细流程见 `.agents/skills/chains/reverse/references/malware-ir.md`。
+- **勒索样本 + 内存镜像联合解密**：样本定算法/密钥生成 API（如 `CryptGenRandom` + RC4/AES），内存镜像用 64MB 分块流式定位密钥结构并直接解密 `.enc` 校验魔数（`PK\x03\x04` 等）。
 
 ## 陷阱
 
-- 不要假设“看到加密函数就是答案”，要确认 key 的来源（硬编码/派生/服务端下发）；
-- 复现请求的 header/字段顺序错一个字符就会判错；
-- 加固程序可能有多层加载器，先确认真正执行的 dex/so。
+- **严禁直接执行未知恶意样本**（仅做只读静态解析、脱壳、字节码/反编译分析）；
+- **严禁混淆传输层与应用层协议**：题面问“传输层协议”时看底层 Socket/连接类型（`TCP`/`UDP`），不要把样例格式里的 `HTTP` 或无关 PCAP 当答案；
+- **严禁只靠裸 `strings` 猜 PyInstaller/UPX 样本**：压缩包内字面量不可见，必须先解包/脱壳；
+- **区分真密钥与诱饵/派生前材料**：确认加密函数调用链中实际传入的 key/IV 与模式（ECB/CBC/GCM/RC4）；
+- **涉诈 APK 勿被壳层类名误导**：`StubApp` 只是加固入口，需找 `AndroidManifest.xml` 中 `<meta-data>` 或真实业务包路径。
 
 ## 自检
 
-- 算法 + key + 可复现请求，三者是否齐备；
-- key 是否有交叉引用/运行时证据；
-- 复现结果是否与题面格式严格一致。
+- 结论是否直接来源于解包/反编译后的代码或常量（而非猜测）？
+- 协议、端口、互斥体、密钥、包名是否与题面【答案格式】逐字对齐？
+- 跨题共享的解包目录与关键 IOC 是否已写入 `scratch/shared_facts.json`？
 
 ## 退出条款（强制）
 
-若文件不是可执行/字节码、或加固无法在预算内脱壳，立即停止并输出：
+若样本不是可执行/字节码/脚本，或为强 VMP/商用加固在静态预算内无法还原真实逻辑，立即停止并输出：
 
 ```
 STATUS: EXIT

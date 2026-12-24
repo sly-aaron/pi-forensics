@@ -106,6 +106,8 @@ def _jpeg(data):
     parts = [data[:2]]
     for _ in range(_MAX_BLOCKS):
         _require(data[pos] == 255)
+        while pos + 1 < len(data) and data[pos + 1] == 255:
+            pos += 1
         marker = data[pos + 1]
         if marker == 0xd9:
             _require(scans and pos + 2 == len(data))
@@ -122,8 +124,9 @@ def _jpeg(data):
         elif marker == 0xda:
             scans += 1
             _require(size and scans <= 16 and length >= 8 and length == 6 + 2 * data[pos + 4])
-            # Exclude byte stuffing and restart markers from scan boundaries.
-            stop = re.compile(rb'\xff[^\x00\xd0-\xd7]').search(data, end)
+            # Exclude byte stuffing (0xFF 0x00), restart markers (0xFF 0xD0-0xD7),
+            # and consecutive 0xFF fill bytes before markers.
+            stop = re.compile(rb'\xff+[^\x00\xd0-\xd7\xff]').search(data, end)
             _require(stop and stop.start() > end)
             end = stop.start()
         elif 0xe0 <= marker <= 0xef or marker == 0xfe:
@@ -204,9 +207,21 @@ def _zip_extra(data, pos, length):
 
 def _zip(data):
     # Classic single-disk ZIP, in local-record order. Never open a member.
-    end = data.rfind(b'PK\x05\x06', max(0, len(data) - 65557))
+    floor = max(0, len(data) - 65557)
+    search_end = len(data)
+    end = -1
+    disk = start = entries = count = length = central = comment = 0
+    while search_end >= floor + 22:
+        cand = data.rfind(b'PK\x05\x06', floor, search_end)
+        if cand < 0:
+            break
+        if cand + 22 <= len(data):
+            d, s, e, c, ln, ctr, cm = struct.unpack_from('<4H2IH', data, cand + 4)
+            if cand + 22 + cm == len(data):
+                end, disk, start, entries, count, length, central, comment = cand, d, s, e, c, ln, ctr, cm
+                break
+        search_end = cand + 3
     _require(end >= 0)
-    disk, start, entries, count, length, central, comment = struct.unpack_from('<4H2IH', data, end + 4)
     _require(end + 22 + comment == len(data) and disk == start == 0)
     _require(entries == count <= MAX_MEMBERS and central + length == end)
     pos, local = central, 0

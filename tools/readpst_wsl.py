@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-readpst WSL 包装器。
-
-Windows 本机没有 readpst；WSL Kali 已内置 /usr/bin/readpst。
-本脚本把 Windows 路径转换为 /mnt/<drive>/...，在 WSL 内执行 readpst，
-输出仍写回 Windows 目录。
+readpst 跨平台包装器（Linux / macOS 原生直调；Windows 自动经 WSL 调用）。
 
 用法：
-  python -I tools/readpst_wsl.py --pst "E:\\case\\mail.pst" --out work/Q1/mail
-  python -I tools/readpst_wsl.py --version
+  python3 -I tools/readpst_wsl.py --pst "/path/to/mail.pst" --out work/Q1/mail
+  python3 -I tools/readpst_wsl.py --version
 """
 
 from __future__ import annotations
@@ -18,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,13 +31,20 @@ def to_wsl(path: str) -> str:
     return s
 
 
+def _readpst_cmd(args: list[str]) -> list[str]:
+    if os.name == "nt":
+        return ["wsl", "-e", "readpst"] + args
+    exe = shutil.which("readpst") or "readpst"
+    return [exe] + args
+
+
 def run(cmd: list[str], timeout: int = 3600) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="readpst WSL wrapper")
+    ap = argparse.ArgumentParser(description="readpst cross-platform wrapper")
     ap.add_argument("--pst", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--timeout", type=int, default=3600)
@@ -49,9 +53,13 @@ def main() -> None:
 
     if args.version:
         try:
-            r = run(["wsl", "-e", "readpst", "-V"], timeout=30)
+            r = run(_readpst_cmd(["-V"]), timeout=30)
             print((r.stdout or r.stderr).strip()[:500])
+            if r.returncode != 0:
+                raise SystemExit(r.returncode)
             return
+        except SystemExit:
+            raise
         except Exception as e:
             print(json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
             raise SystemExit(2)
@@ -65,9 +73,13 @@ def main() -> None:
         raise SystemExit(2)
     out.mkdir(parents=True, exist_ok=True)
     try:
-        wsl_pst = to_wsl(str(pst))
-        wsl_out = to_wsl(str(out))
-        r = run(["wsl", "-e", "readpst", "-o", wsl_out, "-r", wsl_pst],
+        if os.name == "nt":
+            target_pst = to_wsl(str(pst))
+            target_out = to_wsl(str(out))
+        else:
+            target_pst = str(pst)
+            target_out = str(out)
+        r = run(_readpst_cmd(["-o", target_out, "-r", target_pst]),
                 timeout=args.timeout)
         files = [str(p.relative_to(out)) for p in sorted(out.rglob("*")) if p.is_file()]
         result = {
@@ -82,6 +94,8 @@ def main() -> None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if r.returncode != 0:
             raise SystemExit(2)
+    except SystemExit:
+        raise
     except Exception as e:
         print(json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
         raise SystemExit(2)

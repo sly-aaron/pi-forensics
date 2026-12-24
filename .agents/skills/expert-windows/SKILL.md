@@ -16,12 +16,12 @@ description: Windows 磁盘取证。适用于 Windows 镜像（NTFS）：系统�
 - dissect.target Windows 插件（本机已装）：
   `users`、`registry`、`regf`、`evtx`、`prefetch`、`runkeys`、`services`、`tasks`、`usb`、`shellbags`、`userassist`、`recentdocs`、`powershell_history`、`network_history`、`cookies`、`winlogon`、`mplog`、`wflogs`
 - Python：`dissect.target`
-- **regipy 6.5.0**：`<FORENSIC_TOOL_PATH>`（hive 事务日志恢复/dump/find）
+- **regipy 6.5.0**：`<TOOLS_DIR>/digital-forensics\regipy\regipy.bat`（hive 事务日志恢复/dump/find）
 
 ## 常用操作
 
 ```bash
-PY="python"
+PY="D:\Programs\Python\Python313\python.exe"
 DISK="<PROJECT_ROOT>\tools\disk.py"
 IMG=<image>
 
@@ -52,11 +52,11 @@ MCP 等价：`mcp__pf-tools__disk_plugin`。
 
 ```bat
 rem 用 .LOG1/.LOG2 恢复脏 hive，输出到新文件（不改原 hive）
-<FORENSIC_TOOL_PATH> recover <hive> <hive.LOG1> <hive.LOG2> --out <hive.restored>
+<TOOLS_DIR>/digital-forensics\regipy\regipy.bat recover <hive> <hive.LOG1> <hive.LOG2> --out <hive.restored>
 rem 查看键值/子键
-<FORENSIC_TOOL_PATH> dump <hive> "\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
+<TOOLS_DIR>/digital-forensics\regipy\regipy.bat dump <hive> "\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
 rem 全 hive 搜索关键字
-<FORENSIC_TOOL_PATH> find <hive> "regedit"
+<TOOLS_DIR>/digital-forensics\regipy\regipy.bat find <hive> "regedit"
 ```
 
 适用：`RunMRU`、`UserAssist`、`RecentDocs` 等被清空/脏 hive；先恢复再解析。
@@ -64,13 +64,13 @@ rem 全 hive 搜索关键字
 ## 其他路径（按需）
 
 - **快速读文件**：`disk.py` 默认自动后端（E01→LovelyCarve ~0.3s；raw→pytsk3 ~0.13s）；`plugin` 仍走 dissect。
-- **FullEventLogView 1.81**：`<TOOLS_DIR>`（EVTX GUI）
-- **WRR 3.1.3**：`<FORENSIC_TOOL_PATH>`（注册表恢复）
-- **MFTBrowser 1.0.80**：`<FORENSIC_TOOL_PATH>`
-- **Autopsy**：`<FORENSIC_TOOL_PATH>`（GUI 深挖）
-- **HRSword 6**：`<TOOLS_DIR>`（IR）
-- **Chainsaw 2.18**：`<FORENSIC_TOOL_PATH>`（EVTX 规则扫描；`rules/` 已解压）
-- **Hayabusa 4.4**：`<FORENSIC_TOOL_PATH>`（EVTX 检测/时间线）
+- **FullEventLogView 1.81**：`<TOOLS_DIR>\incident-response\fulleventlogview-x64\FullEventLogView.exe`（EVTX GUI）
+- **WRR 3.1.3**：`<TOOLS_DIR>/digital-forensics\WRR\WRR.exe`（注册表恢复）
+- **MFTBrowser 1.0.80**：`<TOOLS_DIR>/digital-forensics\MFTBrowser\MFTBrowser.exe`
+- **Autopsy**：`<TOOLS_DIR>/digital-forensics\autopsy\bin\autopsy64.exe`（GUI 深挖）
+- **HRSword 6**：`<TOOLS_DIR>\incident-response\HRSword\HRSword.exe`（IR）
+- **Chainsaw 2.18**：`<TOOLS_DIR>/digital-forensics\chainsaw\chainsaw\chainsaw.exe`（EVTX 规则扫描；`rules/` 已解压）
+- **Hayabusa 4.4**：`<TOOLS_DIR>/digital-forensics\hayabusa\hayabusa-4.4.0-win-x64.exe`（EVTX 检测/时间线）
 - **火眼 GES（服务可达）**：`ges.exe case ls` → `ges.exe ls /case/` → `ges.exe read`；2026-11-23 实测有 1 个案件，未导入的检材仍需先建案/解析。
 - **X-Ways / WinHex**：GUI/挂载，人工使用。
 

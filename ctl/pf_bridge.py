@@ -3,6 +3,8 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -48,12 +50,30 @@ def _format_feedback(derivation):
     return text
 
 
+def _clean_lc_path(path) -> str:
+    """Validate and normalize an image-internal path, rejecting traversal/host escapes."""
+    if not isinstance(path, str) or not path:
+        raise ValueError('invalid image path')
+    if '\\' in path or '\x00' in path or any(ord(c) < 32 for c in path):
+        raise ValueError('invalid characters in image path')
+    p = path if path.startswith('/') else '/' + path
+    segs = [s for s in p.split('/') if s]
+    for idx, seg in enumerate(segs):
+        if seg in ('.', '..'):
+            raise ValueError('path traversal not allowed in image path')
+        # Allow ':' ONLY in the first volume-root segment (e.g. part:0, tar:foo)
+        if ':' in seg and idx > 0:
+            raise ValueError('invalid drive/colon segment in image path')
+    return p
+
+
 class ContentBridge:
     def __init__(self, runtime):
         self.runtime=runtime;self.root=runtime.root/'content-study';self.work=self.root/'queries'
         self.work.mkdir(parents=True,exist_ok=True)
         self.studies=ContentStudies({},self.work/'paged',check=runtime.cancelled,max_file=64*1024**2)
         self._sources={};self._items={};self._lc_sources={};self._labels={};self._source_probes={};self._probe_cache={}
+        self._lc_extract_locks={};self._lc_extract_guard=threading.Lock()
         self.adapters=getattr(runtime,'adapters',None)
         p=runtime.task/'content-sources.json'
         config=json.loads(p.read_text(encoding='utf8')) if p.is_file() else {}
@@ -64,7 +84,7 @@ class ContentBridge:
             if not isinstance(raw,str) or not raw.strip():raise ValueError('content source path required: '+str(name))
             try:path=Path(raw).resolve(strict=True)
             except OSError as exc:raise ValueError('content source missing: '+str(name)) from exc
-            if not path.is_relative_to(runtime.media_root):
+            if not path.is_relative_to(Path(runtime.media_root).resolve()):
                 raise ValueError('content source outside material_root: '+str(name))
             typ=spec.get('kind')
             label=str(spec.get('label') or name)
@@ -94,9 +114,15 @@ class ContentBridge:
                 entries=self.studies.list_files(name)
             except Exception:
                 # pf_content listing failed (e.g. source_changed on large
-                # image); use LovelyCarve as the authoritative read path.
-                self._lc_sources[name]=LCBackend(self.studies.sources[name]['path'],check=self.runtime.cancelled,
-                                                 mount_root=runtime.root/'lc-mount'/_safe_mount_name(name))
+                # image); fall back to LovelyCarve ONLY for image sources.
+                sinfo = self.studies.sources[name]
+                if sinfo.get('kind') == 'image':
+                    try:
+                        self._lc_sources[name]=LCBackend(sinfo.get('source_path') or sinfo['path'],
+                                                         check=self.runtime.cancelled,
+                                                         mount_root=runtime.root/'lc-mount'/_safe_mount_name(name))
+                    except Exception:
+                        self._lc_sources[name]=None
                 entries=[]
             for entry in entries:
                 if entry.get('selectable'):
@@ -160,7 +186,7 @@ class ContentBridge:
         return dict(self._labels)
 
     def bind_media(self,text):
-        """Auto-bind a question to authorized sources by label/name token."""
+        """Auto-bind a question to authorized sources by label/name, file stem, or carrier kind."""
         if not isinstance(text,str) or not text:return []
         low=text.casefold()
         hits=[]
@@ -168,7 +194,45 @@ class ContentBridge:
             for token in {name,label}:
                 if token and token.casefold() in low and name not in hits:
                     hits.append(name)
-        return hits
+        if hits:
+            return hits
+        # Tier 2: match distinctive file stems / basenames belonging to a source
+        # (e.g. 'EduRATSample' -> jiancai4, 'traffic_lab' -> jiancai5).
+        stem_hits=[]
+        for row in self._sources.values():
+            src=row.get('source')
+            p=str(row.get('path') or '')
+            if not src or not p or src in stem_hits:
+                continue
+            bn=Path(p).name.casefold()
+            stem=Path(p).stem.casefold()
+            for tok in (bn, stem):
+                if len(tok)>=5 and tok in low and src not in stem_hits:
+                    stem_hits.append(src)
+                    break
+        if stem_hits:
+            return sorted(stem_hits)
+        # Tier 3: match unambiguous forensic carrier kinds (memory dump / pcap / standalone exe)
+        # against non-image sources when neither source name nor file stem appears in text.
+        src_exts={}
+        src_lc={}
+        for row in self._sources.values():
+            src=row.get('source')
+            if not src: continue
+            if row.get('lc'): src_lc[src]=True
+            ext=Path(str(row.get('path') or '')).suffix.casefold()
+            if ext: src_exts.setdefault(src,set()).add(ext)
+        mem_kw=bool(re.search(r'内存|勒索|volatility|memdump|\.dmp\b|\.vmem\b|ransom', low))
+        pcap_kw=bool(re.search(r'流量|抓包|\.pcap|pcapng|wireshark|tshark|dns\s*查询|icmp|telnet|ftp', low))
+        rev_kw=bool(re.search(r'逆向|恶意样本|木马样本|pyinstaller|反编译|c2\s*地址', low))
+        kind_hits=[]
+        if mem_kw:
+            kind_hits=[s for s,exts in sorted(src_exts.items()) if not src_lc.get(s) and (exts & {'.dmp','.vmem','.mem','.raw'})]
+        if not kind_hits and pcap_kw:
+            kind_hits=[s for s,exts in sorted(src_exts.items()) if not src_lc.get(s) and (exts & {'.pcap','.pcapng','.cap'})]
+        if not kind_hits and rev_kw:
+            kind_hits=[s for s,exts in sorted(src_exts.items()) if not src_lc.get(s) and (exts & {'.exe','.elf','.dll'}) and not (exts & {'.dmp','.vmem','.mem','.pcap','.pcapng'})]
+        return kind_hits
 
     def is_image(self,mid):
         row=self._sources.get(mid)
@@ -590,33 +654,24 @@ class ContentBridge:
         if not row.get('lc'):raise ValueError('not an image source')
         lc=self._lc_sources.get(row['source'])
         if lc is None:raise ValueError('lovelycarve unavailable')
-        # LCBackend.read tries every root partition for relative paths, so a
-        # caller can use either /part:N/... or the path inside the volume.
-        p=str(path).replace(chr(92),'/')
-        if not p.startswith('/'): p='/'+p
+        p=_clean_lc_path(str(path))
         return lc.read(p,max_bytes=max_bytes)
 
     def lc_extract_cached(self,file,path,max_bytes=512*1024*1024):
         """Extract an image file once into a shared read-only cache on disk.
 
         Returns (cache_path, size, sha256). Subsequent calls across solve,
-        verify, and replay hit disk cache in <1ms and can hardlink into work/.
+        verify, and replay hit disk cache in <1ms and copy into work/.
         """
         row=self.raw_item(file)
         if not row.get('lc'):raise ValueError('not an image source')
         lc=self._lc_sources.get(row['source'])
         if lc is None:raise ValueError('lovelycarve unavailable')
-        p=str(path).replace(chr(92),'/')
-        if not p.startswith('/'): p='/'+p
+        p=_clean_lc_path(str(path))
         src_hash=row.get('source_hash') or self.fingerprint(file)
         key=hashlib.sha256(f'{file}|{src_hash}|{p}'.encode('utf-8')).hexdigest()[:24]
-        locks=getattr(self,'_lc_extract_locks',None)
-        if locks is None:
-            locks={}
-            self._lc_extract_locks=locks
-            self._lc_extract_guard=threading.Lock()
         with self._lc_extract_guard:
-            lock=locks.setdefault(key,threading.Lock())
+            lock=self._lc_extract_locks.setdefault(key,threading.Lock())
         cdir=self.root/'lc-cache'/key
         blob=cdir/'blob.bin'
         meta_path=cdir/'meta.json'
@@ -632,13 +687,24 @@ class ContentBridge:
                 except (OSError,ValueError,TypeError):
                     pass
             cdir.mkdir(parents=True,exist_ok=True)
+            if blob.exists():
+                try:
+                    os.chmod(blob, 0o666)
+                except OSError:
+                    pass
             if hasattr(lc,'extract_to'):
                 sz,sha=lc.extract_to(p,blob,max_bytes=max_bytes)
             else:
                 data=lc.read(p,max_bytes=max_bytes)
                 if len(data)>max_bytes:raise ValueError('lc_read_too_large')
-                blob.write_bytes(data)
+                tmp_blob = cdir / f'.blob.{os.getpid()}.{threading.get_ident()}.tmp'
+                tmp_blob.write_bytes(data)
+                os.replace(tmp_blob, blob)
                 sz,sha=len(data),hashlib.sha256(data).hexdigest()
+            try:
+                os.chmod(blob, 0o444)
+            except OSError:
+                pass
             atomic(meta_path,{'file':file,'path':p,'source_hash':src_hash,'size':sz,'sha256':sha})
             return blob, sz, sha
 
@@ -652,9 +718,8 @@ class ContentBridge:
         if not row.get('lc'):return None
         lc=self._lc_sources.get(row['source'])
         if lc is None or not hasattr(lc,'mounted_path'):return None
-        p=str(path).replace(chr(92),'/')
-        if not p.startswith('/'): p='/'+p
         try:
+            p=_clean_lc_path(str(path))
             return lc.mounted_path(p)
         except Exception:
             return None
@@ -704,19 +769,34 @@ class ContentBridge:
         if kind=='sqlite':raise ValueError('SQLite: choose a table')
         probe=entry.get('format_probe') or {}
         akind=probe.get('artifact_kind') or entry.get('artifact_kind')
+        if path.stat().st_size > 8 * 1024**2:
+            raise ValueError('content exceeds 8 MiB')
         raw=path.read_bytes()
-        if len(raw)>8*1024**2:raise ValueError('content exceeds 8 MiB')
         text_kinds={'text','json_data','csv_table','xml_document','html_document'}
         if akind in ('unknown_binary','empty') or (akind and akind not in text_kinds and akind!='sqlite_db'):
             detail=_format_feedback(entry.get('derivation') or {'format_probe':probe,'artifact_kind':akind})
             raise ValueError('该格式未适配为文本/记录，不能按行读取；'+(detail or '请使用 describe_content/run_python 或申请能力'))
         if akind=='json_data' or (not akind and entry['path'].lower().endswith(('.json','.jsonl','.ndjson'))):
-            lines=[l for l in raw.decode('utf-8-sig').splitlines() if l.strip()]
-            if len(lines)==1:
-                data=json.loads(lines[0]);lines=([json.dumps(v,ensure_ascii=False) for v in data] if isinstance(data,list) else [json.dumps(v,ensure_ascii=False) for v in ([data] if isinstance(data,dict) else [{'value':data}])])
+            decoded = raw.decode('utf-8-sig')
+            try:
+                data = json.loads(decoded)
+                if isinstance(data, list):
+                    rows = [x if isinstance(x, dict) else {'value': x} for x in data[:limit]]
+                    return rows
+                if isinstance(data, dict):
+                    return [data]
+                return [{'value': data}]
+            except ValueError:
+                pass
+            lines=[l for l in decoded.splitlines() if l.strip()]
             if len(lines)>100000:raise ValueError('records too many')
-            return [x for l in lines for x in [json.loads(l)] if isinstance(x,dict)]
+            return [x for l in lines[:limit] for x in [json.loads(l)] if isinstance(x,dict)]
         if akind=='csv_table' or (not akind and entry['path'].lower().endswith('.csv')):
             reader=csv.DictReader(raw.decode('utf-8-sig').splitlines())
-            return list(reader)
-        return [{'line':i,'value':line} for i,line in enumerate(raw.decode('utf-8-sig').splitlines(),1)]
+            out_rows = []
+            for row in reader:
+                out_rows.append(row)
+                if len(out_rows) >= limit:
+                    break
+            return out_rows
+        return [{'line':i,'value':line} for i,line in enumerate(raw.decode('utf-8-sig').splitlines()[:limit],1)]

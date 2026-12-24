@@ -91,8 +91,9 @@ class ContentIO:
         if tool not in TOOLS or type(args) is not dict:raise ValueError('unknown content operation')
         if tool=='read_ref':
             opts={'call_id','offset','limit','query'}
-            if set(args)-opts or not isinstance(args.get('call_id'),str) or not args['call_id'].strip():
-                raise ValueError('read_ref 需要 call_id 及可选 offset/limit/query')
+            if (set(args)-opts or not isinstance(args.get('call_id'),str)
+                    or not re.fullmatch(r'[0-9a-f]{32}', args['call_id'].strip())):
+                raise ValueError('read_ref 需要 32 位十六进制 call_id 及可选 offset/limit/query')
             off=args.get('offset',0)
             lim=args.get('limit',2400)
             if type(off) is not int or off<0:
@@ -125,6 +126,8 @@ class ContentIO:
             if args['file'] not in allowed or args['file'] not in self.bridge._sources:raise ValueError('file not in authorized read scope')
             if 'path' in args:
                 if not isinstance(args['path'],str) or not args['path'].startswith('/'):raise ValueError('path must start with /')
+                if '\\' in args['path'] or '\x00' in args['path'] or any(s in ('.','..') for s in args['path'].split('/') if s):
+                    raise ValueError('path traversal not allowed')
                 if not self.bridge.is_image(args['file']):raise ValueError('path is only valid for image content')
             elif self.bridge.is_image(args['file']):
                 raise ValueError('image probe_format requires an inner path')
@@ -243,6 +246,13 @@ class ContentIO:
                 raise ValueError('files 必须为内容 ID 列表')
             if any(x not in allowed or x not in self.bridge._sources for x in files):
                 raise ValueError('files 超出本题授权内容范围')
+            lc_files=args.get('lc_files',[])
+            if lc_files is None:lc_files=[]
+            # Models sometimes copy the auto-filled image id into files even
+            # though lc_files already names the intended image path.  When
+            # lc_files is provided, drop image ids from files BEFORE checking bad.
+            if lc_files:
+                files=[x for x in files if not self.bridge.is_image(x)]
             bad=[x for x in files if self.bridge.is_image(x)]
             if bad:
                 raise ValueError('E01/RAW 镜像必须用 lc_list/lc_path 读取，或用 lc_files 指定镜像内路径；不能直接打开镜像原始文件')
@@ -250,13 +260,7 @@ class ContentIO:
             if huge:
                 rows=[self.bridge.raw_item(x) for x in huge]
                 desc='; '.join(f"{r.get('source')}:{r.get('path')}({r.get('size')}B)" for r in rows)
-                raise ValueError('文件过大不能整体暂存到 inputs/，请用 read_content/lc_list 分段读取或筛选需要的小文件: '+desc)
-            lc_files=args.get('lc_files',[])
-            if lc_files is None:lc_files=[]
-            # Models sometimes copy the auto-filled image id into files even
-            # though lc_files already names the intended image path.  Keep the
-            # explicit lc_files request and drop image ids from code staging.
-            files=[x for x in files if not self.bridge.is_image(x)]
+                raise ValueError('文件过大不能整体暂存到 inputs/（超大文件的只读原始路径已自动写入 inputs/manifest.json["readonly_files"]，请传 files=[] 后在 Python 脚本里用 original_path 流式只读打开，严禁修改原件）: '+desc)
             if not isinstance(lc_files,list) or len(lc_files)>8:raise ValueError('lc_files 必须为至多 8 项的列表')
             for item in lc_files:
                 if not isinstance(item,dict) or set(item)-{'file','path','max_bytes'}:
@@ -265,6 +269,8 @@ class ContentIO:
                 if mid not in allowed or mid not in self.bridge._sources:raise ValueError('lc_files 超出本题授权内容范围')
                 if not self.bridge.is_image(mid):raise ValueError('lc_files 只能引用镜像内容源')
                 if not isinstance(ip,str) or not ip.startswith('/'):raise ValueError('lc_files 需要 /image-path')
+                if '\\' in ip or '\x00' in ip or any(s in ('.','..') for s in ip.split('/') if s):
+                    raise ValueError('lc_files 路径含非法片段')
                 if type(mb) is not int or not 1<=mb<=pf_exec.MAX_INPUT_BYTES:raise ValueError('lc_files max_bytes 无效')
             t=args.get('timeout',pf_exec.DEFAULT_TIMEOUT)
             if type(t) is not int or not 1<=t<=pf_exec.MAX_TIMEOUT:raise ValueError('timeout 必须为 1..240 秒')
@@ -867,10 +873,23 @@ class ContentIO:
                     if c.get('call_id')==target_cid:
                         target_card=c
                         break
+                if target_card is None and hasattr(self.runtime, '_callback_contexts'):
+                    with self.runtime._callback_lock:
+                        ctxs = list(self.runtime._callback_contexts.values())
+                    for ctx in ctxs:
+                        crow = ctx.get('row') or {}
+                        if crow.get('qid') == qid and crow.get('role') == self.role:
+                            with ctx['lock']:
+                                for c in ctx.get('receipts') or []:
+                                    if c.get('call_id') == target_cid:
+                                        target_card = c
+                                        break
+                        if target_card is not None:
+                            break
             elif not qid:
                 # Standalone test fallback without qid: role-scoped folder lookup under self.base
-                cand=self.base/target_cid/'raw.json'
-                if cand.is_file():
+                cand=(self.base/target_cid/'raw.json').resolve()
+                if cand.is_relative_to(self.base.resolve()) and cand.is_file():
                     target_card={'call_id':target_cid,'raw_ref':str(cand),'source_sha256':'','media_id':'ref:'+target_cid[:16]}
             if target_card is None or not target_card.get('raw_ref'):
                 raise ValueError('未找到本角色对应的历史回执 call_id')
@@ -879,7 +898,8 @@ class ContentIO:
                 raw_path=raw_path.with_name('raw.json')
             if not raw_path.is_file():
                 raise ValueError('回执原始文件不存在')
-            raw_bytes=raw_path.read_bytes()[:8*1024*1024]
+            with raw_path.open('rb') as _rfh:
+                raw_bytes=_rfh.read(8*1024*1024)
             text=raw_bytes.decode('utf-8','replace')
             # Unpack compact single-line JSON receipts so stdout/stderr/text keep real lines
             # for both pagination and keyword filtering.
@@ -947,12 +967,31 @@ class ContentIO:
             scratch_dir=self.runtime.session_scratch_dir(qid,self.role) if (qid and hasattr(self.runtime,'session_scratch_dir')) else None
             allowed_srcs={self.bridge.raw_item(x).get('source') for x in allowed if x in self.bridge._sources}
             mounted_roots=self.bridge.mounted_roots_view(allowed_srcs) if hasattr(self.bridge,'mounted_roots_view') else {}
+            readonly_files=[]
+            for x in sorted(allowed):
+                if x not in self.bridge._sources or self.bridge.is_image(x) or self.bridge.stageable(x):
+                    continue
+                try:
+                    row_x=self.bridge.raw_item(x)
+                    orig_p=self.bridge.original_path(x)
+                    if orig_p and Path(orig_p).is_file():
+                        readonly_files.append({
+                            'id': x,
+                            'source': row_x.get('source'),
+                            'path': row_x.get('path'),
+                            'original_path': str(Path(orig_p).resolve()),
+                            'size': row_x.get('size'),
+                            'source_hash': row_x.get('source_hash') or self.bridge.fingerprint(x),
+                        })
+                except Exception:
+                    continue
             meta_dir=getattr(self.runtime,'meta_dir',None)
             result=pf_exec.execute(self.bridge,files,work,kind='python' if tool=='run_python' else 'command',
                                    code=source,timeout=args.get('timeout',pf_exec.DEFAULT_TIMEOUT),
                                    check=self.runtime.cancelled,lc_inputs=args.get('lc_files') or [],
                                    alias_flat=True,scratch_dir=scratch_dir,
-                                   mounted_roots=mounted_roots,meta_dir=meta_dir)
+                                   mounted_roots=mounted_roots,meta_dir=meta_dir,
+                                   readonly_files=readonly_files)
             if scratch_dir:
                 self._ensure_scratch_writable(scratch_dir)
             doc=dict(stdout=result['stdout'],stderr=result['stderr'],exit_code=result['exit_code'],
@@ -966,6 +1005,8 @@ class ContentIO:
                 doc['scratch_after']=result.get('scratch_after') or []
             if mounted_roots:
                 doc['mounted_roots']=mounted_roots
+            if readonly_files:
+                doc['readonly_files']=readonly_files
             if meta_dir is not None:
                 doc['meta_dir']=str(Path(meta_dir).resolve())
             lc_inputs=[{'id':x['id'],'source':x.get('source'),'lc_path':x.get('lc_path'),'sha256':x.get('sha256'),'size':x.get('size')}
@@ -975,8 +1016,9 @@ class ContentIO:
             atomic(folder/('source.json' if tool=='run_python' else 'command.json'),
                    {'code':source} if tool=='run_python' else {'command':source})
             inputs=result['inputs']
-            digest=__import__('pf_store').digest(sorted((x['id'],x['source_hash']) for x in inputs))
-            snapshot=__import__('pf_store').digest(sorted((x['id'],x['sha256']) for x in inputs))
+            prov_items=inputs if inputs else readonly_files
+            digest=__import__('pf_store').digest(sorted((x['id'],x.get('source_hash') or '') for x in prov_items))
+            snapshot=__import__('pf_store').digest(sorted((x['id'],x.get('sha256') or x.get('source_hash') or '') for x in prov_items))
             code_sha=hashlib.sha256(source.encode('utf-8')).hexdigest()
             status='ok' if result['exit_code']==0 and not result['timed_out'] and result['result'] is not None else 'error'
             # Preserve result/stdout/stderr first in summary order (never use
@@ -1003,8 +1045,8 @@ class ContentIO:
                          'inputs':[x['staged'] for x in inputs[:10]]}
             summary_str=json.dumps(summary_obj,ensure_ascii=False,separators=(',',':'),allow_nan=False)[:2400]
             receipt.update(status=status,media_id='exec:'+digest[:20],
-                           content_source=','.join(sorted({str(x.get('source')) for x in inputs})),
-                           source_sha256=digest,locator='exec',source_version=[x.get('id') for x in inputs],
+                           content_source=','.join(sorted({str(x.get('source')) for x in prov_items if x.get('source')})),
+                           source_sha256=digest,locator='exec',source_version=[x.get('id') for x in prov_items if x.get('id')],
                            source_snapshot_sha256=snapshot,snapshot_hash=snapshot,code_sha256=code_sha,
                            result_sha256=result['result_sha256'],output_ref=str(folder/'raw.json'),complete=True,
                            lc_inputs=lc_inputs,
@@ -1093,12 +1135,36 @@ class ContentIO:
             if scratch_dir:
                 self._ensure_scratch_writable(scratch_dir)
             mounted_roots=None
-            if hasattr(self.bridge,'mounted_roots_view'):
-                saved_mr=saved.get('mounted_roots') if isinstance(saved.get('mounted_roots'),dict) else None
-                allowed_srcs=set(saved_mr.keys()) if saved_mr else None
-                mounted_roots=self.bridge.mounted_roots_view(allowed_srcs)
-            if not mounted_roots and isinstance(saved.get('mounted_roots'),dict):
-                mounted_roots={k:v for k,v in saved['mounted_roots'].items() if isinstance(v,dict)}
+            saved_mr=saved.get('mounted_roots') if isinstance(saved.get('mounted_roots'),dict) else None
+            if saved_mr:
+                # Ensure Dokan read-only mounts are initialized before cross-run replay
+                # (otherwise lazy mounts are not yet mounted during prepare() resume).
+                for src_id in saved_mr:
+                    if src_id in getattr(self.bridge, '_sources', {}) and self.bridge._sources[src_id].get('kind') == 'image':
+                        try:
+                            self.bridge._lc(src_id)._ensure_mounts()
+                        except Exception:
+                            pass
+                if hasattr(self.bridge,'mounted_roots_view'):
+                    mounted_roots=self.bridge.mounted_roots_view(set(saved_mr.keys()))
+                if not mounted_roots:
+                    mounted_roots={k:v for k,v in saved_mr.items() if isinstance(v,dict)}
+            readonly_files=saved.get('readonly_files') if isinstance(saved.get('readonly_files'),list) else None
+            if readonly_files:
+                for rf in readonly_files:
+                    mid_r=rf.get('id') if isinstance(rf,dict) else None
+                    if not mid_r or mid_r not in self.bridge._sources:
+                        return False
+                    orig_p = rf.get('original_path')
+                    if isinstance(orig_p, str) and orig_p:
+                        p_obj = Path(orig_p)
+                        if not p_obj.is_file():
+                            return False
+                        if rf.get('size') is not None and p_obj.stat().st_size != int(rf['size']):
+                            return False
+                    cur_h=self.bridge.raw_item(mid_r).get('source_hash') or self.bridge.fingerprint(mid_r)
+                    if rf.get('source_hash') and cur_h!=rf.get('source_hash'):
+                        return False
             meta_dir=getattr(self.runtime,'meta_dir',None)
             if meta_dir is None and isinstance(saved.get('meta_dir'),str) and Path(saved['meta_dir']).is_dir():
                 meta_dir=Path(saved['meta_dir'])
@@ -1106,7 +1172,8 @@ class ContentIO:
                                    code=source,timeout=args.get('timeout',pf_exec.DEFAULT_TIMEOUT),
                                    check=self.runtime.cancelled,fresh=True,lc_inputs=args.get('lc_files') or [],
                                    alias_flat=True,scratch_dir=scratch_dir,
-                                   mounted_roots=mounted_roots,meta_dir=meta_dir)
+                                   mounted_roots=mounted_roots,meta_dir=meta_dir,
+                                   readonly_files=readonly_files)
             return (result.get('exit_code')==saved.get('exit_code') and
                     result.get('result_sha256')==saved.get('result_sha256') and
                     result.get('timed_out')==saved.get('timed_out'))
@@ -1122,7 +1189,8 @@ class ContentIO:
             if receipt.get('tool')=='lc_list':
                 args=receipt.get('args') or {};path=args.get('path') or '/'
                 items=self.bridge.lc_list(receipt['media_id'],path)
-                doc={'path':path,'items':items[:200],'total':len(items)}
+                shown='/' if path=='/' else path.rstrip('/')
+                doc={'path':shown,'items':items[:200],'total':len(items)}
                 raw=encode(doc)
                 return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else raw).hexdigest()==receipt.get('sha256')
             if receipt.get('tool')=='lc_analyze':
@@ -1178,9 +1246,15 @@ class ContentIO:
             if receipt['tool']=='read_content':
                 rows=json.loads(Path(receipt['raw_ref']).read_bytes())['rows'];a=receipt['args'];start=a.get('start',1);lim=a.get('limit',20)
                 fresh=self.bridge.read_rows(receipt['media_id'],None)[start-1:start-1+lim]
-                if receipt['locator'].lower().endswith(('.json','.jsonl','.csv')):return rows==fresh
+                if receipt['locator'].lower().endswith(('.json','.jsonl','.ndjson','.csv')):
+                    if rows == fresh:
+                        return True
+                    if all(isinstance(r, dict) for r in fresh) and fresh:
+                        cols = list(dict.fromkeys(k for r in fresh[:30] for k in r))
+                        shaped = [{c: r.get(c) for c in cols} for r in fresh]
+                        return rows == shaped
+                    return False
                 return rows==[r.get('value','') for r in fresh] if not all(isinstance(r,dict) for r in rows) else rows==fresh
-                return rows==[r.get('value','') for r in fresh]
         except (OSError,ValueError,KeyError,TypeError,WorkbenchError):return False
         return False
 
@@ -1209,19 +1283,32 @@ class ContentIO:
                     row=self.bridge._sources.get(mid)
                     if not row:return False
                     lc=self.bridge._lc_sources.get(row.get('source'))
-                    if lc is not None:
-                        st=Path(lc.image).stat()
-                        cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
-                        if cur_ver!=row.get('source_hash'):return False
+                    if lc is None:return False
+                    st=Path(lc.image).stat()
+                    cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
+                    expected_ver = x.get('image_source_hash') or row.get('source_hash')
+                    if expected_ver and cur_ver != expected_ver:return False
+                for rf in (saved.get('readonly_files') or []):
+                    mid_r=rf.get('id') if isinstance(rf,dict) else None
+                    if not mid_r or mid_r not in self.bridge._sources:return False
+                    orig_p = rf.get('original_path')
+                    if isinstance(orig_p, str) and orig_p:
+                        p_obj = Path(orig_p)
+                        if not p_obj.is_file():return False
+                        if rf.get('size') is not None and p_obj.stat().st_size != int(rf['size']):return False
+                    cur_h=self.bridge.raw_item(mid_r).get('source_hash') or self.bridge.fingerprint(mid_r)
+                    if rf.get('source_hash') and cur_h!=rf.get('source_hash'):
+                        return False
                 return True
             if tool in ('lc_list','lc_path','lc_analyze'):
                 row=self.bridge._sources.get(receipt.get('media_id'))
                 if not row:return False
                 lc=self.bridge._lc_sources.get(row.get('source'))
-                if lc is not None:
-                    st=Path(lc.image).stat()
-                    cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
-                    if cur_ver!=row.get('source_hash'):return False
+                if lc is None:return False
+                st=Path(lc.image).stat()
+                cur_ver=__import__('pf_store').digest(['lc',row.get('source'),str(Path(lc.image).resolve()),st.st_size,st.st_mtime_ns])
+                expected_ver = receipt.get('source_sha256') or row.get('source_hash')
+                if expected_ver and cur_ver != expected_ver:return False
                 return True
             if tool=='probe_format':
                 mid=receipt.get('media_id')
@@ -1250,9 +1337,9 @@ class ContentIO:
             if folder is None:return False
             if receipt.get('tool')=='lc_path':
                 raw_name='raw.bin' if receipt.get('raw_ref','').endswith('raw.bin') else 'raw.json'
-                if Path(receipt.get('raw_ref','')).resolve()!=folder/raw_name:return False
+                if Path(receipt.get('raw_ref','')).resolve()!=folder.resolve()/raw_name:return False
             else:
-                if Path(receipt.get('raw_ref','')).resolve()!=folder/'raw.json':return False
+                if Path(receipt.get('raw_ref','')).resolve()!=folder.resolve()/'raw.json':return False
             if json.loads((folder/'receipt.json').read_text(encoding='utf8'))!=receipt:return False
             if receipt.get('tool')=='lc_path':
                 raw_path=folder/'raw.bin' if receipt.get('raw_ref','').endswith('raw.bin') else folder/'raw.json'

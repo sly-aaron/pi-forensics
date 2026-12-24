@@ -11,16 +11,16 @@ description: 逆向与可执行文件分析。适用于 PE/ELF/脚本/APK：字�
 
 ## 工具（本机）
 
-- **IDA Pro 9.4**：`<FORENSIC_TOOL_PATH> Professional 9.4\ida.exe`（GUI，64 位）；`idat.exe`（无头：`-A -S<script.py>`）
-- **x64dbg**：`<FORENSIC_TOOL_PATH>`
-- **ILSpy 9.1**：`<FORENSIC_TOOL_PATH>`（.NET）
+- **IDA Pro 9.4**：`<TOOLS_DIR>\ctf\IDA Professional 9.4\ida.exe`（GUI，64 位）；`idat.exe`（无头：`-A -S<script.py>`）
+- **x64dbg**：`<TOOLS_DIR>\ctf\xdbg\release\x64\x64dbg.exe`
+- **ILSpy 9.1**：`<TOOLS_DIR>\ctf\ILSpy_binaries_9.1.0.7988-x64\ILSpy.exe`（.NET）
 - **die 3.10 / exeinfope**：查壳/编译器识别
-- **upx 5.0.2**：`<FORENSIC_TOOL_PATH>`
-- **pyinstxtractor**：`<FORENSIC_TOOL_PATH>`
-- **jadx**：`<FORENSIC_TOOL_PATH>`（1.4.8，包装器设 JAVA_HOME）
-- **apktool 3.0.3**：`<FORENSIC_TOOL_PATH>`
+- **upx 5.0.2**：`<TOOLS_DIR>\ctf\upx-5.0.2-win64\upx.exe`
+- **pyinstxtractor**：`<TOOLS_DIR>\ctf\pyinstxtractor-2025.02\pyinstxtractor.py`
+- **jadx**：`<TOOLS_DIR>/digital-forensics\jadx-cli.bat`（1.4.8，包装器设 JAVA_HOME）
+- **apktool 3.0.3**：`<TOOLS_DIR>/digital-forensics\apktool\apktool.bat`
 - Python：`pefile`、`capstone`、`oletools`
-- 7z：`<PROGRAMS_DIR>`
+- 7z：`D:\Programs\7-Zip\7z.exe`
 - MCP：`strings_search`、`hash_file`
 - 缺失：Ghidra、dnSpy（IDA/ILSpy 可覆盖大部分场景）
 
@@ -44,11 +44,11 @@ md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
 
 ```bash
 # APK 反编译（jadx 包装器）
-"<FORENSIC_TOOL_PATH>" -d "work/<QX>/jadx" app.apk
+"<TOOLS_DIR>/digital-forensics\jadx-cli.bat" -d "work/<QX>/jadx" app.apk
 # 资源/Manifest/smali
-"<FORENSIC_TOOL_PATH>" d app.apk -o "work/<QX>/apktool" -f
+"<TOOLS_DIR>/digital-forensics\apktool\apktool.bat" d app.apk -o "work/<QX>/apktool" -f
 # 无 apktool 时至少 7z 解包
-"<PROGRAMS_DIR>" x app.apk -owork/<QX>/apk
+"D:\Programs\7-Zip\7z.exe" x app.apk -owork/<QX>/apk
 ```
 
 ## 判断要点
